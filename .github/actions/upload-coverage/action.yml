@@ -32,9 +32,13 @@ inputs:
     required: false
     default: ''
   github_token:
-    description: 'GitHub token for PR comment integration'
+    description: 'GitHub token for PR comment, diff coverage, and commit status integration'
     required: false
     default: ''
+  fail_on_gate:
+    description: 'Fail the workflow step if the dashboard reports gate_passed: false (ratchet or patch coverage threshold violation)'
+    required: false
+    default: 'false'
 
 runs:
   using: 'composite'
@@ -50,6 +54,7 @@ runs:
         INPUT_PROJECT_NAME: ${{ inputs.project_name }}
         INPUT_API_KEY: ${{ inputs.api_key }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github_token }}
+        INPUT_FAIL_ON_GATE: ${{ inputs.fail_on_gate }}
       run: |
         # Credentials are about to be sent to $INPUT_SERVER. Refuse to hand an
         # API key or a GitHub token to a plaintext endpoint — the server URL
@@ -99,10 +104,9 @@ runs:
           if [ -n "$PR_NUMBER" ]; then
             BASE_PARAMS="${BASE_PARAMS}&pr_number=${PR_NUMBER}"
           fi
-          REPO="${GITHUB_REPOSITORY}"
-          if [ -n "$REPO" ]; then
-            BASE_PARAMS="${BASE_PARAMS}&github_repo=$(printf '%s' "$REPO" | jq -sRr @uri)"
-          fi
+        fi
+        if [ -n "$GITHUB_REPOSITORY" ]; then
+          BASE_PARAMS="${BASE_PARAMS}&github_repo=$(printf '%s' "$GITHUB_REPOSITORY" | jq -sRr @uri)"
         fi
 
         # Build headers
@@ -160,6 +164,22 @@ runs:
           if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
             echo "  OK (HTTP ${HTTP_STATUS})"
             UPLOADED=$((UPLOADED + 1))
+
+            # Surface any ratchet or patch threshold warnings
+            WARNINGS=$(printf '%s' "$HTTP_BODY" | jq -r '.warnings[]? // empty' 2>/dev/null || true)
+            if [ -n "$WARNINGS" ]; then
+              while IFS= read -r warn; do
+                [ -n "$warn" ] && echo "::warning::${warn}"
+              done <<< "$WARNINGS"
+            fi
+
+            if [ "$INPUT_FAIL_ON_GATE" = "true" ]; then
+              GATE_PASSED=$(printf '%s' "$HTTP_BODY" | jq -r 'if has("gate_passed") then .gate_passed else true end' 2>/dev/null || echo "true")
+              if [ "$GATE_PASSED" = "false" ]; then
+                echo "::error::Coverage gate failed for $FILE"
+                FAILED=1
+              fi
+            fi
           else
             echo "::error::Upload failed for $FILE (HTTP ${HTTP_STATUS}): ${HTTP_BODY}"
             FAILED=1

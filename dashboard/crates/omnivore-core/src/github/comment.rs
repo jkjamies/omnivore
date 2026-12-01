@@ -1,3 +1,4 @@
+use super::diff::{format_line_ranges, PatchCoverage};
 use crate::model::coverage::{CoverageSnapshot, FileCoverage};
 
 /// Legacy fallback marker (retained for backwards compatibility).
@@ -44,6 +45,18 @@ pub fn generate_comment(
 pub fn generate_comment_with_thresholds(
     current: &CoverageSnapshot,
     baseline: Option<&CoverageSnapshot>,
+    dashboard_url: Option<&str>,
+    thresholds: CommentThresholds,
+) -> String {
+    generate_comment_full(current, baseline, None, dashboard_url, thresholds)
+}
+
+/// Generate a Markdown PR comment with optional baseline comparison and PR
+/// diff/patch coverage breakdown.
+pub fn generate_comment_full(
+    current: &CoverageSnapshot,
+    baseline: Option<&CoverageSnapshot>,
+    patch: Option<&PatchCoverage>,
     dashboard_url: Option<&str>,
     thresholds: CommentThresholds,
 ) -> String {
@@ -97,6 +110,20 @@ pub fn generate_comment_with_thresholds(
     }
     md.push('\n');
 
+    // Patch / diff coverage row (when PR diff was intersected)
+    if let Some(p) = patch {
+        md.push_str(&format!(
+            "| **Patch Coverage** | {}% ({}/{}) |",
+            fmt_pct(p.line_rate),
+            p.lines_covered,
+            p.lines_total,
+        ));
+        if baseline.is_some() {
+            md.push_str(" — |");
+        }
+        md.push('\n');
+    }
+
     // Files row
     md.push_str(&format!("| **Files** | {} |", current.file_count));
     if let Some(base) = baseline {
@@ -121,6 +148,35 @@ pub fn generate_comment_with_thresholds(
         format!("🔴 **Failing** (< {warn_pct}%)")
     };
     md.push_str(&format!("**Status:** {status}\n\n"));
+
+    // Uncovered changed lines from PR diff
+    if let Some(p) = patch {
+        if !p.uncovered_files.is_empty() {
+            md.push_str(&format!(
+                "<details>\n<summary>Uncovered changed lines ({} file{})</summary>\n\n",
+                p.uncovered_files.len(),
+                if p.uncovered_files.len() == 1 { "" } else { "s" }
+            ));
+            md.push_str("| File | Patch Coverage | Uncovered Lines |\n");
+            md.push_str("|---|---|---|\n");
+            for uf in p.uncovered_files.iter().take(20) {
+                let rate = if uf.lines_total > 0 {
+                    uf.lines_covered as f64 / uf.lines_total as f64
+                } else {
+                    0.0
+                };
+                md.push_str(&format!(
+                    "| `{}` | {}% ({}/{}) | `{}` |\n",
+                    uf.path,
+                    fmt_pct(rate),
+                    uf.lines_covered,
+                    uf.lines_total,
+                    format_line_ranges(&uf.uncovered_lines),
+                ));
+            }
+            md.push_str("\n</details>\n\n");
+        }
+    }
 
     // File breakdown (top changed files if baseline exists, otherwise top 10 lowest)
     let current_files: Vec<FileCoverage> = current
@@ -322,5 +378,33 @@ mod tests {
 
         assert!(md.contains("📉")); // Coverage went down
         assert!(md.contains("Failing"));
+    }
+
+    #[test]
+    fn generates_comment_with_patch_coverage() {
+        let current = make_snapshot(0.85, 0.75, None);
+        let patch = PatchCoverage {
+            lines_covered: 3,
+            lines_total: 5,
+            line_rate: 0.6,
+            uncovered_files: vec![super::super::diff::PatchFileUncovered {
+                path: "src/calc.rs".into(),
+                uncovered_lines: vec![11, 12],
+                lines_covered: 1,
+                lines_total: 3,
+            }],
+        };
+        let md = generate_comment_full(
+            &current,
+            None,
+            Some(&patch),
+            None,
+            CommentThresholds::default(),
+        );
+        assert!(md.contains("**Patch Coverage**"));
+        assert!(md.contains("60.0% (3/5)"));
+        assert!(md.contains("Uncovered changed lines (1 file)"));
+        assert!(md.contains("`src/calc.rs`"));
+        assert!(md.contains("`L11-12`"));
     }
 }

@@ -200,6 +200,9 @@ impl ProjectSettingsPage {
     fn project_branch_warn_pct(&self) -> String {
         self.project.branch_warn_threshold.map(|v| format!("{:.0}", v * 100.0)).unwrap_or_default()
     }
+    fn project_patch_pct(&self) -> String {
+        self.project.patch_threshold.map(|v| format!("{:.0}", v * 100.0)).unwrap_or_default()
+    }
     fn global_line_pct(&self) -> String {
         format!("{:.0}", self.global_settings.default_line_threshold * 100.0)
     }
@@ -271,6 +274,7 @@ pub struct ProjectThresholdForm {
     branch_threshold: Option<String>,
     line_warn_threshold: Option<String>,
     branch_warn_threshold: Option<String>,
+    patch_threshold: Option<String>,
 }
 
 pub async fn save_project_thresholds(
@@ -309,7 +313,14 @@ pub async fn save_project_thresholds(
         .and_then(|s| s.parse::<f64>().ok())
         .map(|v| (v / 100.0).clamp(0.0, 1.0));
 
-    db.update_project_thresholds(&project_id, line, branch, line_warn, branch_warn)
+    let patch = form
+        .patch_threshold
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|v| (v / 100.0).clamp(0.0, 1.0));
+
+    db.update_project_thresholds(&project_id, line, branch, line_warn, branch_warn, patch)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
