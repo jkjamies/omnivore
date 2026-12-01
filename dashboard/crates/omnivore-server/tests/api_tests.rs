@@ -1711,3 +1711,101 @@ async fn project_repository_settings_form_updates_and_clears_fields() {
     assert_eq!(proj.source_root, None);
 }
 
+/// Cobertura XML is auto-detected, supports explicit `?format=cobertura` and
+/// custom `?target=` flags, and parses both line and branch coverage.
+#[tokio::test]
+async fn ingest_cobertura_auto_detected_and_custom_target() {
+    let db = test_db().await;
+    let xml = r#"<?xml version="1.0" ?>
+<coverage line-rate="0.75" branch-rate="0.5" branches-covered="1" branches-valid="2">
+  <packages>
+    <package name="svc">
+      <classes>
+        <class name="handler.py" filename="src/handler.py">
+          <lines>
+            <line number="1" hits="2"/>
+            <line number="2" hits="1" branch="true" condition-coverage="50% (1/2)"/>
+            <line number="3" hits="1"/>
+            <line number="4" hits="0"/>
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>"#;
+
+    // Auto-detect without ?format=
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/ingest/coverage?project_id=py-cobertura&project_name=Py+Cobertura&branch=main")
+        .body(Body::from(xml))
+        .unwrap();
+    let (status, bytes) = send(db.clone(), req).await;
+    assert_eq!(status, 201);
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["format"], "Cobertura");
+    assert!((body["line_rate"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    assert!((body["branch_rate"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+
+    // Explicit format + custom target flag
+    let req2 = Request::builder()
+        .method("POST")
+        .uri("/api/v1/ingest/coverage?format=cobertura&project_id=py-cobertura&target=integration")
+        .body(Body::from(xml))
+        .unwrap();
+    let (status, _) = send(db.clone(), req2).await;
+    assert_eq!(status, 201);
+
+    let series = db.get_series_for_project("py-cobertura").await.unwrap();
+    assert_eq!(
+        series,
+        vec![
+            ("COBERTURA".to_string(), "cobertura".to_string()),
+            ("integration".to_string(), "cobertura".to_string()),
+        ]
+    );
+}
+
+/// Dashboard pages serve all frontend JS from `/static/vendor/` with no
+/// external CDN dependencies, and the CSP header reflects `script-src 'self'`.
+#[tokio::test]
+async fn pages_use_self_hosted_vendor_assets_without_external_cdns() {
+    let db = test_db().await;
+    assert_eq!(ingest(&db, report_with("offline-app", "Offline", "A.kt")).await, 201);
+
+    let (status, home_html) = get_text(&db, "/").await;
+    assert_eq!(status, 200);
+    assert!(home_html.contains("/static/vendor/htmx.min.js"));
+    assert!(!home_html.contains("unpkg.com"));
+    assert!(!home_html.contains("cdn.jsdelivr.net"));
+
+    let (status, detail_html) = get_text(&db, "/projects/offline-app").await;
+    assert_eq!(status, 200);
+    assert!(detail_html.contains("/static/vendor/chart.umd.min.js"));
+    assert!(!detail_html.contains("cdn.jsdelivr.net"));
+
+    // Verify vendored JS assets are served by the router.
+    let app = omnivore_server::build_router(db.clone());
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/static/vendor/htmx.min.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let csp = resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(!csp.contains("unpkg.com"), "CSP should not allow external CDNs: {csp}");
+    assert!(!csp.contains("jsdelivr.net"), "CSP should not allow external CDNs: {csp}");
+
+    // Periodic space reclamation runs cleanly on the SQLite pool.
+    db.reclaim_space().await.unwrap();
+}
+
+

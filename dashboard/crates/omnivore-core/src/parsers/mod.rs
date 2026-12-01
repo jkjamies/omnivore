@@ -1,3 +1,4 @@
+pub mod cobertura_xml;
 pub mod go_coverprofile;
 pub mod jacoco_xml;
 pub mod lcov;
@@ -21,14 +22,16 @@ pub enum ParseError {
     PythonCoverage(String),
     #[error("Invalid JaCoCo/Kover XML: {0}")]
     Jacoco(String),
+    #[error("Invalid Cobertura XML: {0}")]
+    Cobertura(String),
     #[error("Unknown format")]
     UnknownFormat,
 }
 
 /// Metadata that formats without embedded project info (lcov, llvm-cov, Go,
-/// Python, JaCoCo/Kover XML) need supplied externally — mapped from the ingest
-/// endpoint's query parameters. Shared by every parser so adding a format never
-/// means redeclaring the same struct.
+/// Python, JaCoCo/Kover XML, Cobertura XML) need supplied externally — mapped
+/// from the ingest endpoint's query parameters. Shared by every parser so
+/// adding a format never means redeclaring the same struct.
 #[derive(Debug, Clone, Default)]
 pub struct IngestMeta {
     pub project_id: Option<String>,
@@ -51,6 +54,9 @@ pub enum CoverageFormat {
     /// differ only in the recorded provenance (`source`).
     Jacoco,
     Kover,
+    /// Cobertura XML — produced by pytest-cov, Jest/Istanbul, Coverlet (.NET),
+    /// cargo-tarpaulin, gocover-cobertura, SimpleCov, and PHPUnit.
+    Cobertura,
 }
 
 impl CoverageFormat {
@@ -64,6 +70,7 @@ impl CoverageFormat {
             "python" | "python-coverage" | "python_coverage" | "coveragepy" | "coverage.py" => Some(Self::PythonCoverage),
             "kover" => Some(Self::Kover),
             "jacoco" | "jacoco-xml" | "jacoco_xml" => Some(Self::Jacoco),
+            "cobertura" | "cobertura-xml" | "cobertura_xml" => Some(Self::Cobertura),
             _ => None,
         }
     }
@@ -79,6 +86,7 @@ impl CoverageFormat {
             Self::PythonCoverage => source::PYTHON_COVERAGE,
             Self::Jacoco => source::JACOCO,
             Self::Kover => source::KOVER,
+            Self::Cobertura => source::COBERTURA,
         }
     }
 
@@ -114,25 +122,35 @@ impl CoverageFormat {
             // tell them apart — default provenance to plain JaCoCo. Callers who
             // want the report attributed to Kover pass `?format=kover` explicitly.
             Some(Self::Jacoco)
+        } else if is_cobertura_xml(trimmed) {
+            Some(Self::Cobertura)
         } else {
             None
         }
     }
 }
 
-/// Recognize a JaCoCo-compatible XML report (as emitted by JaCoCo and Kover's
-/// `koverXmlReport`). Matches the JaCoCo DTD public identifier or a `<report>`
-/// root element, tolerating a leading XML declaration and/or DOCTYPE.
-fn is_jacoco_xml(trimmed: &str) -> bool {
+fn xml_head(trimmed: &str) -> Option<&str> {
+    let trimmed = trimmed.trim_start_matches('\u{feff}').trim_start();
     if !trimmed.starts_with('<') {
-        return false;
+        return None;
     }
-    // Only sniff the head of the document — the report/DTD markers appear early.
-    // Walk to a char boundary at/under 512 bytes so slicing never splits UTF-8.
     let mut head_len = trimmed.len().min(512);
     while head_len > 0 && !trimmed.is_char_boundary(head_len) {
         head_len -= 1;
     }
-    let head = &trimmed[..head_len];
-    head.contains("//JACOCO//DTD") || head.contains("<report")
+    Some(&trimmed[..head_len])
+}
+
+/// Recognize a JaCoCo-compatible XML report (as emitted by JaCoCo and Kover's
+/// `koverXmlReport`). Matches the JaCoCo DTD public identifier or a `<report>`
+/// root element, tolerating a leading XML declaration and/or DOCTYPE.
+fn is_jacoco_xml(trimmed: &str) -> bool {
+    xml_head(trimmed).is_some_and(|head| head.contains("//JACOCO//DTD") || head.contains("<report"))
+}
+
+/// Recognize a Cobertura XML report (`<coverage ...>` root or Cobertura DTD).
+fn is_cobertura_xml(trimmed: &str) -> bool {
+    xml_head(trimmed)
+        .is_some_and(|head| head.contains("cobertura") || head.contains("<coverage"))
 }

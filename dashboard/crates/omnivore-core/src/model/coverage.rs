@@ -17,6 +17,7 @@ pub mod source {
     pub const LCOV: &str = "lcov";
     pub const GO: &str = "go";
     pub const PYTHON_COVERAGE: &str = "python-coverage";
+    pub const COBERTURA: &str = "cobertura";
 }
 
 /// The largest line number any real source file can plausibly have.
@@ -78,6 +79,7 @@ pub mod target {
     pub const GO_COVER: &str = "GO_COVER";
     pub const PYTHON_COVERAGE: &str = "PYTHON_COVERAGE";
     pub const LCOV: &str = "LCOV";
+    pub const COBERTURA: &str = "COBERTURA";
 
     /// Normalize legacy PascalCase aliases (e.g. `JvmUnit` → `JVM_UNIT`) while
     /// preserving custom flags (e.g. `unit`, `integration`, `e2e`) as-is.
@@ -96,6 +98,7 @@ pub mod target {
             "GO_COVER" | "GOCOVER" => GO_COVER,
             "PYTHON_COVERAGE" | "PYTHONCOVERAGE" => PYTHON_COVERAGE,
             "LCOV" => LCOV,
+            "COBERTURA" => COBERTURA,
             _ => return Some(trimmed.to_string()),
         };
         Some(canonical.to_string())
@@ -281,6 +284,28 @@ pub struct CoverageSnapshot {
     pub files_json: Option<String>,
     /// Dependency graph stored as JSON blob
     pub dependencies_json: Option<String>,
+}
+
+/// Lightweight snapshot metadata without `files_json` or `dependencies_json`.
+///
+/// Used by list, trend, badge, and embed paths so they never read or parse
+/// multi-megabyte file blobs from SQLite just to render summary rates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotSummary {
+    pub id: String,
+    pub project_id: String,
+    pub commit_sha: Option<String>,
+    pub branch: Option<String>,
+    pub target: String,
+    pub source: String,
+    pub line_rate: f64,
+    pub branch_rate: f64,
+    pub lines_covered: i64,
+    pub lines_total: i64,
+    pub branches_covered: i64,
+    pub branches_total: i64,
+    pub file_count: i64,
+    pub created_at: DateTime<Utc>,
 }
 
 impl CoverageSnapshot {

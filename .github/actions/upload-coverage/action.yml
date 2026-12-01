@@ -20,7 +20,7 @@ inputs:
       If no target is specified, the server uses the default from the report.
     required: true
   format:
-    description: 'Coverage format: kover, jacoco, lcov, llvm-cov, go, python, omnivore (auto-detected if omitted)'
+    description: 'Coverage format: kover, jacoco, cobertura, lcov, llvm-cov, go, python, omnivore (auto-detected if omitted)'
     required: false
     default: ''
   project_name:

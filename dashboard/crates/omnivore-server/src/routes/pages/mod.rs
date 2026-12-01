@@ -93,6 +93,33 @@ impl TargetSnapshot {
             branch_delta,
         }
     }
+
+    /// Build a lightweight summary-only `TargetSnapshot` without loading or
+    /// parsing per-file JSON (used on the home page project cards).
+    pub fn from_summary(
+        snap: &omnivore_core::model::coverage::SnapshotSummary,
+        prev: Option<&omnivore_core::model::coverage::SnapshotSummary>,
+        trend: Vec<TrendEntry>,
+    ) -> Self {
+        Self {
+            target: snap.target.clone(),
+            label: target_label(&snap.target),
+            source: snap.source.clone(),
+            source_label: source_label(&snap.source),
+            line_rate: snap.line_rate,
+            branch_rate: snap.branch_rate,
+            lines_covered: snap.lines_covered,
+            lines_total: snap.lines_total,
+            branches_covered: snap.branches_covered,
+            branches_total: snap.branches_total,
+            file_count: snap.file_count,
+            files: Vec::new(),
+            file_tree: Vec::new(),
+            trend,
+            line_delta: prev.map(|p| snap.line_rate - p.line_rate),
+            branch_delta: prev.map(|p| snap.branch_rate - p.branch_rate),
+        }
+    }
 }
 
 /// Composite summary computed from multiple targets.
@@ -250,6 +277,7 @@ fn target_label(target: &str) -> String {
         "GO_COVER" | "GoCover" => "Go".to_string(),
         "PYTHON_COVERAGE" | "PythonCoverage" => "Python".to_string(),
         "LCOV" | "Lcov" => "lcov".to_string(),
+        "COBERTURA" | "Cobertura" => "Cobertura".to_string(),
         other => other.to_string(),
     }
 }
@@ -265,6 +293,7 @@ fn source_label(source: &str) -> String {
         "lcov" => "lcov".to_string(),
         "go" => "Go".to_string(),
         "python-coverage" => "coverage.py".to_string(),
+        "cobertura" => "Cobertura".to_string(),
         other => other.to_string(),
     }
 }
