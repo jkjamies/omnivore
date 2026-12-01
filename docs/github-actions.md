@@ -1,8 +1,8 @@
 # GitHub Actions Integration
 
-## Basic Coverage Workflow
+## Basic Coverage Workflow (Kotlin / Gradle with Kover)
 
-This workflow runs tests, generates a coverage report, and uploads it to the Omnivore dashboard.
+This workflow runs tests with [Kover](https://github.com/Kotlin/kotlinx-kover), generates a JaCoCo-compatible XML report, and uploads it to the Omnivore dashboard.
 
 ```yaml
 name: Coverage
@@ -29,38 +29,55 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Run tests and generate coverage
-        run: ./gradlew test omnivoreReport
+      - name: Run tests and generate Kover XML
+        run: ./gradlew koverXmlReport
 
       # Upload on main branch pushes
       - name: Upload coverage (main)
         if: github.ref == 'refs/heads/main'
         run: |
-          curl -s -X POST \
-            "${{ vars.OMNIVORE_DASHBOARD_URL }}/api/v1/ingest/coverage" \
-            -H "Content-Type: application/json" \
+          curl -sS --fail-with-body -X POST \
+            "${{ vars.OMNIVORE_DASHBOARD_URL }}/api/v1/ingest/coverage?format=kover&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}" \
+            -H "Content-Type: application/xml" \
             -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
-            -d @build/reports/omnivore/omnivore-report.json
+            --data-binary @build/reports/kover/report.xml
 
       # Upload on PRs with comment
       - name: Upload coverage (PR)
         if: github.event_name == 'pull_request'
         run: |
           # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-          curl -s -X POST \
-            "https://omnivore.example.com/api/v1/ingest/coverage?github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}&base_branch=main" \
-            -H "Content-Type: application/json" \
+          curl -sS --fail-with-body -X POST \
+            "https://omnivore.example.com/api/v1/ingest/coverage?format=kover&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha }}&branch=${{ github.head_ref }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}&base_branch=main" \
+            -H "Content-Type: application/xml" \
             -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
             -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
-            -d @build/reports/omnivore/omnivore-report.json
+            --data-binary @build/reports/kover/report.xml
 
       # Save report as artifact
       - name: Upload artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-report
-          path: build/reports/omnivore/
+          name: kover-coverage-report
+          path: build/reports/kover/
+```
+
+## Using the Reusable GitHub Action
+
+You can also use the included composite action (`.github/actions/upload-coverage`) to upload one or more reports (including separate unit and instrumented targets):
+
+```yaml
+- uses: jkjamies/omnivore/.github/actions/upload-coverage@main
+  with:
+    server: https://omnivore.example.com
+    project_id: my-app
+    format: jacoco
+    api_key: ${{ secrets.OMNIVORE_API_KEY }}
+    github_token: ${{ secrets.GITHUB_TOKEN }}
+    files: |
+      app/build/reports/coverage/test/debug/report.xml:JVM_UNIT
+      app/build/reports/coverage/androidTest/debug/connected/report.xml:ANDROID_INSTRUMENTED
 ```
 
 ## Setup
@@ -111,22 +128,38 @@ permissions:
   pull-requests: write
 ```
 
-## Non-Gradle Projects
+## Other Languages
+
+### Android (JaCoCo XML)
+
+```yaml
+- name: Run unit tests with JaCoCo coverage
+  run: ./gradlew :app:createDebugUnitTestCoverageReport
+
+- name: Upload coverage
+  run: |
+    # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
+    curl -sS --fail-with-body -X POST \
+      "https://omnivore.example.com/api/v1/ingest/coverage?format=jacoco&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
+      -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
+      -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
+      --data-binary @app/build/reports/coverage/test/debug/report.xml
+```
 
 ### Go
 
 ```yaml
 - name: Run tests with coverage
-  run: go test -coverprofile=coverage.lcov ./...
+  run: go test -coverprofile=coverage.out ./...
 
 - name: Upload coverage
   run: |
     # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-    curl -s -X POST \
-      "https://omnivore.example.com/api/v1/ingest/coverage?format=lcov&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
+    curl -sS --fail-with-body -X POST \
+      "https://omnivore.example.com/api/v1/ingest/coverage?format=go&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
       -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
       -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
-      -d @coverage.lcov
+      --data-binary @coverage.out
 ```
 
 ### Rust
@@ -141,12 +174,31 @@ permissions:
 - name: Upload coverage
   run: |
     # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-    curl -s -X POST \
+    curl -sS --fail-with-body -X POST \
       "https://omnivore.example.com/api/v1/ingest/coverage?format=llvm-cov&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
       -H "Content-Type: application/json" \
       -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
       -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
-      -d @llvm-cov.json
+      --data-binary @llvm-cov.json
+```
+
+### Python
+
+```yaml
+- name: Run pytest with coverage
+  run: |
+    python3 -m coverage run -m pytest
+    python3 -m coverage json
+
+- name: Upload coverage
+  run: |
+    # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
+    curl -sS --fail-with-body -X POST \
+      "https://omnivore.example.com/api/v1/ingest/coverage?format=python&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
+      -H "Content-Type: application/json" \
+      -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
+      -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
+      --data-binary @coverage.json
 ```
 
 ## PR Comment
@@ -160,16 +212,3 @@ When you pass `github_repo` and `pr_number` query parameters, the dashboard post
 - Link to the full report on the dashboard
 
 On subsequent pushes, the comment is updated in-place rather than creating duplicates.
-
-## Using the Gradle Upload Task
-
-Instead of `curl`, you can use the built-in Gradle task:
-
-```yaml
-- name: Upload coverage
-  env:
-    OMNIVORE_API_KEY: ${{ secrets.OMNIVORE_API_KEY }}
-  run: ./gradlew omnivoreUpload -Pomnivore.dashboard.url=${{ vars.OMNIVORE_DASHBOARD_URL }}
-```
-
-Note: The Gradle task doesn't support PR comments directly. Use `curl` for PR comment integration.

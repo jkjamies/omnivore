@@ -1,77 +1,46 @@
 # android-test-rig
 
-Multi-module Android project for testing the Omnivore coverage plugin with both unit and instrumented tests. Uses Clean Architecture + MVI.
+Multi-module Android project for testing Omnivore dashboard ingestion of JaCoCo XML coverage reports (unit and instrumented tests). Uses Clean Architecture + MVI.
 
 ## How to Run
 
-```sh
-# Requires coverage-plugin to be built first and a running emulator/device.
-# Runs unit tests + connected Android tests + generates combined report.
-./gradlew clean omnivoreReport
-
-# Upload report to dashboard (requires running dashboard)
-./gradlew omnivoreUpload -Pomnivore.dashboard.url=http://localhost:3000
-```
-
-Reports generated in `build/reports/omnivore/`:
-- `omnivore-report.json` — machine-readable coverage data. When a run has both
-  unit and instrumented coverage, one is written per target under a target-named
-  subdirectory (`jvm-unit/omnivore-report.json`,
-  `android-instrumented/omnivore-report.json`) so the dashboard tracks each as a
-  separate series; a unit-only run writes a single top-level `omnivore-report.json`.
-  `omnivoreUpload` posts each of them.
-- `index.html` — visual HTML report (combined view)
-- `coverage.md` — Markdown summary (combined view)
-
-### JaCoCo (opt-in second coverage source)
-
-The `:app` module can also emit a JaCoCo XML report via AGP's bundled JaCoCo —
-a convenient way to exercise the dashboard's JaCoCo/Kover ingestion path with a
-real Android tool. It is **opt-in** via the `omnivore.jacoco` property, kept off
-by default because AGP's unit-test coverage instruments the same tests the
-Omnivore agent already covers during `omnivoreReport`; running one at a time
-avoids interference. (The KMP rig has the equivalent wired up with Kover.)
+### Unit test coverage (AGP JaCoCo + Gradle JaCoCo)
 
 ```sh
-# Generate a JaCoCo XML report for the app module's unit tests
-./gradlew :app:createDebugUnitTestCoverageReport -Pomnivore.jacoco
-# → app/build/reports/coverage/test/debug/report.xml  (path may vary by AGP version;
-#   otherwise: find app/build -name 'report.xml' -path '*coverage*')
+# Generate JaCoCo XML for the Android :app module
+./gradlew :app:createDebugUnitTestCoverageReport
+# → app/build/reports/coverage/test/debug/report.xml
 
-# Ingest it — recorded as target=JVM_UNIT, source=jacoco (a separate series from
-# the omnivore-agent report, so both trend independently on the dashboard)
+# Generate JaCoCo XML for the JVM library modules
+./gradlew :domain:jacocoTestReport :data:jacocoTestReport :common:jacocoTestReport
+# → <module>/build/reports/jacoco/test/jacocoTestReport.xml
+
+# Upload to dashboard (recorded as target=JVM_UNIT, source=jacoco)
 curl -X POST "http://localhost:3000/api/v1/ingest/coverage?format=jacoco&project_id=android-test-rig&project_name=Android+Test+Rig" \
   --data-binary @app/build/reports/coverage/test/debug/report.xml
 ```
 
-Without `-Pomnivore.jacoco`, unit-test coverage stays disabled and the standard
-`omnivoreReport` flow (and CI) is completely unaffected.
+### Instrumented test coverage (requires connected emulator/device)
+
+```sh
+./gradlew :app:createDebugAndroidTestCoverageReport
+# → app/build/reports/coverage/androidTest/debug/connected/report.xml
+
+# Upload with target=ANDROID_INSTRUMENTED so it tracks as a separate series
+curl -X POST "http://localhost:3000/api/v1/ingest/coverage?format=jacoco&target=ANDROID_INSTRUMENTED&project_id=android-test-rig&project_name=Android+Test+Rig" \
+  --data-binary @app/build/reports/coverage/androidTest/debug/connected/report.xml
+```
 
 ## Modules
 
 ```
-:domain    Pure Kotlin — model, repository interface, use cases
-:data      Pure Kotlin — InMemoryTaskRepository (depends on :domain)
-:common    Pure Kotlin — validation + formatting utilities (depends on :domain)
-:app       Android — presentation layer only (depends on :domain, :data, :common)
+:domain    Pure Kotlin — model, repository interface, use cases (Gradle JaCoCo)
+:data      Pure Kotlin — InMemoryTaskRepository (depends on :domain, Gradle JaCoCo)
+:common    Pure Kotlin — validation + formatting utilities (depends on :domain, Gradle JaCoCo)
+:app       Android — presentation layer only (depends on :domain, :data, :common; AGP JaCoCo)
 ```
 
 Dependency graph: `common → domain`, `data → domain`, `app → domain/data/common`
-
-## Plugin Configuration
-
-Uses composite build (`includeBuild("../../coverage-plugin")`) in both `pluginManagement` (for plugin resolution) and at root level (for dependency resolution). Both unit and instrumented test coverage are enabled. Compose filter is disabled. Dependency graph collection is enabled.
-
-## Instrumented Test Flow
-
-`omnivoreReport` drives the full pipeline:
-
-1. **Build-time instrumentation**: AGP ASM transform (`OmnivoreClassVisitorFactory`) instruments app classes with coverage probes before dexing
-2. **Device setup**: `omnivoreSetupDevice` task creates `/data/local/tmp/omnivore/` on the device
-3. **Connected tests**: `connectedDebugAndroidTest` runs 5 tests on emulator/device
-4. **Coverage extraction**: `OmnivoreTestListener` flushes coverage data and outputs it as base64 via logcat (System.err). This bypasses Android's SELinux restrictions on `/data/local/tmp/` (shell_data_file context) and survives AGP's post-test app uninstallation.
-5. **Pull**: `omnivorePullCoverage` (finalizer) parses logcat output, base64-decodes coverage files, validates magic headers
-6. **Report**: `omnivoreReport` merges unit test + instrumented test data into a combined report with separate sections
 
 ## Architecture (Clean Architecture + MVI)
 

@@ -22,9 +22,9 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
-      - name: Run tests and generate coverage
+      - name: Run tests and generate Kover XML coverage
         working-directory: test-rigs/kmp-test-rig
-        run: ./gradlew test omnivoreReport
+        run: ./gradlew koverXmlReport
 
       - name: Upload coverage to dashboard (main branch)
         if: github.ref == 'refs/heads/main' && vars.OMNIVORE_DASHBOARD_URL != ''
@@ -32,6 +32,8 @@ jobs:
         env:
           DASHBOARD_URL: ${{ vars.OMNIVORE_DASHBOARD_URL }}
           OMNIVORE_API_KEY: ${{ secrets.OMNIVORE_API_KEY }}
+          COMMIT_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
         run: |
           # Once the dashboard has any API key, unauthenticated uploads are
           # refused. Send one when the secret exists; never send it in clear.
@@ -43,10 +45,10 @@ jobs:
             esac
           fi
           curl -sS --fail-with-body -X POST \
-            "$DASHBOARD_URL/api/v1/ingest/coverage" \
-            -H "Content-Type: application/json" \
+            "$DASHBOARD_URL/api/v1/ingest/coverage?format=kover&project_id=kmp-test-rig&project_name=KMP+Test+Rig&commit_sha=$COMMIT_SHA&branch=$BRANCH" \
+            -H "Content-Type: application/xml" \
             "${AUTH[@]}" \
-            -d @build/reports/omnivore/omnivore-report.json
+            --data-binary @build/reports/kover/report.xml
 
       - name: Upload coverage with PR comment
         if: github.event_name == 'pull_request' && vars.OMNIVORE_DASHBOARD_URL != ''
@@ -60,6 +62,8 @@ jobs:
           EXPECTED_HOST: ${{ vars.OMNIVORE_DASHBOARD_HOST }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.head_ref }}
         run: |
           # The workflow token is sent to this URL, and OMNIVORE_DASHBOARD_URL
           # is a repository *variable* — a weaker permission to edit than a
@@ -82,15 +86,15 @@ jobs:
           if [ -n "$OMNIVORE_API_KEY" ]; then AUTH=(-H "X-API-Key: $OMNIVORE_API_KEY"); fi
 
           curl -sS --fail-with-body -X POST \
-            "$DASHBOARD_URL/api/v1/ingest/coverage?github_repo=$REPO&pr_number=$PR_NUMBER&base_branch=main" \
-            -H "Content-Type: application/json" \
+            "$DASHBOARD_URL/api/v1/ingest/coverage?format=kover&project_id=kmp-test-rig&project_name=KMP+Test+Rig&commit_sha=$COMMIT_SHA&branch=$BRANCH&github_repo=$REPO&pr_number=$PR_NUMBER&base_branch=main" \
+            -H "Content-Type: application/xml" \
             -H "X-GitHub-Token: $GH_TOKEN" \
             "${AUTH[@]}" \
-            -d @build/reports/omnivore/omnivore-report.json
+            --data-binary @build/reports/kover/report.xml
 
       - name: Upload coverage report artifact
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: omnivore-coverage-report
-          path: test-rigs/kmp-test-rig/build/reports/omnivore/
+          name: kover-coverage-report
+          path: test-rigs/kmp-test-rig/build/reports/kover/
