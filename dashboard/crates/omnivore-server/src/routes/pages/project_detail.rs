@@ -83,6 +83,8 @@ impl ProjectDetailPage {
                 if uncovered > 0 {
                     all.push(HotspotFile {
                         path: f.path.clone(),
+                        target: t.target.clone(),
+                        source: t.source.clone(),
                         line_rate: f.line_rate,
                         uncovered_lines: uncovered,
                         total_lines: total,
@@ -94,6 +96,13 @@ impl ProjectDetailPage {
             .then(a.line_rate.partial_cmp(&b.line_rate).unwrap_or(std::cmp::Ordering::Equal)));
         all.truncate(15);
         all
+    }
+    fn series_query(&self, target: &str, source: &str) -> String {
+        format!(
+            "?target={}&source={}",
+            super::url_encode_query(target),
+            super::url_encode_query(source),
+        )
     }
     fn fmt_activity_time(&self, dt: &chrono::DateTime<chrono::Utc>) -> String {
         dt.format("%b %d, %Y %H:%M").to_string()
@@ -118,13 +127,21 @@ impl ProjectDetailPage {
         }))
     }
 
-    fn render_file_tree(&self, nodes: &[FileTreeNode], depth: usize) -> String {
+    fn render_file_tree(&self, nodes: &[FileTreeNode], target: &str, source: &str, depth: usize) -> String {
         let mut html = String::new();
-        self.render_file_tree_inner(nodes, depth, "", &mut html);
+        let query = self.series_query(target, source);
+        self.render_file_tree_inner(nodes, depth, "", &query, &mut html);
         html
     }
 
-    fn render_file_tree_inner(&self, nodes: &[FileTreeNode], depth: usize, parent_id: &str, html: &mut String) {
+    fn render_file_tree_inner(
+        &self,
+        nodes: &[FileTreeNode],
+        depth: usize,
+        parent_id: &str,
+        series_query: &str,
+        html: &mut String,
+    ) {
         for node in nodes {
             let line_color = rate_color_with_threshold(node.line_rate, self.line_threshold, self.line_warn_threshold);
             let branch_color = rate_color_with_threshold(node.branch_rate, self.branch_threshold, self.branch_warn_threshold);
@@ -157,7 +174,7 @@ impl ProjectDetailPage {
                     fmt_pct_val(node.line_rate), node.line_rate,
                 ));
                 html.push_str("</tr>");
-                self.render_file_tree_inner(&node.children, depth + 1, &dir_id, html);
+                self.render_file_tree_inner(&node.children, depth + 1, &dir_id, series_query, html);
             } else {
                 let hidden = if depth == 0 { "" } else { " style=\"display:none;\"" };
                 html.push_str(&format!(
@@ -167,10 +184,11 @@ impl ProjectDetailPage {
                     br = node.branch_rate,
                 ));
                 html.push_str(&format!(
-                    r#"<td style="padding-left:{}px;"><a href="/projects/{}/files/{}" class="file-path">{}</a></td>"#,
+                    r#"<td style="padding-left:{}px;"><a href="/projects/{}/files/{}{}" class="file-path">{}</a></td>"#,
                     indent_px,
                     html_escape(&self.project.id),
                     html_escape(&node.full_path),
+                    html_escape(series_query),
                     html_escape(&node.name),
                 ));
                 html.push_str(&format!(
@@ -284,16 +302,50 @@ pub async fn project_detail_page(
 
     let activity = db.get_project_activity(&project_id, 15).await.unwrap_or_default();
 
-    // Ratchet status
+    // Ratchet status — evaluate per series when series_ratchets exist so
+    // multi-target projects report accurate pass/fail status.
     let ratchet_enabled = project.ratchet_enabled;
-    let ratchet_line_floor = project.ratchet_line_floor;
-    let ratchet_branch_floor = project.ratchet_branch_floor;
-    let ratchet_line_passed = ratchet_line_floor
-        .map(|floor| latest.as_ref().map(|s| s.line_rate >= floor).unwrap_or(true))
-        .unwrap_or(true);
-    let ratchet_branch_passed = ratchet_branch_floor
-        .map(|floor| latest.as_ref().map(|s| s.branch_rate >= floor).unwrap_or(true))
-        .unwrap_or(true);
+    let series_ratchets = if ratchet_enabled {
+        db.list_series_ratchets(&project_id).await.unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let (ratchet_line_floor, ratchet_branch_floor, ratchet_line_passed, ratchet_branch_passed) =
+        if !series_ratchets.is_empty() {
+            let floor_map: std::collections::HashMap<(&str, &str), (Option<f64>, Option<f64>)> =
+                series_ratchets
+                    .iter()
+                    .map(|sr| ((sr.target.as_str(), sr.source.as_str()), (sr.line_floor, sr.branch_floor)))
+                    .collect();
+            let line_ok = targets.iter().all(|t| {
+                floor_map
+                    .get(&(t.target.as_str(), t.source.as_str()))
+                    .and_then(|(lf, _)| *lf)
+                    .map(|floor| t.line_rate >= floor)
+                    .unwrap_or(true)
+            });
+            let branch_ok = targets.iter().all(|t| {
+                floor_map
+                    .get(&(t.target.as_str(), t.source.as_str()))
+                    .and_then(|(_, bf)| *bf)
+                    .map(|floor| t.branch_rate >= floor)
+                    .unwrap_or(true)
+            });
+            // Show the floor for the single series, or the highest active floor across series.
+            let max_line = series_ratchets.iter().filter_map(|sr| sr.line_floor).reduce(f64::max);
+            let max_branch = series_ratchets.iter().filter_map(|sr| sr.branch_floor).reduce(f64::max);
+            (max_line, max_branch, line_ok, branch_ok)
+        } else {
+            let lf = project.ratchet_line_floor;
+            let bf = project.ratchet_branch_floor;
+            let line_ok = lf
+                .map(|floor| latest.as_ref().map(|s| s.line_rate >= floor).unwrap_or(true))
+                .unwrap_or(true);
+            let branch_ok = bf
+                .map(|floor| latest.as_ref().map(|s| s.branch_rate >= floor).unwrap_or(true))
+                .unwrap_or(true);
+            (lf, bf, line_ok, branch_ok)
+        };
 
     let page = ProjectDetailPage {
         project,

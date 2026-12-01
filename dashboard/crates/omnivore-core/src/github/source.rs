@@ -104,20 +104,42 @@ const TREE_CACHE_MAX_REPOS: usize = 32;
 /// Fetch the repo's file tree (single API call, cached) and find the best match
 /// for a coverage file path like `com/example/Foo.kt`.
 ///
-/// Returns the full repo-relative path (e.g., `app/src/main/java/com/example/Foo.kt`).
+/// When `source_root` is provided (e.g., `app/src/main/kotlin` in a monorepo),
+/// candidates under that subdirectory are preferred before falling back to the
+/// full tree.
 pub async fn resolve_file_path(
     github_repo: &str,
     coverage_path: &str,
+    source_root: Option<&str>,
     github_token: Option<&str>,
 ) -> Option<String> {
     let tree = get_or_fetch_tree(github_repo, github_token).await?;
 
+    let root_prefix = source_root
+        .map(|s| s.trim().trim_matches('/'))
+        .filter(|s| !s.is_empty());
+
+    let in_root = |p: &str| -> bool {
+        match root_prefix {
+            Some(prefix) => p == prefix || p.starts_with(&format!("{prefix}/")),
+            None => true,
+        }
+    };
+
     // Exact suffix match: find entries ending with the coverage path
     let suffix = format!("/{}", coverage_path);
-    let mut matches: Vec<&String> = tree.values()
+    let mut matches: Vec<&String> = tree
+        .values()
         .flatten()
         .filter(|full_path| full_path.ends_with(&suffix) || *full_path == coverage_path)
         .collect();
+
+    if root_prefix.is_some() {
+        let scoped: Vec<&String> = matches.iter().copied().filter(|p| in_root(p)).collect();
+        if !scoped.is_empty() {
+            matches = scoped;
+        }
+    }
 
     if matches.len() == 1 {
         return Some(matches[0].clone());
@@ -125,7 +147,8 @@ pub async fn resolve_file_path(
 
     // Multiple matches — prefer src/main paths (Java/Kotlin convention)
     if matches.len() > 1 {
-        let src_main: Vec<&&String> = matches.iter()
+        let src_main: Vec<&&String> = matches
+            .iter()
             .filter(|p| p.contains("/src/main/"))
             .collect();
         if src_main.len() == 1 {
@@ -139,15 +162,29 @@ pub async fn resolve_file_path(
     // No suffix match — try matching just the filename
     let filename = coverage_path.rsplit('/').next()?;
     if let Some(paths) = tree.get(filename) {
-        if paths.len() == 1 {
-            return Some(paths[0].clone());
+        let candidates: Vec<&String> = if root_prefix.is_some() {
+            let scoped: Vec<&String> = paths.iter().filter(|p| in_root(p)).collect();
+            if scoped.is_empty() {
+                paths.iter().collect()
+            } else {
+                scoped
+            }
+        } else {
+            paths.iter().collect()
+        };
+
+        if candidates.len() == 1 {
+            return Some(candidates[0].clone());
         }
         // Multiple files with same name — try to match partial path
         let parts: Vec<&str> = coverage_path.split('/').collect();
         let mut best: Option<(&String, usize)> = None;
-        for path in paths {
+        for path in candidates {
             let path_parts: Vec<&str> = path.split('/').collect();
-            let overlap = parts.iter().rev().zip(path_parts.iter().rev())
+            let overlap = parts
+                .iter()
+                .rev()
+                .zip(path_parts.iter().rev())
                 .take_while(|(a, b)| a == b)
                 .count();
             if best.is_none() || overlap > best.unwrap().1 {

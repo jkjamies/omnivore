@@ -1,9 +1,10 @@
 use crate::model::coverage::{
-    source, CoverageSummary, CoverageSnapshot, CoverageTarget, FileCoverage, LineCoverage,
-    OmnivoreReport, ProjectInfo,
+    source, target, CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport,
+    ProjectInfo, MAX_LINE_NUMBER,
 };
 use crate::parsers::{IngestMeta, ParseError};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// Metadata not present in llvm-cov export — must be supplied externally.
 pub type LlvmCovMeta = IngestMeta;
@@ -50,10 +51,10 @@ struct LlvmCovMetric {
 /// Expected format: `llvm-cov export --format=json` output, which has
 /// `{ "type": "llvm.coverage.json.export", "version": "...", "data": [...] }`.
 ///
-/// Each data entry has `files` with `segments` (not line-based like lcov).
-/// Segments: `[line, col, count, has_count, is_region_entry, ...]`
-/// We convert segments to per-line coverage by tracking the execution count
-/// at each line boundary.
+/// Merges files across all `export.data` entries (multi-binary exports) and
+/// expands region-transition segments `[line, col, count, has_count,
+/// is_region_entry, is_gap_region]` across multi-line blocks so every interior
+/// executable line receives its active execution count.
 pub fn parse(json: &str, meta: &LlvmCovMeta) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
     let export: LlvmCovExport = serde_json::from_str(json)?;
 
@@ -61,31 +62,76 @@ pub fn parse(json: &str, meta: &LlvmCovMeta) -> Result<(OmnivoreReport, Coverage
         return Err(ParseError::LlvmCov("No data entries in export".into()));
     }
 
-    let data = &export.data[0];
-    let mut files: Vec<FileCoverage> = Vec::new();
+    struct FileAccum {
+        lines: BTreeMap<i32, i64>,
+        branches_covered: i64,
+        branches_total: i64,
+    }
 
-    for file in &data.files {
-        let line_coverage = segments_to_lines(&file.segments);
-        if line_coverage.is_empty() {
-            continue;
+    let mut by_path: BTreeMap<String, FileAccum> = BTreeMap::new();
+    let mut has_totals = false;
+    let mut totals_lines_covered: i64 = 0;
+    let mut totals_lines_total: i64 = 0;
+    let mut totals_branches_covered: i64 = 0;
+    let mut totals_branches_total: i64 = 0;
+
+    for data in &export.data {
+        if let Some(totals) = &data.totals {
+            has_totals = true;
+            if let Some(l) = &totals.lines {
+                totals_lines_covered += l.covered;
+                totals_lines_total += l.count;
+            }
+            if let Some(b) = &totals.branches {
+                totals_branches_covered += b.covered;
+                totals_branches_total += b.count;
+            }
         }
 
-        let total = line_coverage.len() as f64;
-        let covered = line_coverage.iter().filter(|l| l.hit_count > 0).count() as f64;
+        for file in &data.files {
+            let line_map = segments_to_line_map(&file.segments);
+            if line_map.is_empty() {
+                continue;
+            }
+            let file_branches = file.summary.as_ref().and_then(|s| s.branches.as_ref());
+            let entry = by_path.entry(file.filename.clone()).or_insert_with(|| FileAccum {
+                lines: BTreeMap::new(),
+                branches_covered: 0,
+                branches_total: 0,
+            });
+            for (ln, count) in line_map {
+                let slot = entry.lines.entry(ln).or_insert(0);
+                *slot = (*slot).max(count);
+            }
+            if let Some(b) = file_branches {
+                entry.branches_covered = entry.branches_covered.max(b.covered);
+                entry.branches_total = entry.branches_total.max(b.count);
+            }
+        }
+    }
+
+    let mut files: Vec<FileCoverage> = Vec::with_capacity(by_path.len());
+    for (path, acc) in by_path {
+        let lines: Vec<LineCoverage> = acc
+            .lines
+            .into_iter()
+            .map(|(line_number, hit_count)| LineCoverage { line_number, hit_count })
+            .collect();
+        let total = lines.len() as f64;
+        let covered = lines.iter().filter(|l| l.hit_count > 0).count() as f64;
         let line_rate = if total > 0.0 { covered / total } else { 0.0 };
-
-        let file_branches = file.summary.as_ref().and_then(|s| s.branches.as_ref());
-        let branch_rate = file_branches.map(|b| b.percent / 100.0).unwrap_or(0.0);
-
+        let branch_rate = if acc.branches_total > 0 {
+            acc.branches_covered as f64 / acc.branches_total as f64
+        } else {
+            0.0
+        };
         files.push(FileCoverage {
-            path: file.filename.clone(),
+            path,
             line_rate,
             branch_rate,
-            lines: line_coverage,
-            // llvm-cov reports per-file branch counts directly; keeping them
-            // lets the dashboard weight rollups instead of averaging rates.
-            branches_covered: file_branches.map(|b| b.covered).unwrap_or(0),
-            branches_total: file_branches.map(|b| b.count).unwrap_or(0),
+            lines,
+            branches_covered: acc.branches_covered,
+            branches_total: acc.branches_total,
             source_content: None,
         });
     }
@@ -94,25 +140,26 @@ pub fn parse(json: &str, meta: &LlvmCovMeta) -> Result<(OmnivoreReport, Coverage
         return Err(ParseError::LlvmCov("No files with coverage data".into()));
     }
 
-    // Use totals from the export if available, otherwise compute from files
+    // Use export-level totals when a single data entry provides them; when
+    // multiple data entries were merged (overlapping files), derive from the
+    // deduplicated file map so shared files are not double-counted.
     let (lines_covered, lines_total, branches_covered, branches_total) =
-        if let Some(totals) = &data.totals {
-            let l = totals.lines.as_ref();
-            let b = totals.branches.as_ref();
+        if has_totals && export.data.len() == 1 {
             (
-                l.map(|m| m.covered).unwrap_or(0),
-                l.map(|m| m.count).unwrap_or(0),
-                b.map(|m| m.covered).unwrap_or(0),
-                b.map(|m| m.count).unwrap_or(0),
+                totals_lines_covered,
+                totals_lines_total,
+                totals_branches_covered,
+                totals_branches_total,
             )
         } else {
-            let mut lc: i64 = 0;
-            let mut lt: i64 = 0;
-            for f in &files {
-                lt += f.lines.len() as i64;
-                lc += f.lines.iter().filter(|l| l.hit_count > 0).count() as i64;
-            }
-            (lc, lt, 0, 0)
+            let lc: i64 = files
+                .iter()
+                .map(|f| f.lines.iter().filter(|l| l.hit_count > 0).count() as i64)
+                .sum();
+            let lt: i64 = files.iter().map(|f| f.lines.len() as i64).sum();
+            let bc: i64 = files.iter().map(|f| f.branches_covered).sum();
+            let bt: i64 = files.iter().map(|f| f.branches_total).sum();
+            (lc, lt, bc, bt)
         };
 
     let line_rate = if lines_total > 0 {
@@ -128,6 +175,10 @@ pub fn parse(json: &str, meta: &LlvmCovMeta) -> Result<(OmnivoreReport, Coverage
 
     let project_id = meta.project_id.clone().unwrap_or_else(|| "llvm-cov-project".into());
     let project_name = meta.project_name.clone().unwrap_or_else(|| "llvm-cov import".into());
+    let target_name = meta
+        .target
+        .clone()
+        .unwrap_or_else(|| target::RUST_LLVM_COV.into());
 
     let mut report = OmnivoreReport {
         version: "0.1.0".into(),
@@ -138,7 +189,7 @@ pub fn parse(json: &str, meta: &LlvmCovMeta) -> Result<(OmnivoreReport, Coverage
             name: project_name,
             commit_sha: meta.commit_sha.clone(),
             branch: meta.branch.clone(),
-            target: CoverageTarget::RustLlvmCov,
+            target: target_name,
             source: Some(source::LLVM_COV.into()),
         },
         coverage: CoverageSummary {
@@ -156,44 +207,67 @@ pub fn parse(json: &str, meta: &LlvmCovMeta) -> Result<(OmnivoreReport, Coverage
     Ok((report, snapshot))
 }
 
-/// Convert llvm-cov segments to per-line coverage.
+/// Convert llvm-cov region-transition segments to per-line coverage.
 ///
-/// Segments are `[line, column, count, has_count, is_region_entry, ...]`.
-/// We walk through segments and track the current execution count,
-/// emitting one LineCoverage per line that has `has_count = true`.
-fn segments_to_lines(segments: &[Vec<serde_json::Value>]) -> Vec<LineCoverage> {
-    use std::collections::BTreeMap;
-
+/// Segments are `[line, column, count, has_count, is_region_entry, is_gap_region?]`.
+/// Each segment marks where execution count *changes*; lines strictly between
+/// two segments inherit the active segment's count when `has_count && !is_gap`.
+fn segments_to_line_map(segments: &[Vec<serde_json::Value>]) -> BTreeMap<i32, i64> {
     let mut line_counts: BTreeMap<i32, i64> = BTreeMap::new();
+    let mut active: Option<(i32, i64)> = None; // (last_line, count)
 
     for seg in segments {
         if seg.len() < 4 {
             continue;
         }
-        let line = match seg[0].as_i64() {
-            Some(l) => l as i32,
-            None => continue,
+        let Some(line_i64) = seg[0].as_i64() else {
+            continue;
         };
-        let count = match seg[2].as_i64() {
-            Some(c) => c,
-            None => continue,
+        if !(1..=MAX_LINE_NUMBER as i64).contains(&line_i64) {
+            active = None;
+            continue;
+        }
+        let line = line_i64 as i32;
+        let col = seg[1].as_i64().unwrap_or(1);
+        let Some(count) = seg[2].as_i64() else {
+            continue;
         };
-        let has_count = match seg[3].as_bool().or_else(|| seg[3].as_i64().map(|n| n != 0)) {
-            Some(true) => true,
-            _ => continue,
-        };
+        let has_count = seg[3]
+            .as_bool()
+            .or_else(|| seg[3].as_i64().map(|n| n != 0))
+            .unwrap_or(false);
+        let is_gap = seg
+            .get(5)
+            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+            .unwrap_or(false);
 
-        if has_count {
-            // Take the max count if a line appears in multiple segments
+        // Carry the previous active region across interior lines up to `line`.
+        if let Some((prev_line, prev_count)) = active {
+            if line > prev_line {
+                // If this closing/transition segment starts past column 1 on
+                // `line`, the previous region still spans the prefix of `line`.
+                let end_line = if !has_count && col == 1 {
+                    line - 1
+                } else {
+                    line
+                };
+                for ln in (prev_line + 1)..=end_line {
+                    let entry = line_counts.entry(ln).or_insert(0);
+                    *entry = (*entry).max(prev_count);
+                }
+            }
+        }
+
+        if has_count && !is_gap {
             let entry = line_counts.entry(line).or_insert(0);
             *entry = (*entry).max(count);
+            active = Some((line, count));
+        } else {
+            active = None;
         }
     }
 
     line_counts
-        .into_iter()
-        .map(|(line_number, hit_count)| LineCoverage { line_number, hit_count })
-        .collect()
 }
 
 #[cfg(test)]
@@ -210,9 +284,11 @@ mod tests {
                         "filename": "src/main.rs",
                         "segments": [
                             [1, 1, 5, true, true],
+                            [2, 1, 0, false, false],
                             [3, 1, 0, true, true],
+                            [4, 1, 0, false, false],
                             [5, 1, 3, true, true],
-                            [7, 1, 0, false, false]
+                            [6, 1, 0, false, false]
                         ],
                         "summary": {
                             "lines": { "count": 3, "covered": 2, "percent": 66.67 },
@@ -247,6 +323,7 @@ mod tests {
             project_name: Some("Rust App".into()),
             commit_sha: Some("def456".into()),
             branch: Some("main".into()),
+            target: None,
         };
         let (report, snapshot) = parse(SAMPLE_LLVM_COV, &meta).unwrap();
 
@@ -254,9 +331,8 @@ mod tests {
         assert_eq!(report.project.id, "rust-app");
         assert_eq!(report.files.len(), 2);
 
-        // First file: 3 segments with has_count=true → lines 1(5), 3(0), 5(3)
-        assert_eq!(report.files[0].path, "src/main.rs");
-        assert_eq!(report.files[0].lines.len(), 3);
+        let main_rs = report.files.iter().find(|f| f.path == "src/main.rs").unwrap();
+        assert_eq!(main_rs.lines.len(), 3);
 
         // Totals from export
         assert_eq!(snapshot.lines_covered, 4);
@@ -264,6 +340,50 @@ mod tests {
         assert_eq!(snapshot.branches_covered, 1);
         assert_eq!(snapshot.branches_total, 2);
         assert_eq!(snapshot.file_count, 2);
+    }
+
+    #[test]
+    fn expands_multiline_region_between_segments() {
+        // Function starts on line 10 with count 4 and ends at line 14 col 2.
+        // Interior lines 11, 12, 13, 14 must inherit count 4.
+        let json = r#"{
+            "data": [{
+                "files": [{
+                    "filename": "src/fn.rs",
+                    "segments": [
+                        [10, 1, 4, true, true, false],
+                        [14, 2, 0, false, false, false]
+                    ]
+                }]
+            }]
+        }"#;
+        let (report, snapshot) = parse(json, &LlvmCovMeta::default()).unwrap();
+        let line_nums: Vec<(i32, i64)> = report.files[0]
+            .lines
+            .iter()
+            .map(|l| (l.line_number, l.hit_count))
+            .collect();
+        assert_eq!(line_nums, vec![(10, 4), (11, 4), (12, 4), (13, 4), (14, 4)]);
+        assert_eq!(snapshot.lines_covered, 5);
+        assert_eq!(snapshot.lines_total, 5);
+    }
+
+    #[test]
+    fn merges_multiple_data_entries_and_honors_custom_target() {
+        let json = r#"{
+            "data": [
+                { "files": [{ "filename": "src/a.rs", "segments": [[1,1,0,true,true],[2,1,0,false,false]] }] },
+                { "files": [{ "filename": "src/a.rs", "segments": [[1,1,3,true,true],[2,1,0,false,false]] }] }
+            ]
+        }"#;
+        let meta = LlvmCovMeta {
+            target: Some("integration".into()),
+            ..Default::default()
+        };
+        let (report, snapshot) = parse(json, &meta).unwrap();
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].lines[0].hit_count, 3);
+        assert_eq!(snapshot.target, "integration");
     }
 
     #[test]

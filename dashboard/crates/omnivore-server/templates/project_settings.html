@@ -13,6 +13,37 @@
 
 <div class="card">
   <div class="card-header">
+    <h2>Repository &amp; Source</h2>
+  </div>
+  <p class="settings-hint">Link a GitHub repository to enable inline source viewing, PR comments, and repository-scoped permissions.</p>
+  <form class="settings-form" method="post" action="/projects/{{ project.id }}/repository">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="settings-field">
+      <label for="github_repo">GitHub Repository</label>
+      <div class="settings-input-group" style="max-width:400px;">
+        <input type="text" id="github_repo" name="github_repo"
+               value="{{ self.project_github_repo() }}"
+               placeholder="owner/repo"
+               style="flex:1;">
+      </div>
+      <div class="settings-field-hint">Leave empty to unlink. Format: <code>owner/repo</code>.</div>
+    </div>
+    <div class="settings-field">
+      <label for="source_root">Source Root (optional)</label>
+      <div class="settings-input-group" style="max-width:400px;">
+        <input type="text" id="source_root" name="source_root"
+               value="{{ self.project_source_root() }}"
+               placeholder="e.g., packages/api or src/main/kotlin"
+               style="flex:1;">
+      </div>
+      <div class="settings-field-hint">Preferred subdirectory when resolving coverage paths inside a monorepo.</div>
+    </div>
+    <button type="submit" class="btn" style="margin-top:8px;">Save Repository</button>
+  </form>
+</div>
+
+<div class="card">
+  <div class="card-header">
     <h2>Coverage Thresholds</h2>
   </div>
   <p class="settings-hint">Override global defaults for this project. Leave empty to inherit.</p>

@@ -6,7 +6,17 @@ use crate::parsers::ParseError;
 /// Provenance comes from the report's own `project.source` (falling back to the
 /// Omnivore agent), so native reports keep their declared source.
 pub fn parse(json: &str) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
+    parse_with_target(json, None)
+}
+
+pub fn parse_with_target(
+    json: &str,
+    target_override: Option<&str>,
+) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
     let mut report: OmnivoreReport = serde_json::from_str(json)?;
+    if let Some(t) = target_override {
+        report.project.target = t.to_string();
+    }
     let snapshot = CoverageSnapshot::from_report(&mut report, None);
     Ok((report, snapshot))
 }

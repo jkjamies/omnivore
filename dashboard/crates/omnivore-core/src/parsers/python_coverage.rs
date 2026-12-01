@@ -1,6 +1,6 @@
 use crate::model::coverage::{
-    source, CoverageSummary, CoverageSnapshot, CoverageTarget, FileCoverage, LineCoverage,
-    OmnivoreReport, ProjectInfo,
+    source, CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport,
+    ProjectInfo,
 };
 use crate::parsers::{IngestMeta, ParseError};
 use serde::Deserialize;
@@ -127,6 +127,10 @@ pub fn parse(input: &str, meta: &PythonCoverageMeta) -> Result<(OmnivoreReport, 
 
     let project_id = meta.project_id.clone().unwrap_or_else(|| "python-project".into());
     let project_name = meta.project_name.clone().unwrap_or_else(|| "python import".into());
+    let target_name = meta
+        .target
+        .clone()
+        .unwrap_or_else(|| crate::model::coverage::target::PYTHON_COVERAGE.into());
 
     let mut report = OmnivoreReport {
         version: "0.1.0".into(),
@@ -137,7 +141,7 @@ pub fn parse(input: &str, meta: &PythonCoverageMeta) -> Result<(OmnivoreReport, 
             name: project_name,
             commit_sha: meta.commit_sha.clone(),
             branch: meta.branch.clone(),
-            target: CoverageTarget::PythonCoverage,
+            target: target_name,
             source: Some(source::PYTHON_COVERAGE.into()),
         },
         coverage: CoverageSummary {
@@ -209,6 +213,7 @@ mod tests {
             project_name: Some("My Python Project".into()),
             commit_sha: Some("abc123".into()),
             branch: Some("main".into()),
+            target: None,
         };
         let (report, snapshot) = parse(SAMPLE_COVERAGE, &meta).unwrap();
 

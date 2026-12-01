@@ -157,7 +157,7 @@
           </tr>
         </thead>
         <tbody>
-          {{ self.render_file_tree(t.file_tree, 0)|safe }}
+          {{ self.render_file_tree(t.file_tree, t.target, t.source, 0)|safe }}
         </tbody>
       </table>
     </div>
@@ -199,7 +199,7 @@
       <tbody>
         {% for h in self.hotspots() %}
         <tr>
-          <td><a href="/projects/{{ project.id }}/files/{{ h.path }}" class="file-path">{{ h.path }}</a></td>
+          <td><a href="/projects/{{ project.id }}/files/{{ h.path }}{{ self.series_query(h.target, h.source) }}" class="file-path">{{ h.path }}</a></td>
           <td><span class="hotspot-uncovered">{{ h.uncovered_lines }}</span> <span class="hotspot-total">/ {{ h.total_lines }}</span></td>
           <td><span style="font-weight:600;color:{{ self.rate_color(h.line_rate) }}">{{ self.fmt_pct(h.line_rate) }}%</span></td>
           <td><div class="coverage-bar"><div class="coverage-bar-fill" style="width:{{ self.fmt_pct(h.line_rate) }}%;--rate:{{ h.line_rate }};"></div></div></td>

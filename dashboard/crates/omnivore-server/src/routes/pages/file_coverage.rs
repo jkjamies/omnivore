@@ -1,5 +1,5 @@
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Html;
 use axum_extra::extract::cookie::CookieJar;
@@ -7,8 +7,9 @@ use omnivore_core::model::coverage::FileCoverage;
 use omnivore_core::model::project::Project;
 use omnivore_core::storage::Database;
 
-use super::{fmt_delta_html, fmt_pct_val, html_escape, rate_color_val};
+use super::{fmt_delta_html, fmt_pct_val, html_escape, rate_color_val, url_encode_query};
 use crate::routes::auth;
+use crate::routes::coverage::SeriesParams;
 
 /// Ceiling on rows rendered when there is no source to show alongside them.
 ///
@@ -37,6 +38,8 @@ struct FileCoveragePage {
     project: Project,
     file_path: String,
     file: FileCoverage,
+    target: String,
+    source: String,
     line_delta: Option<f64>,
     branch_delta: Option<f64>,
 }
@@ -56,6 +59,12 @@ impl FileCoveragePage {
     }
     fn total_count(&self) -> usize {
         self.file.lines.len()
+    }
+    fn encoded_target(&self) -> String {
+        url_encode_query(&self.target)
+    }
+    fn encoded_source(&self) -> String {
+        url_encode_query(&self.source)
     }
     fn line_rows(&self) -> Vec<LineRow> {
         let mut hit_map = std::collections::HashMap::new();
@@ -109,6 +118,7 @@ impl FileCoveragePage {
 pub async fn file_coverage_page(
     State(db): State<Database>,
     Path((project_id, file_path)): Path<(String, String)>,
+    Query(series_params): Query<SeriesParams>,
 ) -> Result<Html<String>, StatusCode> {
     let project = db
         .get_project(&project_id)
@@ -116,9 +126,18 @@ pub async fn file_coverage_page(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let (file, line_delta, branch_delta) = find_file_with_delta(&db, &project_id, &file_path).await?;
+    let (file, target, source, line_delta, branch_delta) =
+        find_file_with_delta(&db, &project_id, &file_path, &series_params).await?;
 
-    let page = FileCoveragePage { project, file_path, file, line_delta, branch_delta };
+    let page = FileCoveragePage {
+        project,
+        file_path,
+        file,
+        target,
+        source,
+        line_delta,
+        branch_delta,
+    };
     let html = page.render().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Html(html))
 }
@@ -127,6 +146,7 @@ pub async fn file_source_fragment(
     State(db): State<Database>,
     jar: CookieJar,
     Path((project_id, file_path)): Path<(String, String)>,
+    Query(series_params): Query<SeriesParams>,
 ) -> Result<Html<String>, StatusCode> {
     let project = db
         .get_project(&project_id)
@@ -134,7 +154,8 @@ pub async fn file_source_fragment(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let mut file = find_file_across_targets(&db, &project_id, &file_path).await?;
+    let (mut file, commit_sha, target, source) =
+        find_file_across_targets(&db, &project_id, &file_path, &series_params).await?;
 
     // Source viewing is gated separately from coverage numbers. This endpoint
     // reaches into GitHub with a *token* — the caller's if they are logged in,
@@ -163,7 +184,10 @@ pub async fn file_source_fragment(
             }
         }
 
-        let commit_ref = "";
+        // Pin source lookups to the snapshot's commit SHA when available so
+        // coverage line numbers always align with the exact source revision.
+        let pinned_sha = commit_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let commit_ref = pinned_sha.unwrap_or("");
         if let Ok(Some(cached)) = db.get_cached_source(repo, &file_path, commit_ref).await {
             file.source_content = Some(cached);
         } else {
@@ -187,10 +211,12 @@ pub async fn file_source_fragment(
                 tracing::info!("Source fetch with no token (public repos only)");
             }
 
-            // Resolve the coverage path to the actual repo path via Git Trees API
+            // Resolve the coverage path to the actual repo path via Git Trees API,
+            // preferring candidates under project.source_root when configured.
             let resolved = omnivore_core::github::source::resolve_file_path(
                 repo,
                 &file_path,
+                project.source_root.as_deref(),
                 effective_token,
             )
             .await;
@@ -199,7 +225,7 @@ pub async fn file_source_fragment(
                 let content = omnivore_core::github::source::fetch_source(
                     repo,
                     &repo_path,
-                    None,
+                    pinned_sha,
                     effective_token,
                 )
                 .await;
@@ -215,6 +241,8 @@ pub async fn file_source_fragment(
         project,
         file_path,
         file,
+        target,
+        source,
         line_delta: None,
         branch_delta: None,
     };
@@ -253,15 +281,31 @@ pub async fn file_source_fragment(
     Ok(Html(html))
 }
 
+fn filter_series(
+    series: Vec<(String, String)>,
+    params: &SeriesParams,
+) -> Vec<(String, String)> {
+    let want_target = params.target.as_deref().filter(|s| !s.is_empty());
+    let want_source = params.source.as_deref().filter(|s| !s.is_empty());
+    series
+        .into_iter()
+        .filter(|(t, s)| {
+            want_target.is_none_or(|wt| wt.eq_ignore_ascii_case(t))
+                && want_source.is_none_or(|ws| ws.eq_ignore_ascii_case(s))
+        })
+        .collect()
+}
+
 async fn find_file_across_targets(
     db: &Database,
     project_id: &str,
     file_path: &str,
-) -> Result<FileCoverage, StatusCode> {
-    let series = db
-        .get_series_for_project(project_id)
-        .await
-        .unwrap_or_default();
+    params: &SeriesParams,
+) -> Result<(FileCoverage, Option<String>, String, String), StatusCode> {
+    let series = filter_series(
+        db.get_series_for_project(project_id).await.unwrap_or_default(),
+        params,
+    );
 
     for (tname, sname) in &series {
         if let Ok(Some(snap)) = db.get_latest_snapshot_by_series(project_id, tname, sname).await {
@@ -271,7 +315,7 @@ async fn find_file_across_targets(
                 .and_then(|json| serde_json::from_str(json).ok())
                 .unwrap_or_default();
             if let Some(f) = files.into_iter().find(|f| f.path == file_path) {
-                return Ok(f);
+                return Ok((f, snap.commit_sha, tname.clone(), sname.clone()));
             }
         }
     }
@@ -283,11 +327,12 @@ async fn find_file_with_delta(
     db: &Database,
     project_id: &str,
     file_path: &str,
-) -> Result<(FileCoverage, Option<f64>, Option<f64>), StatusCode> {
-    let series = db
-        .get_series_for_project(project_id)
-        .await
-        .unwrap_or_default();
+    params: &SeriesParams,
+) -> Result<(FileCoverage, String, String, Option<f64>, Option<f64>), StatusCode> {
+    let series = filter_series(
+        db.get_series_for_project(project_id).await.unwrap_or_default(),
+        params,
+    );
 
     for (tname, sname) in &series {
         let snaps = db
@@ -316,7 +361,7 @@ async fn find_file_with_delta(
                 } else {
                     (None, None)
                 };
-                return Ok((f, line_delta, branch_delta));
+                return Ok((f, tname.clone(), sname.clone(), line_delta, branch_delta));
             }
         }
     }
