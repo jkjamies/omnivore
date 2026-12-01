@@ -1,12 +1,13 @@
 use crate::model::api_key::{ApiKey, ApiKeyCreated};
-use crate::model::coverage::CoverageSnapshot;
+use crate::model::coverage::{CoverageSnapshot, SnapshotSummary};
 use crate::model::project::{CreateProject, Project};
 use crate::model::session::Session;
 use crate::model::settings::GlobalSettings;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
+    SqliteSynchronous,
 };
 use std::str::FromStr;
 use std::time::Duration;
@@ -65,6 +66,7 @@ impl Database {
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
+            .auto_vacuum(SqliteAutoVacuum::Incremental)
             .busy_timeout(Duration::from_secs(5));
 
         let pool = SqlitePoolOptions::new()
@@ -1312,6 +1314,135 @@ impl Database {
         .await
     }
 
+    // -- Lightweight summary-only snapshot queries (omit files_json / dependencies_json) --
+
+    /// Latest snapshot metadata for a project without loading JSON blobs.
+    pub async fn get_latest_snapshot_summary(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<SnapshotSummary>, sqlx::Error> {
+        sqlx::query_as!(
+            SnapshotSummary,
+            r#"SELECT id as "id!: String", project_id,
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target, source, line_rate, branch_rate,
+                      lines_covered, lines_total,
+                      branches_covered, branches_total, file_count,
+                      created_at as "created_at!: DateTime<Utc>"
+               FROM coverage_snapshots
+               WHERE project_id = ?
+               ORDER BY created_at DESC
+               LIMIT 1"#,
+            project_id
+        )
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Check whether the project's latest snapshot carries a dependency graph
+    /// without transferring the blob.
+    pub async fn has_dependencies_on_latest_snapshot(
+        &self,
+        project_id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let has: Option<i32> = sqlx::query_scalar(
+            "SELECT CASE WHEN dependencies_json IS NOT NULL THEN 1 ELSE 0 END
+             FROM coverage_snapshots
+             WHERE project_id = ?
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(has.unwrap_or(0) != 0)
+    }
+
+    /// Recent snapshot summaries for a project (most-recent first) without JSON blobs.
+    pub async fn get_snapshot_summaries_for_project(
+        &self,
+        project_id: &str,
+        limit: i64,
+    ) -> Result<Vec<SnapshotSummary>, sqlx::Error> {
+        sqlx::query_as!(
+            SnapshotSummary,
+            r#"SELECT id as "id!: String", project_id,
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target, source, line_rate, branch_rate,
+                      lines_covered, lines_total,
+                      branches_covered, branches_total, file_count,
+                      created_at as "created_at!: DateTime<Utc>"
+               FROM coverage_snapshots
+               WHERE project_id = ?
+               ORDER BY created_at DESC
+               LIMIT ?"#,
+            project_id,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Latest snapshot summary for a `(target, source)` series without JSON blobs.
+    pub async fn get_latest_snapshot_summary_by_series(
+        &self,
+        project_id: &str,
+        target: &str,
+        source: &str,
+    ) -> Result<Option<SnapshotSummary>, sqlx::Error> {
+        sqlx::query_as!(
+            SnapshotSummary,
+            r#"SELECT id as "id!: String", project_id,
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target, source, line_rate, branch_rate,
+                      lines_covered, lines_total,
+                      branches_covered, branches_total, file_count,
+                      created_at as "created_at!: DateTime<Utc>"
+               FROM coverage_snapshots
+               WHERE project_id = ? AND target = ? AND source = ?
+               ORDER BY created_at DESC
+               LIMIT 1"#,
+            project_id,
+            target,
+            source
+        )
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Trend summaries (most-recent first) for a `(target, source)` series without JSON blobs.
+    pub async fn get_snapshot_summaries_by_series(
+        &self,
+        project_id: &str,
+        target: &str,
+        source: &str,
+        limit: i64,
+    ) -> Result<Vec<SnapshotSummary>, sqlx::Error> {
+        sqlx::query_as!(
+            SnapshotSummary,
+            r#"SELECT id as "id!: String", project_id,
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target, source, line_rate, branch_rate,
+                      lines_covered, lines_total,
+                      branches_covered, branches_total, file_count,
+                      created_at as "created_at!: DateTime<Utc>"
+               FROM coverage_snapshots
+               WHERE project_id = ? AND target = ? AND source = ?
+               ORDER BY created_at DESC
+               LIMIT ?"#,
+            project_id,
+            target,
+            source,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
     // -- Source cache --
 
     /// How long cached source stays servable when it was fetched without a
@@ -1768,6 +1899,17 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         sqlx::query("DELETE FROM permission_cache WHERE expires_at <= ?")
             .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Reclaim freed pages and checkpoint the WAL without blocking readers.
+    pub async fn reclaim_space(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("PRAGMA incremental_vacuum(200)")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
             .execute(&self.pool)
             .await?;
         Ok(())

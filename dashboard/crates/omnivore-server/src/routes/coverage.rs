@@ -6,8 +6,8 @@ use axum::{
 use omnivore_core::github;
 use omnivore_core::model::coverage::{target as coverage_target, CoverageSnapshot, DependencyGraph};
 use omnivore_core::parsers::{
-    go_coverprofile, jacoco_xml, lcov, llvm_cov, omnivore_json, python_coverage, CoverageFormat,
-    IngestMeta,
+    cobertura_xml, go_coverprofile, jacoco_xml, lcov, llvm_cov, omnivore_json, python_coverage,
+    CoverageFormat, IngestMeta,
 };
 use omnivore_core::storage::Database;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Deserialize, Default)]
 pub struct IngestParams {
     /// Explicit format: "omnivore", "lcov", "llvm-cov", "go", "python", "kover",
-    /// or "jacoco". Auto-detected from the body if omitted.
+    /// "jacoco", or "cobertura". Auto-detected from the body if omitted.
     pub format: Option<String>,
     /// Optional coverage target/flag override (e.g. "unit", "integration",
     /// "JVM_UNIT", "ANDROID_INSTRUMENTED"). Supported across all formats.
@@ -70,7 +70,7 @@ pub async fn ingest_coverage(
 
     let format = match &params.format {
         Some(f) => CoverageFormat::from_str_loose(f)
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("Unknown format: {f}. Use omnivore, lcov, llvm-cov, go, python, kover, or jacoco")))?,
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("Unknown format: {f}. Use omnivore, lcov, llvm-cov, go, python, kover, jacoco, or cobertura")))?,
         None => CoverageFormat::detect(&body)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Could not detect format. Specify ?format= query parameter".into()))?,
     };
@@ -128,6 +128,10 @@ pub async fn ingest_coverage(
                 .unwrap_or(coverage_target::JVM_UNIT);
             jacoco_xml::parse(&body, &meta, target, format.source())
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JaCoCo/Kover XML: {e}")))?
+        }
+        CoverageFormat::Cobertura => {
+            cobertura_xml::parse(&body, &meta)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid Cobertura XML: {e}")))?
         }
     };
 
@@ -386,7 +390,9 @@ pub(crate) async fn resolve_series_or_newest(
                 params.target().is_none_or(|want| want.eq_ignore_ascii_case(t))
                     && params.source().is_none_or(|want| want.eq_ignore_ascii_case(s))
             }) {
-                let Ok(Some(latest)) = db.get_latest_snapshot_by_series(project_id, &t, &s).await
+                let Ok(Some(latest)) = db
+                    .get_latest_snapshot_summary_by_series(project_id, &t, &s)
+                    .await
                 else {
                     continue;
                 };
@@ -429,7 +435,7 @@ pub async fn get_trend(
     let (target, source) = resolve_series(&db, &project_id, &series).await?;
 
     let snapshots = db
-        .get_snapshots_for_project_by_series(&project_id, &target, &source, limit)
+        .get_snapshot_summaries_by_series(&project_id, &target, &source, limit)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 

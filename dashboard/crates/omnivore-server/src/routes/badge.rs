@@ -79,7 +79,7 @@ async fn resolve_badge_snapshot(
     db: &Database,
     project_id: &str,
     params: &BadgeQuery,
-) -> Option<omnivore_core::model::coverage::CoverageSnapshot> {
+) -> Option<omnivore_core::model::coverage::SnapshotSummary> {
     let series = db.get_series_for_project(project_id).await.ok()?;
 
     let wanted_target = params.target.as_deref().filter(|s| !s.is_empty());
@@ -98,7 +98,7 @@ async fn resolve_badge_snapshot(
         _ => return None,
     };
 
-    db.get_latest_snapshot_by_series(project_id, target, source)
+    db.get_latest_snapshot_summary_by_series(project_id, target, source)
         .await
         .ok()
         .flatten()

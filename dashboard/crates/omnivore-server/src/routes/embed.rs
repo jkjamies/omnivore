@@ -43,7 +43,7 @@ pub async fn trend_embed(
     let selection = SeriesParams { target: params.target.clone(), source: params.source.clone() };
     let snapshots = match resolve_series_or_newest(&db, &project_id, &selection).await {
         Some((target, source)) => db
-            .get_snapshots_for_project_by_series(&project_id, &target, &source, limit)
+            .get_snapshot_summaries_by_series(&project_id, &target, &source, limit)
             .await
             .unwrap_or_default(),
         None => Vec::new(),

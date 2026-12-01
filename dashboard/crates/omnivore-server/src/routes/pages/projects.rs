@@ -2,7 +2,7 @@ use askama::Template;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Html;
-use omnivore_core::model::coverage::CoverageSnapshot;
+use omnivore_core::model::coverage::SnapshotSummary;
 use omnivore_core::model::project::Project;
 use omnivore_core::storage::{ActivityEntry, Database};
 
@@ -10,7 +10,7 @@ use super::{fmt_delta_html, fmt_pct_val, rate_color_with_threshold, TargetSnapsh
 
 pub struct ProjectWithLatest {
     pub project: Project,
-    pub latest: Option<CoverageSnapshot>,
+    pub latest: Option<SnapshotSummary>,
     pub targets: Vec<TargetSnapshot>,
     pub effective_line_threshold: f64,
     pub effective_line_warn_threshold: f64,
@@ -68,7 +68,7 @@ pub async fn projects_page(
     let mut items = Vec::with_capacity(projects.len());
     for project in projects {
         let latest = db
-            .get_latest_snapshot(&project.id)
+            .get_latest_snapshot_summary(&project.id)
             .await
             .unwrap_or(None);
 
@@ -80,12 +80,12 @@ pub async fn projects_page(
         let mut sparkline_points: Vec<f64> = Vec::new();
         for (tname, sname) in &series {
             let snaps = db
-                .get_snapshots_for_project_by_series(&project.id, tname, sname, 15)
+                .get_snapshot_summaries_by_series(&project.id, tname, sname, 15)
                 .await
                 .unwrap_or_default();
             if let Some(snap) = snaps.first() {
                 let prev = snaps.get(1);
-                targets.push(TargetSnapshot::from_snapshot(snap, prev, vec![]));
+                targets.push(TargetSnapshot::from_summary(snap, prev, vec![]));
             }
             // Use the first series' trend for the sparkline
             if sparkline_points.is_empty() {
