@@ -171,13 +171,10 @@ docker run -d \
 Update your upload targets to use the NAS IP:
 
 ```sh
-# Gradle plugin (gradle.properties or env var)
-omnivore.dashboardUrl=http://<qnap-ip>:3000
-
-# curl (Rust, Go, Python test rigs)
-curl -X POST "http://<qnap-ip>:3000/api/v1/ingest/coverage?format=llvm-cov&project_id=my-project" \
+# curl (Kover, JaCoCo, Rust, Go, Python, lcov)
+curl -X POST "http://<qnap-ip>:3000/api/v1/ingest/coverage?format=kover&project_id=my-project" \
   -H "X-API-Key: omni_xxx" \
-  --data-binary @coverage.json
+  --data-binary @build/reports/kover/report.xml
 
 # GitHub Actions
 env:

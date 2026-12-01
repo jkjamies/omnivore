@@ -4,9 +4,6 @@ pluginManagement {
         mavenCentral()
         google()
     }
-
-    // Resolve the Omnivore plugin from the local coverage-plugin build
-    includeBuild("../../coverage-plugin")
 }
 
 @Suppress("UnstableApiUsage")
