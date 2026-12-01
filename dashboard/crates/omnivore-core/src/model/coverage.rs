@@ -56,62 +56,49 @@ pub struct ProjectInfo {
     pub commit_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    pub target: CoverageTarget,
+    /// Execution target / flag (e.g., `JVM_UNIT`, `ANDROID_INSTRUMENTED`,
+    /// `unit`, `integration`). Accepts any validated target/flag string so
+    /// polyglot projects can partition coverage suites freely.
+    pub target: String,
     /// Provenance — which tool produced this report (see [`source`]). Optional in
     /// the wire format; defaults to the Omnivore agent when a report omits it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum CoverageTarget {
-    JvmUnit,
-    AndroidInstrumented,
-    IosUnit,
-    KotlinNative,
-    Composite,
-    RustLlvmCov,
-    GoCover,
-    PythonCoverage,
-    Lcov,
-}
+/// Well-known canonical target names (kept for defaults and legacy aliases;
+/// any validated target/flag string is accepted by the API).
+pub mod target {
+    pub const JVM_UNIT: &str = "JVM_UNIT";
+    pub const ANDROID_INSTRUMENTED: &str = "ANDROID_INSTRUMENTED";
+    pub const IOS_UNIT: &str = "IOS_UNIT";
+    pub const KOTLIN_NATIVE: &str = "KOTLIN_NATIVE";
+    pub const COMPOSITE: &str = "COMPOSITE";
+    pub const RUST_LLVM_COV: &str = "RUST_LLVM_COV";
+    pub const GO_COVER: &str = "GO_COVER";
+    pub const PYTHON_COVERAGE: &str = "PYTHON_COVERAGE";
+    pub const LCOV: &str = "LCOV";
 
-impl CoverageTarget {
-    /// Canonical `SCREAMING_SNAKE_CASE` string — matches the serde representation
-    /// and the values documented for the `target` column. Use this when persisting
-    /// or comparing targets so stored values stay consistent (rather than the
-    /// `Debug`/PascalCase form).
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            CoverageTarget::JvmUnit => "JVM_UNIT",
-            CoverageTarget::AndroidInstrumented => "ANDROID_INSTRUMENTED",
-            CoverageTarget::IosUnit => "IOS_UNIT",
-            CoverageTarget::KotlinNative => "KOTLIN_NATIVE",
-            CoverageTarget::Composite => "COMPOSITE",
-            CoverageTarget::RustLlvmCov => "RUST_LLVM_COV",
-            CoverageTarget::GoCover => "GO_COVER",
-            CoverageTarget::PythonCoverage => "PYTHON_COVERAGE",
-            CoverageTarget::Lcov => "LCOV",
+    /// Normalize legacy PascalCase aliases (e.g. `JvmUnit` → `JVM_UNIT`) while
+    /// preserving custom flags (e.g. `unit`, `integration`, `e2e`) as-is.
+    pub fn normalize(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if !crate::validation::is_valid_target(trimmed) {
+            return None;
         }
-    }
-
-    /// Parse a target from a user-supplied string (case-insensitive, accepts the
-    /// canonical `SCREAMING_SNAKE_CASE` or the PascalCase `Debug` form). Used for
-    /// the optional `?target=` ingest override.
-    pub fn from_str_loose(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_uppercase().replace('-', "_").as_str() {
-            "JVM_UNIT" | "JVMUNIT" => Some(CoverageTarget::JvmUnit),
-            "ANDROID_INSTRUMENTED" | "ANDROIDINSTRUMENTED" => Some(CoverageTarget::AndroidInstrumented),
-            "IOS_UNIT" | "IOSUNIT" => Some(CoverageTarget::IosUnit),
-            "KOTLIN_NATIVE" | "KOTLINNATIVE" => Some(CoverageTarget::KotlinNative),
-            "COMPOSITE" => Some(CoverageTarget::Composite),
-            "RUST_LLVM_COV" | "RUSTLLVMCOV" => Some(CoverageTarget::RustLlvmCov),
-            "GO_COVER" | "GOCOVER" => Some(CoverageTarget::GoCover),
-            "PYTHON_COVERAGE" | "PYTHONCOVERAGE" => Some(CoverageTarget::PythonCoverage),
-            "LCOV" => Some(CoverageTarget::Lcov),
-            _ => None,
-        }
+        let canonical = match trimmed.to_ascii_uppercase().replace('-', "_").as_str() {
+            "JVM_UNIT" | "JVMUNIT" => JVM_UNIT,
+            "ANDROID_INSTRUMENTED" | "ANDROIDINSTRUMENTED" => ANDROID_INSTRUMENTED,
+            "IOS_UNIT" | "IOSUNIT" => IOS_UNIT,
+            "KOTLIN_NATIVE" | "KOTLINNATIVE" => KOTLIN_NATIVE,
+            "COMPOSITE" => COMPOSITE,
+            "RUST_LLVM_COV" | "RUSTLLVMCOV" => RUST_LLVM_COV,
+            "GO_COVER" | "GOCOVER" => GO_COVER,
+            "PYTHON_COVERAGE" | "PYTHONCOVERAGE" => PYTHON_COVERAGE,
+            "LCOV" => LCOV,
+            _ => return Some(trimmed.to_string()),
+        };
+        Some(canonical.to_string())
     }
 }
 
@@ -331,7 +318,7 @@ impl CoverageSnapshot {
             project_id: report.project.id.clone(),
             commit_sha: report.project.commit_sha.clone(),
             branch: report.project.branch.clone(),
-            target: report.project.target.as_str().to_string(),
+            target: report.project.target.clone(),
             source,
             line_rate: report.coverage.line_rate,
             branch_rate: report.coverage.branch_rate,

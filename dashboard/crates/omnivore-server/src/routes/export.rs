@@ -22,31 +22,41 @@ pub async fn export_report(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let target_names = db
-        .get_targets_for_project(&project_id)
+    let series = db
+        .get_series_for_project(&project_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Get "current" snapshots — either from the user-picked snapshot or latest per target
+    // Get "current" snapshots — either from the user-picked snapshot or latest per series
     let mut current_snapshots = Vec::new();
     if let Some(current_id) = &params.current {
         if !current_id.is_empty() {
             if let Ok(Some(picked)) = db.get_snapshot_by_id(current_id).await {
-                let picked_date = picked.created_at.to_rfc3339();
-                for tname in &target_names {
-                    if let Ok(Some(snap)) = db
-                        .get_snapshot_closest_to_date(&project_id, tname, &picked_date)
-                        .await
-                    {
-                        current_snapshots.push(snap);
+                if picked.project_id == project_id {
+                    let picked_date = picked.created_at.to_rfc3339();
+                    for (tname, sname) in &series {
+                        if let Ok(Some(snap)) = db
+                            .get_snapshot_closest_to_date_by_series(
+                                &project_id,
+                                tname,
+                                sname,
+                                &picked_date,
+                            )
+                            .await
+                        {
+                            current_snapshots.push(snap);
+                        }
                     }
                 }
             }
         }
     }
     if current_snapshots.is_empty() {
-        for tname in &target_names {
-            if let Ok(Some(snap)) = db.get_latest_snapshot_by_target(&project_id, tname).await {
+        for (tname, sname) in &series {
+            if let Ok(Some(snap)) = db
+                .get_latest_snapshot_by_series(&project_id, tname, sname)
+                .await
+            {
                 current_snapshots.push(snap);
             }
         }
@@ -56,21 +66,28 @@ pub async fn export_report(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    // Get baseline snapshots per target
+    // Get baseline snapshots per series
     let mut baseline_snapshots: Vec<Option<_>> = Vec::new();
     let baseline_id = params.baseline.as_deref().filter(|s| !s.is_empty());
 
     if let Some(baseline_id) = baseline_id {
         if let Ok(Some(baseline_snap)) = db.get_snapshot_by_id(baseline_id).await {
-            let baseline_date = baseline_snap.created_at.to_rfc3339();
-            for tname in &target_names {
-                let snap = db
-                    .get_snapshot_closest_to_date(&project_id, tname, &baseline_date)
-                    .await
-                    .ok()
-                    .flatten();
-                let snap = snap.filter(|s| current_snapshots.iter().all(|c| c.id != s.id));
-                baseline_snapshots.push(snap);
+            if baseline_snap.project_id == project_id {
+                let baseline_date = baseline_snap.created_at.to_rfc3339();
+                for (tname, sname) in &series {
+                    let snap = db
+                        .get_snapshot_closest_to_date_by_series(
+                            &project_id,
+                            tname,
+                            sname,
+                            &baseline_date,
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                    let snap = snap.filter(|s| current_snapshots.iter().all(|c| c.id != s.id));
+                    baseline_snapshots.push(snap);
+                }
             }
         }
     }

@@ -215,6 +215,12 @@ impl ProjectSettingsPage {
     fn project_tags(&self) -> String {
         self.project.tags.clone().unwrap_or_default()
     }
+    fn project_github_repo(&self) -> String {
+        self.project.github_repo.clone().unwrap_or_default()
+    }
+    fn project_source_root(&self) -> String {
+        self.project.source_root.clone().unwrap_or_default()
+    }
     fn fmt_key_date(&self, key: &ApiKey) -> String {
         key.created_at.format("%Y-%m-%d %H:%M").to_string()
     }
@@ -378,6 +384,55 @@ pub async fn save_project_ratchet(
         .map(|v| (v / 100.0).clamp(0.0, 1.0));
 
     db.update_project_ratchet(&project_id, enabled, line_floor, branch_floor)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+
+    Ok(Redirect::to(&format!("/projects/{}/settings", project_id)))
+}
+
+// -- Project repository & source root --
+
+#[derive(Deserialize)]
+pub struct ProjectRepositoryForm {
+    /// Anti-CSRF token; see routes::csrf.
+    #[serde(default)]
+    csrf_token: Option<String>,
+    github_repo: Option<String>,
+    source_root: Option<String>,
+}
+
+pub async fn save_project_repository(
+    State(db): State<Database>,
+    Path(project_id): Path<String>,
+    jar: CookieJar,
+    Form(form): Form<ProjectRepositoryForm>,
+) -> Result<Redirect, Response> {
+    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+
+    let github_repo = form
+        .github_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(repo) = github_repo {
+        if !omnivore_core::validation::is_valid_repo_slug(repo) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid GitHub repository slug. Expected 'owner/repo'.",
+            )
+                .into_response());
+        }
+    }
+
+    let source_root = form
+        .source_root
+        .as_deref()
+        .map(str::trim)
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty());
+
+    db.set_project_repository(&project_id, github_repo, source_root)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 

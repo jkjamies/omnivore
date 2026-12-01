@@ -1,92 +1,118 @@
 use crate::model::coverage::{
-    source, CoverageSummary, CoverageSnapshot, CoverageTarget, FileCoverage, LineCoverage,
-    OmnivoreReport, ProjectInfo,
+    source, target, CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport,
+    ProjectInfo,
 };
 use crate::parsers::{IngestMeta, ParseError};
+use std::collections::BTreeMap;
 
 /// Metadata not present in lcov format — must be supplied externally.
 pub type LcovMeta = IngestMeta;
 
 /// Parse an lcov-format coverage report.
 ///
-/// lcov records:
-/// - `TN:<test name>` — test name (ignored)
-/// - `SF:<path>` — start of source file
-/// - `DA:<line>,<count>` — line execution count
-/// - `BRDA:<line>,<block>,<branch>,<taken>` — branch data
-/// - `LF:<count>` — lines found
-/// - `LH:<count>` — lines hit
-/// - `BRF:<count>` — branches found
-/// - `BRH:<count>` — branches hit
-/// - `end_of_record` — end of source file block
+/// Merges repeated `SF:` sections and duplicate `DA:` lines for the same file
+/// (common in combined test-suite lcov traces) so files and lines are never
+/// double-counted.
 pub fn parse(input: &str, meta: &LcovMeta) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
-    let mut files: Vec<FileCoverage> = Vec::new();
-    let mut current_path: Option<String> = None;
-    let mut current_lines: Vec<LineCoverage> = Vec::new();
+    struct FileAccum {
+        lines: BTreeMap<i32, i64>,
+        /// Branch hits keyed by `(line, block, branch)` when `BRDA:` records are
+        /// present, so merging duplicate `SF:` blocks unions branch hits cleanly.
+        brda: BTreeMap<(i32, String, String), i64>,
+        /// Fallback `BRF`/`BRH` totals for blocks that omit `BRDA:`.
+        summary_brf: i64,
+        summary_brh: i64,
+    }
 
-    // Aggregate branch counters per file
-    let mut total_branches_found: i64 = 0;
-    let mut total_branches_hit: i64 = 0;
-    let mut file_brf: i64 = 0;
-    let mut file_brh: i64 = 0;
+    let mut by_path: BTreeMap<String, FileAccum> = BTreeMap::new();
+    let mut current_path: Option<String> = None;
+    let mut block_has_brda = false;
+    let mut block_brf: i64 = 0;
+    let mut block_brh: i64 = 0;
+
+    let flush_block = |path_opt: &mut Option<String>,
+                       by_path: &mut BTreeMap<String, FileAccum>,
+                       has_brda: &mut bool,
+                       brf: &mut i64,
+                       brh: &mut i64| {
+        if let Some(path) = path_opt.take() {
+            if !*has_brda && *brf > 0 {
+                if let Some(acc) = by_path.get_mut(&path) {
+                    acc.summary_brf = acc.summary_brf.max(*brf);
+                    acc.summary_brh = acc.summary_brh.max(*brh);
+                }
+            }
+        }
+        *has_brda = false;
+        *brf = 0;
+        *brh = 0;
+    };
 
     for (line_num, raw_line) in input.lines().enumerate() {
         let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        if line.starts_with("TN:") {
-            // Test name — ignored
+        if line.is_empty() || line.starts_with("TN:") {
             continue;
         }
 
         if let Some(path) = line.strip_prefix("SF:") {
-            // Start of a new source file
             if current_path.is_some() {
-                // Flush previous file (missing end_of_record)
-                flush_file(
-                    &mut files,
+                flush_block(
                     &mut current_path,
-                    &mut current_lines,
-                    &mut total_branches_found,
-                    &mut total_branches_hit,
-                    file_brf,
-                    file_brh,
+                    &mut by_path,
+                    &mut block_has_brda,
+                    &mut block_brf,
+                    &mut block_brh,
                 );
             }
-            current_path = Some(path.to_string());
-            current_lines.clear();
-            file_brf = 0;
-            file_brh = 0;
+            let path_str = path.to_string();
+            by_path.entry(path_str.clone()).or_insert_with(|| FileAccum {
+                lines: BTreeMap::new(),
+                brda: BTreeMap::new(),
+                summary_brf: 0,
+                summary_brh: 0,
+            });
+            current_path = Some(path_str);
             continue;
         }
 
         if let Some(rest) = line.strip_prefix("DA:") {
             let parts: Vec<&str> = rest.splitn(3, ',').collect();
             if parts.len() < 2 {
-                return Err(ParseError::Lcov(format!("Invalid DA record at line {}", line_num + 1)));
+                return Err(ParseError::Lcov(format!(
+                    "Invalid DA record at line {}",
+                    line_num + 1
+                )));
             }
-            let line_number: i32 = parts[0]
-                .parse()
-                .map_err(|_| ParseError::Lcov(format!("Bad line number in DA at line {}", line_num + 1)))?;
-            let hit_count: i64 = parts[1]
-                .parse()
-                .map_err(|_| ParseError::Lcov(format!("Bad hit count in DA at line {}", line_num + 1)))?;
-            current_lines.push(LineCoverage { line_number, hit_count });
+            let line_number: i32 = parts[0].parse().map_err(|_| {
+                ParseError::Lcov(format!("Bad line number in DA at line {}", line_num + 1))
+            })?;
+            let hit_count: i64 = parts[1].parse().map_err(|_| {
+                ParseError::Lcov(format!("Bad hit count in DA at line {}", line_num + 1))
+            })?;
+            if let Some(ref path) = current_path {
+                if let Some(acc) = by_path.get_mut(path) {
+                    let entry = acc.lines.entry(line_number).or_insert(0);
+                    *entry = entry.saturating_add(hit_count.max(0));
+                }
+            }
             continue;
         }
 
         if let Some(rest) = line.strip_prefix("BRDA:") {
-            // BRDA:<line>,<block>,<branch>,<taken>
-            // taken can be "-" (not executed) or a number
             let parts: Vec<&str> = rest.splitn(4, ',').collect();
             if parts.len() == 4 {
-                file_brf += 1;
-                if parts[3] != "-" {
-                    if let Ok(taken) = parts[3].parse::<i64>() {
-                        if taken > 0 {
-                            file_brh += 1;
+                if let Ok(br_line) = parts[0].parse::<i32>() {
+                    block_has_brda = true;
+                    let taken = if parts[3] == "-" {
+                        0
+                    } else {
+                        parts[3].parse::<i64>().unwrap_or(0).max(0)
+                    };
+                    if let Some(ref path) = current_path {
+                        if let Some(acc) = by_path.get_mut(path) {
+                            let key = (br_line, parts[1].to_string(), parts[2].to_string());
+                            let entry = acc.brda.entry(key).or_insert(0);
+                            *entry = entry.saturating_add(taken);
                         }
                     }
                 }
@@ -96,59 +122,91 @@ pub fn parse(input: &str, meta: &LcovMeta) -> Result<(OmnivoreReport, CoverageSn
 
         if let Some(rest) = line.strip_prefix("BRF:") {
             if let Ok(n) = rest.parse::<i64>() {
-                file_brf = n;
+                block_brf = n.max(0);
             }
             continue;
         }
 
         if let Some(rest) = line.strip_prefix("BRH:") {
             if let Ok(n) = rest.parse::<i64>() {
-                file_brh = n;
+                block_brh = n.max(0);
             }
             continue;
         }
 
         if line == "end_of_record" {
-            flush_file(
-                &mut files,
+            flush_block(
                 &mut current_path,
-                &mut current_lines,
-                &mut total_branches_found,
-                &mut total_branches_hit,
-                file_brf,
-                file_brh,
+                &mut by_path,
+                &mut block_has_brda,
+                &mut block_brf,
+                &mut block_brh,
             );
-            file_brf = 0;
-            file_brh = 0;
             continue;
         }
-
-        // FN, FNDA, FNF, FNH, LF, LH — we derive these from DA records, skip
     }
 
-    // Flush last file if missing end_of_record
     if current_path.is_some() {
-        flush_file(
-            &mut files,
+        flush_block(
             &mut current_path,
-            &mut current_lines,
-            &mut total_branches_found,
-            &mut total_branches_hit,
-            file_brf,
-            file_brh,
+            &mut by_path,
+            &mut block_has_brda,
+            &mut block_brf,
+            &mut block_brh,
         );
     }
 
-    if files.is_empty() {
+    if by_path.is_empty() {
         return Err(ParseError::Lcov("No source files found in lcov data".into()));
     }
 
-    // Compute aggregate coverage
+    let mut files: Vec<FileCoverage> = Vec::with_capacity(by_path.len());
     let mut lines_covered: i64 = 0;
     let mut lines_total: i64 = 0;
-    for f in &files {
-        lines_total += f.lines.len() as i64;
-        lines_covered += f.lines.iter().filter(|l| l.hit_count > 0).count() as i64;
+    let mut total_branches_found: i64 = 0;
+    let mut total_branches_hit: i64 = 0;
+
+    for (path, acc) in by_path {
+        let lines: Vec<LineCoverage> = acc
+            .lines
+            .into_iter()
+            .map(|(line_number, hit_count)| LineCoverage { line_number, hit_count })
+            .collect();
+        let file_lines_total = lines.len() as i64;
+        let file_lines_hit = lines.iter().filter(|l| l.hit_count > 0).count() as i64;
+        let line_rate = if file_lines_total > 0 {
+            file_lines_hit as f64 / file_lines_total as f64
+        } else {
+            0.0
+        };
+
+        let (file_brf, file_brh) = if !acc.brda.is_empty() {
+            let total = acc.brda.len() as i64;
+            let hit = acc.brda.values().filter(|&&v| v > 0).count() as i64;
+            (total, hit)
+        } else {
+            (acc.summary_brf, acc.summary_brh)
+        };
+        let branch_rate = if file_brf > 0 {
+            file_brh as f64 / file_brf as f64
+        } else {
+            0.0
+        };
+
+        lines_total += file_lines_total;
+        lines_covered += file_lines_hit;
+        total_branches_found += file_brf;
+        total_branches_hit += file_brh;
+
+        files.push(FileCoverage {
+            path,
+            line_rate,
+            branch_rate,
+            lines,
+            branches_covered: file_brh,
+            branches_total: file_brf,
+            source_content: None,
+        });
     }
 
     let line_rate = if lines_total > 0 {
@@ -164,6 +222,7 @@ pub fn parse(input: &str, meta: &LcovMeta) -> Result<(OmnivoreReport, CoverageSn
 
     let project_id = meta.project_id.clone().unwrap_or_else(|| "lcov-project".into());
     let project_name = meta.project_name.clone().unwrap_or_else(|| "lcov import".into());
+    let target_name = meta.target.clone().unwrap_or_else(|| target::LCOV.into());
 
     let mut report = OmnivoreReport {
         version: "0.1.0".into(),
@@ -174,7 +233,7 @@ pub fn parse(input: &str, meta: &LcovMeta) -> Result<(OmnivoreReport, CoverageSn
             name: project_name,
             commit_sha: meta.commit_sha.clone(),
             branch: meta.branch.clone(),
-            target: CoverageTarget::Lcov,
+            target: target_name,
             source: Some(source::LCOV.into()),
         },
         coverage: CoverageSummary {
@@ -190,37 +249,6 @@ pub fn parse(input: &str, meta: &LcovMeta) -> Result<(OmnivoreReport, CoverageSn
 
     let snapshot = CoverageSnapshot::from_report(&mut report, Some(source::LCOV));
     Ok((report, snapshot))
-}
-
-fn flush_file(
-    files: &mut Vec<FileCoverage>,
-    current_path: &mut Option<String>,
-    current_lines: &mut Vec<LineCoverage>,
-    total_branches_found: &mut i64,
-    total_branches_hit: &mut i64,
-    file_brf: i64,
-    file_brh: i64,
-) {
-    if let Some(path) = current_path.take() {
-        let lines_total = current_lines.len() as f64;
-        let lines_hit = current_lines.iter().filter(|l| l.hit_count > 0).count() as f64;
-        let line_rate = if lines_total > 0.0 { lines_hit / lines_total } else { 0.0 };
-        let branch_rate = if file_brf > 0 { file_brh as f64 / file_brf as f64 } else { 0.0 };
-
-        *total_branches_found += file_brf;
-        *total_branches_hit += file_brh;
-
-        files.push(FileCoverage {
-            path,
-            line_rate,
-            branch_rate,
-            lines: std::mem::take(current_lines),
-            // From this file's BRF/BRH (or its counted BRDA records).
-            branches_covered: file_brh,
-            branches_total: file_brf,
-            source_content: None,
-        });
-    }
 }
 
 #[cfg(test)]
@@ -256,6 +284,7 @@ end_of_record
             project_name: Some("My Project".into()),
             commit_sha: Some("abc123".into()),
             branch: Some("main".into()),
+            target: None,
         };
         let (report, snapshot) = parse(SAMPLE_LCOV, &meta).unwrap();
 
@@ -263,16 +292,14 @@ end_of_record
         assert_eq!(report.project.id, "my-project");
         assert_eq!(report.files.len(), 2);
 
-        // First file: 3/4 lines hit
-        assert_eq!(report.files[0].path, "src/main.rs");
-        assert_eq!(report.files[0].lines.len(), 4);
-        assert!((report.files[0].line_rate - 0.75).abs() < 0.01);
-        assert!((report.files[0].branch_rate - 0.5).abs() < 0.01);
+        let main_rs = report.files.iter().find(|f| f.path == "src/main.rs").unwrap();
+        assert_eq!(main_rs.lines.len(), 4);
+        assert!((main_rs.line_rate - 0.75).abs() < 0.01);
+        assert!((main_rs.branch_rate - 0.5).abs() < 0.01);
 
-        // Second file: 1/2 lines hit
-        assert_eq!(report.files[1].path, "src/lib.rs");
-        assert_eq!(report.files[1].lines.len(), 2);
-        assert!((report.files[1].line_rate - 0.5).abs() < 0.01);
+        let lib_rs = report.files.iter().find(|f| f.path == "src/lib.rs").unwrap();
+        assert_eq!(lib_rs.lines.len(), 2);
+        assert!((lib_rs.line_rate - 0.5).abs() < 0.01);
 
         // Aggregate: 4/6 lines covered
         assert_eq!(snapshot.lines_covered, 4);
@@ -280,6 +307,33 @@ end_of_record
         assert_eq!(snapshot.branches_covered, 1);
         assert_eq!(snapshot.branches_total, 2);
         assert_eq!(snapshot.file_count, 2);
+    }
+
+    #[test]
+    fn merges_duplicate_sf_blocks_without_double_counting() {
+        let lcov = "\
+TN:unit
+SF:src/app.ts
+DA:1,1
+DA:2,0
+BRDA:2,0,0,1
+BRDA:2,0,1,0
+end_of_record
+TN:integration
+SF:src/app.ts
+DA:1,2
+DA:2,1
+BRDA:2,0,0,0
+BRDA:2,0,1,1
+end_of_record
+";
+        let (report, snapshot) = parse(lcov, &LcovMeta::default()).unwrap();
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(snapshot.lines_total, 2);
+        assert_eq!(snapshot.lines_covered, 2);
+        assert_eq!(snapshot.branches_total, 2);
+        assert_eq!(snapshot.branches_covered, 2);
+        assert_eq!(report.files[0].lines[0].hit_count, 3);
     }
 
     #[test]

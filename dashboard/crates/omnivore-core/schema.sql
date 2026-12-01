@@ -113,3 +113,13 @@ CREATE TABLE IF NOT EXISTS permission_cache (
     expires_at TEXT NOT NULL,
     PRIMARY KEY (user_id, repo)
 );
+
+CREATE TABLE IF NOT EXISTS series_ratchets (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    target TEXT NOT NULL,
+    source TEXT NOT NULL,
+    line_floor REAL,
+    branch_floor REAL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, target, source)
+);

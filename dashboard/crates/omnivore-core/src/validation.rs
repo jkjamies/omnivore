@@ -58,6 +58,17 @@ pub fn is_safe_repo_path(path: &str) -> bool {
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
+/// Validate a coverage target/flag name (e.g., `JVM_UNIT`, `unit`, `integration`,
+/// `android-instrumented`). Accepts non-empty ASCII alphanumeric strings with
+/// `-` or `_`, up to 64 characters.
+pub fn is_valid_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= 64
+        && target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

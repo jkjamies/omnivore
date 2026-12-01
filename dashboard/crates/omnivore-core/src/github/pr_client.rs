@@ -30,15 +30,27 @@ impl GitHubClient {
         }
     }
 
-    /// Post or update a coverage comment on a PR.
-    ///
-    /// If an existing Omnivore comment is found (by marker), it updates it.
-    /// Otherwise, it creates a new comment.
+    /// Post or update a coverage comment on a PR using the default marker.
     pub async fn post_or_update_comment(
         &self,
         repo: &str,
         pr_number: u64,
         body: &str,
+    ) -> Result<(), String> {
+        self.post_or_update_comment_with_marker(repo, pr_number, body, COMMENT_MARKER)
+            .await
+    }
+
+    /// Post or update a coverage comment on a PR identified by `marker`.
+    ///
+    /// Series-scoped markers prevent separate targets (e.g., unit + instrumented)
+    /// or monorepo packages from overwriting each other's PR comments.
+    pub async fn post_or_update_comment_with_marker(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        body: &str,
+        marker: &str,
     ) -> Result<(), String> {
         // `repo` is interpolated straight into the API path. Reject anything
         // that isn't a plain `owner/name` so a caller can't smuggle extra path
@@ -47,8 +59,8 @@ impl GitHubClient {
             return Err(format!("Invalid repository slug: {repo}"));
         }
 
-        // Try to find an existing Omnivore comment
-        let existing_id = self.find_existing_comment(repo, pr_number).await?;
+        // Try to find an existing Omnivore comment for this marker
+        let existing_id = self.find_existing_comment(repo, pr_number, marker).await?;
 
         match existing_id {
             Some(comment_id) => {
@@ -64,43 +76,55 @@ impl GitHubClient {
         Ok(())
     }
 
-    /// Find an existing comment with the Omnivore marker.
+    /// Find an existing comment containing `marker`, paginating up to 500 comments.
     async fn find_existing_comment(
         &self,
         repo: &str,
         pr_number: u64,
+        marker: &str,
     ) -> Result<Option<i64>, String> {
-        let url = format!(
-            "{}/repos/{}/issues/{}/comments?per_page=100",
-            self.api_base, repo, pr_number
-        );
+        for page in 1..=5 {
+            let url = format!(
+                "{}/repos/{}/issues/{}/comments?per_page=100&page={page}",
+                self.api_base, repo, pr_number
+            );
 
-        let resp = self
-            .http
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "omnivore-dashboard")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
-            .await
-            .map_err(|e| format!("GitHub API request failed: {e}"))?;
+            let resp = self
+                .http
+                .get(&url)
+                .header("Authorization", format!("Bearer {}", self.token))
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "omnivore-dashboard")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send()
+                .await
+                .map_err(|e| format!("GitHub API request failed: {e}"))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(format!("GitHub API returned {status}: {body}"));
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(format!("GitHub API returned {status}: {body}"));
+            }
+
+            let comments: Vec<CommentListItem> = resp
+                .json()
+                .await
+                .map_err(|e| format!("Failed to parse comments: {e}"))?;
+
+            if let Some(found) = comments
+                .iter()
+                .find(|c| c.body.as_deref().unwrap_or("").contains(marker))
+                .map(|c| c.id)
+            {
+                return Ok(Some(found));
+            }
+
+            if comments.len() < 100 {
+                break;
+            }
         }
 
-        let comments: Vec<CommentListItem> = resp
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse comments: {e}"))?;
-
-        Ok(comments
-            .iter()
-            .find(|c| c.body.as_deref().unwrap_or("").contains(COMMENT_MARKER))
-            .map(|c| c.id))
+        Ok(None)
     }
 
     async fn create_comment(
