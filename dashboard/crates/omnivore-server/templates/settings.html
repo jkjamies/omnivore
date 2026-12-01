@@ -125,7 +125,7 @@
           <td>{{ self.fmt_key_date(key) }}</td>
           <td>{{ self.fmt_key_last_used(key) }}</td>
           <td>
-            <form method="post" action="/settings/api-keys/{{ key.id }}/delete" style="display:inline;" onsubmit="return confirm('Delete API key &quot;{{ key.name }}&quot;?')">
+            <form method="post" action="/settings/api-keys/{{ key.id }}/delete" style="display:inline;" data-confirm="Delete API key &quot;{{ key.name }}&quot;?">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-danger btn-sm">Delete</button>
             </form>

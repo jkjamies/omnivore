@@ -1421,3 +1421,90 @@ async fn embed_charts_one_series_when_several_exist() {
     assert_eq!(status, 200);
     assert_eq!(points(&svg), 2, "expected the two JVM_UNIT uploads: {svg}");
 }
+
+/// Directory paths must never be interpolated into inline JS event handlers —
+/// HTML entity escaping alone (`&#39;`) is decoded by the HTML parser before
+/// JS runs, so `onclick="toggleDir(this, '…')"` remained XSS-able.
+#[tokio::test]
+async fn file_tree_never_interpolates_paths_into_onclick() {
+    let db = test_db().await;
+    let hostile = "a');alert(1);//";
+    assert_eq!(
+        ingest(&db, report_with("onclick-xss", "Onclick", &format!("{hostile}/Foo.kt"))).await,
+        201
+    );
+
+    let (status, html) = get_text(&db, "/projects/onclick-xss").await;
+    assert_eq!(status, 200);
+    assert!(
+        html.contains(r#"onclick="toggleDir(this)""#),
+        "expected onclick to read data-dir instead of taking an interpolated string"
+    );
+    assert!(
+        !html.contains("toggleDir(this, '"),
+        "directory path must not be interpolated into onclick JS"
+    );
+}
+
+/// Deleting an API key through `/projects/{id}/api-keys/{key_id}/delete` must
+/// only delete keys scoped to `{id}` — never global keys or another project's
+/// keys (IDOR prevention).
+#[tokio::test]
+async fn project_api_key_delete_cannot_revoke_other_projects_or_global_keys() {
+    let db = test_db().await;
+    assert_eq!(ingest(&db, report_with("proj-a", "A", "A.kt")).await, 201);
+    assert_eq!(ingest(&db, report_with("proj-b", "B", "B.kt")).await, 201);
+
+    let global_key = db.create_api_key("global-ci", None).await.unwrap();
+    let key_b = db.create_api_key("b-ci", Some("proj-b")).await.unwrap();
+    let key_a = db.create_api_key("a-ci", Some("proj-a")).await.unwrap();
+
+    // Attempt to delete Project B's key and the global key via Project A's route.
+    for victim_id in [&key_b.id, &global_key.id] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/projects/proj-a/api-keys/{victim_id}/delete"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(""))
+            .unwrap();
+        let (status, _) = send(db.clone(), req).await;
+        assert!(status.is_redirection());
+    }
+
+    // Both victim keys must still exist and validate.
+    assert!(db.validate_api_key(&global_key.key).await.unwrap().is_some());
+    assert!(db.validate_api_key(&key_b.key).await.unwrap().is_some());
+
+    // Deleting Project A's own key through Project A's route succeeds.
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/projects/proj-a/api-keys/{}/delete", key_a.id))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(""))
+        .unwrap();
+    let (status, _) = send(db.clone(), req).await;
+    assert!(status.is_redirection());
+    assert!(db.validate_api_key(&key_a.key).await.unwrap().is_none());
+}
+
+/// Settings confirmation prompts must use `data-confirm` rather than inline
+/// `onsubmit="return confirm('…')"` so hostile key/project names cannot break
+/// out of a JS string after HTML entity decoding.
+#[tokio::test]
+async fn settings_forms_avoid_inline_onsubmit_js_interpolation() {
+    let db = test_db().await;
+    let hostile_name = "');alert(1);//";
+    assert_eq!(ingest(&db, report_with("confirm-xss", hostile_name, "A.kt")).await, 201);
+    db.create_api_key(hostile_name, Some("confirm-xss")).await.unwrap();
+    db.create_api_key(hostile_name, None).await.unwrap();
+
+    let (status, proj_html) = get_text(&db, "/projects/confirm-xss/settings").await;
+    assert_eq!(status, 200);
+    assert!(!proj_html.contains("onsubmit="), "inline onsubmit must not be used");
+    assert!(proj_html.contains("data-confirm="));
+
+    let (status, global_html) = get_text(&db, "/settings").await;
+    assert_eq!(status, 200);
+    assert!(!global_html.contains("onsubmit="), "inline onsubmit must not be used");
+    assert!(global_html.contains("data-confirm="));
+}

@@ -446,7 +446,7 @@ pub async fn delete_global_api_key(
     Form(form): Form<CsrfOnlyForm>,
 ) -> Result<Redirect, Response> {
     csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
-    db.delete_api_key(&key_id)
+    db.delete_global_api_key(&key_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
@@ -484,7 +484,7 @@ pub async fn delete_project_api_key(
     Form(form): Form<CsrfOnlyForm>,
 ) -> Result<Redirect, Response> {
     csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
-    db.delete_api_key(&key_id)
+    db.delete_project_api_key(&key_id, &project_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
