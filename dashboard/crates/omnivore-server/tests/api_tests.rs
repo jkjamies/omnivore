@@ -1808,4 +1808,130 @@ async fn pages_use_self_hosted_vendor_assets_without_external_cdns() {
     db.reclaim_space().await.unwrap();
 }
 
+/// Ingest returns `gate_passed: true` when floors hold and `gate_passed: false`
+/// when a ratchet floor is violated.
+#[tokio::test]
+async fn ingest_returns_gate_passed_false_on_ratchet_violation() {
+    let db = test_db().await;
+
+    let make = |rate: f64| {
+        let cov = (rate * 100.0).round() as i64;
+        serde_json::json!({
+            "version": "0.1.0", "format": "omnivore",
+            "project": {
+                "id": "gated-app", "name": "Gated App",
+                "commitSha": "deadbeef", "branch": "main", "target": "JVM_UNIT"
+            },
+            "coverage": {
+                "lineRate": rate, "branchRate": rate,
+                "linesCovered": cov, "linesTotal": 100,
+                "branchesCovered": cov, "branchesTotal": 100
+            },
+            "files": []
+        })
+        .to_string()
+    };
+
+    let post = |db: Database, body: String| async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/ingest/coverage")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let (status, bytes) = send(db, req).await;
+        assert_eq!(status, 201);
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+
+    let r1 = post(db.clone(), make(0.85)).await;
+    assert_eq!(r1["gate_passed"], true);
+
+    db.update_project_ratchet("gated-app", true, Some(0.85), Some(0.85))
+        .await
+        .unwrap();
+
+    let r2 = post(db.clone(), make(0.70)).await;
+    assert_eq!(r2["gate_passed"], false);
+    assert!(!r2["warnings"].as_array().unwrap().is_empty());
+}
+
+/// Project thresholds form persists and clears the PR patch coverage gate threshold.
+#[tokio::test]
+async fn project_thresholds_form_persists_patch_threshold() {
+    let db = test_db().await;
+    assert_eq!(ingest(&db, report_with("patch-cfg", "Patch Cfg", "A.kt")).await, 201);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/projects/patch-cfg/thresholds")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(
+            "line_threshold=85&branch_threshold=75&line_warn_threshold=60&branch_warn_threshold=50&patch_threshold=80",
+        ))
+        .unwrap();
+    let (status, _) = send(db.clone(), req).await;
+    assert!(status.is_redirection());
+
+    let proj = db.get_project("patch-cfg").await.unwrap().unwrap();
+    assert!((proj.patch_threshold.unwrap() - 0.80).abs() < 1e-6);
+
+    // Clearing patch_threshold disables patch gating
+    let clear = Request::builder()
+        .method("POST")
+        .uri("/projects/patch-cfg/thresholds")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(
+            "line_threshold=&branch_threshold=&line_warn_threshold=&branch_warn_threshold=&patch_threshold=",
+        ))
+        .unwrap();
+    let (status, _) = send(db.clone(), clear).await;
+    assert!(status.is_redirection());
+    assert_eq!(db.get_project("patch-cfg").await.unwrap().unwrap().patch_threshold, None);
+}
+
+/// Project detail page renders a branch switcher when multiple branches exist
+/// and filters displayed coverage when `?branch=` is specified.
+#[tokio::test]
+async fn project_detail_branch_filter_isolates_selected_branch() {
+    let db = test_db().await;
+
+    let report_on = |branch: &str, rate: f64| {
+        let cov = (rate * 100.0).round() as i64;
+        serde_json::json!({
+            "version": "0.1.0", "format": "omnivore",
+            "project": {
+                "id": "branch-app", "name": "Branch App",
+                "commitSha": "abc1234", "branch": branch, "target": "JVM_UNIT"
+            },
+            "coverage": {
+                "lineRate": rate, "branchRate": rate,
+                "linesCovered": cov, "linesTotal": 100,
+                "branchesCovered": cov, "branchesTotal": 100
+            },
+            "files": []
+        })
+        .to_string()
+    };
+
+    assert_eq!(ingest(&db, report_on("main", 0.91)).await, 201);
+    assert_eq!(ingest(&db, report_on("feature/exp", 0.27)).await, 201);
+
+    let (status, all_html) = get_text(&db, "/projects/branch-app").await;
+    assert_eq!(status, 200);
+    assert!(all_html.contains("id=\"branchFilter\""));
+    assert!(all_html.contains("feature/exp"));
+
+    let (status, main_html) = get_text(&db, "/projects/branch-app?branch=main").await;
+    assert_eq!(status, 200);
+    assert!(main_html.contains("91.0%"), "expected main branch coverage 91.0%");
+    assert!(!main_html.contains("27.0%"), "feature branch coverage should be filtered out");
+
+    let (status, feat_html) = get_text(&db, "/projects/branch-app?branch=feature/exp").await;
+    assert_eq!(status, 200);
+    assert!(feat_html.contains("27.0%"), "expected feature branch coverage 27.0%");
+    assert!(!feat_html.contains("91.0%"), "main branch coverage should be filtered out");
+}
+
+
 

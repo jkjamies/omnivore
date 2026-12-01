@@ -194,10 +194,140 @@ impl GitHubClient {
 
         Ok(())
     }
+
+    /// Fetch added/modified line numbers per file for a pull request.
+    ///
+    /// Paginates `/repos/{repo}/pulls/{pr_number}/files` up to 500 files.
+    pub async fn get_pr_changed_lines(
+        &self,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<(String, Vec<i32>)>, String> {
+        if !is_valid_repo_slug(repo) {
+            return Err(format!("Invalid repository slug: {repo}"));
+        }
+
+        let mut changed = Vec::new();
+        for page in 1..=5 {
+            let url = format!(
+                "{}/repos/{}/pulls/{}/files?per_page=100&page={page}",
+                self.api_base, repo, pr_number
+            );
+
+            let resp = self
+                .http
+                .get(&url)
+                .header("Authorization", format!("Bearer {}", self.token))
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "omnivore-dashboard")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send()
+                .await
+                .map_err(|e| format!("GitHub API request failed: {e}"))?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(format!("GitHub API returned {status}: {body}"));
+            }
+
+            let files: Vec<PrFileItem> = resp
+                .json()
+                .await
+                .map_err(|e| format!("Failed to parse PR files: {e}"))?;
+
+            let count = files.len();
+            for file in files {
+                if file.status.as_deref() == Some("removed") {
+                    continue;
+                }
+                if let Some(patch) = file.patch.as_deref() {
+                    let lines = super::diff::parse_added_lines_from_patch(patch);
+                    if !lines.is_empty() {
+                        changed.push((file.filename, lines));
+                    }
+                }
+            }
+
+            if count < 100 {
+                break;
+            }
+        }
+
+        Ok(changed)
+    }
+
+    /// Post a GitHub Commit Status check (`POST /repos/{repo}/statuses/{sha}`).
+    ///
+    /// `state` should be `"success"`, `"failure"`, `"error"`, or `"pending"`.
+    pub async fn post_commit_status(
+        &self,
+        repo: &str,
+        sha: &str,
+        state: &str,
+        description: &str,
+        target_url: Option<&str>,
+        context: &str,
+    ) -> Result<(), String> {
+        if !is_valid_repo_slug(repo) {
+            return Err(format!("Invalid repository slug: {repo}"));
+        }
+        let sha = sha.trim();
+        if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("Invalid commit SHA: {sha}"));
+        }
+
+        // GitHub truncates/rejects commit status descriptions longer than 140 chars.
+        let desc: String = description.chars().take(140).collect();
+
+        let url = format!("{}/repos/{}/statuses/{}", self.api_base, repo, sha);
+        let payload = CommitStatusBody {
+            state: state.to_string(),
+            description: desc,
+            target_url: target_url.map(String::from),
+            context: context.to_string(),
+        };
+
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "omnivore-dashboard")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("GitHub API request failed: {e}"))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("GitHub API returned {status}: {body}"));
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
 struct CommentListItem {
     id: i64,
     body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PrFileItem {
+    filename: String,
+    status: Option<String>,
+    patch: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CommitStatusBody {
+    state: String,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_url: Option<String>,
+    context: String,
 }

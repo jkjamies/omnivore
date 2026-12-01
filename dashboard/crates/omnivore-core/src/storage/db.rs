@@ -298,6 +298,21 @@ impl Database {
                 .await?;
         }
 
+        // Migration: add patch_threshold column to projects if missing
+        let has_patch_threshold: bool = sqlx::query_scalar::<_, i32>(
+            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'patch_threshold'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(0)
+            > 0;
+
+        if !has_patch_threshold {
+            sqlx::query("ALTER TABLE projects ADD COLUMN patch_threshold REAL")
+                .execute(&self.pool)
+                .await?;
+        }
+
         // Phase 3: indexes, now that every column they reference exists.
         for statement in indexes {
             sqlx::query(statement).execute(&self.pool).await?;
@@ -372,6 +387,7 @@ impl Database {
                       branch_threshold as "branch_threshold: f64",
                       line_warn_threshold as "line_warn_threshold: f64",
                       branch_warn_threshold as "branch_warn_threshold: f64",
+                      patch_threshold as "patch_threshold: f64",
                       tags as "tags: String",
                       ratchet_enabled as "ratchet_enabled!: bool",
                       ratchet_line_floor as "ratchet_line_floor: f64",
@@ -396,6 +412,7 @@ impl Database {
                       branch_threshold as "branch_threshold: f64",
                       line_warn_threshold as "line_warn_threshold: f64",
                       branch_warn_threshold as "branch_warn_threshold: f64",
+                      patch_threshold as "patch_threshold: f64",
                       tags as "tags: String",
                       ratchet_enabled as "ratchet_enabled!: bool",
                       ratchet_line_floor as "ratchet_line_floor: f64",
@@ -531,15 +548,17 @@ impl Database {
         branch_threshold: Option<f64>,
         line_warn_threshold: Option<f64>,
         branch_warn_threshold: Option<f64>,
+        patch_threshold: Option<f64>,
     ) -> Result<Option<Project>, sqlx::Error> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE projects SET line_threshold = ?, branch_threshold = ?, line_warn_threshold = ?, branch_warn_threshold = ?, updated_at = ? WHERE id = ?",
+            "UPDATE projects SET line_threshold = ?, branch_threshold = ?, line_warn_threshold = ?, branch_warn_threshold = ?, patch_threshold = ?, updated_at = ? WHERE id = ?",
         )
         .bind(line_threshold)
         .bind(branch_threshold)
         .bind(line_warn_threshold)
         .bind(branch_warn_threshold)
+        .bind(patch_threshold)
         .bind(&now)
         .bind(id)
         .execute(&self.pool)
@@ -762,6 +781,37 @@ impl Database {
                ORDER BY s.created_at DESC
                LIMIT ?"#,
             project_id,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Get recent ingest activity for a specific project on a specific branch.
+    pub async fn get_project_activity_for_branch(
+        &self,
+        project_id: &str,
+        branch: &str,
+        limit: i64,
+    ) -> Result<Vec<ActivityEntry>, sqlx::Error> {
+        sqlx::query_as!(
+            ActivityEntry,
+            r#"SELECT s.created_at as "created_at!: DateTime<Utc>",
+                      s.project_id as "project_id!: String",
+                      p.name as "project_name!: String",
+                      s.target as "target!: String",
+                      s.commit_sha as "commit_sha: String",
+                      s.line_rate as "line_rate!: f64",
+                      s.branch_rate as "branch_rate!: f64",
+                      s.lines_covered as "lines_covered!: i64",
+                      s.lines_total as "lines_total!: i64"
+               FROM coverage_snapshots s
+               JOIN projects p ON s.project_id = p.id
+               WHERE s.project_id = ? AND s.branch = ?
+               ORDER BY s.created_at DESC
+               LIMIT ?"#,
+            project_id,
+            branch,
             limit
         )
         .fetch_all(&self.pool)
@@ -1437,6 +1487,132 @@ impl Database {
             project_id,
             target,
             source,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    // -- Branch-filtered queries --
+
+    /// Distinct non-empty branch names recorded for a project.
+    pub async fn get_branches_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT branch FROM coverage_snapshots
+             WHERE project_id = ? AND branch IS NOT NULL AND branch != ''
+             ORDER BY branch",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Distinct `(target, source)` series recorded on a specific branch.
+    pub async fn get_series_for_project_on_branch(
+        &self,
+        project_id: &str,
+        branch: &str,
+    ) -> Result<Vec<(String, String)>, sqlx::Error> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT DISTINCT target, source FROM coverage_snapshots
+             WHERE project_id = ? AND branch = ?
+             ORDER BY target, source",
+        )
+        .bind(project_id)
+        .bind(branch)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Latest snapshot summary for a project on a specific branch.
+    pub async fn get_latest_snapshot_summary_for_branch(
+        &self,
+        project_id: &str,
+        branch: &str,
+    ) -> Result<Option<SnapshotSummary>, sqlx::Error> {
+        sqlx::query_as!(
+            SnapshotSummary,
+            r#"SELECT id as "id!: String", project_id,
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target, source, line_rate, branch_rate,
+                      lines_covered, lines_total,
+                      branches_covered, branches_total, file_count,
+                      created_at as "created_at!: DateTime<Utc>"
+               FROM coverage_snapshots
+               WHERE project_id = ? AND branch = ?
+               ORDER BY created_at DESC
+               LIMIT 1"#,
+            project_id,
+            branch
+        )
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Recent full snapshots for a `(target, source)` series filtered to a branch.
+    pub async fn get_snapshots_for_project_by_series_and_branch(
+        &self,
+        project_id: &str,
+        target: &str,
+        source: &str,
+        branch: &str,
+        limit: i64,
+    ) -> Result<Vec<CoverageSnapshot>, sqlx::Error> {
+        sqlx::query_as!(
+            CoverageSnapshot,
+            r#"SELECT id as "id!: String", project_id,
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target, source, line_rate, branch_rate,
+                      lines_covered, lines_total,
+                      branches_covered, branches_total, file_count,
+                      created_at as "created_at!: DateTime<Utc>",
+                      files_json as "files_json: String",
+                      dependencies_json as "dependencies_json: String"
+               FROM coverage_snapshots
+               WHERE project_id = ? AND target = ? AND source = ? AND branch = ?
+               ORDER BY created_at DESC
+               LIMIT ?"#,
+            project_id,
+            target,
+            source,
+            branch,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Trend summaries for a `(target, source)` series filtered to a branch.
+    pub async fn get_snapshot_summaries_by_series_and_branch(
+        &self,
+        project_id: &str,
+        target: &str,
+        source: &str,
+        branch: &str,
+        limit: i64,
+    ) -> Result<Vec<SnapshotSummary>, sqlx::Error> {
+        sqlx::query_as!(
+            SnapshotSummary,
+            r#"SELECT id as "id!: String", project_id,
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target, source, line_rate, branch_rate,
+                      lines_covered, lines_total,
+                      branches_covered, branches_total, file_count,
+                      created_at as "created_at!: DateTime<Utc>"
+               FROM coverage_snapshots
+               WHERE project_id = ? AND target = ? AND source = ? AND branch = ?
+               ORDER BY created_at DESC
+               LIMIT ?"#,
+            project_id,
+            target,
+            source,
+            branch,
             limit
         )
         .fetch_all(&self.pool)

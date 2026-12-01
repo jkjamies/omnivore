@@ -1,15 +1,21 @@
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Html;
 use omnivore_core::model::coverage::SnapshotSummary;
 use omnivore_core::model::project::Project;
 use omnivore_core::storage::{ActivityEntry, Database};
+use serde::Deserialize;
 
 use super::{
     compute_composite, fmt_delta_html, fmt_pct_val, html_escape, rate_color_with_threshold,
     CompositeSnapshot, FileTreeNode, HotspotFile, TargetSnapshot, TrendEntry,
 };
+
+#[derive(Deserialize, Default)]
+pub struct ProjectDetailQuery {
+    pub branch: Option<String>,
+}
 
 /// Snapshot option for export modal dropdowns.
 pub struct ExportSnapshotOption {
@@ -27,6 +33,8 @@ pub struct ProjectDetailPage {
     composite: Option<CompositeSnapshot>,
     has_dependencies: bool,
     export_snapshots: Vec<ExportSnapshotOption>,
+    branches: Vec<String>,
+    selected_branch: Option<String>,
     ratchet_enabled: bool,
     ratchet_line_floor: Option<f64>,
     ratchet_branch_floor: Option<f64>,
@@ -207,11 +215,16 @@ impl ProjectDetailPage {
             }
         }
     }
+
+    fn is_selected_branch(&self, branch: &str) -> bool {
+        self.selected_branch.as_deref() == Some(branch)
+    }
 }
 
 pub async fn project_detail_page(
     State(db): State<Database>,
     Path(project_id): Path<String>,
+    Query(query): Query<ProjectDetailQuery>,
 ) -> Result<Html<String>, StatusCode> {
     let project = db
         .get_project(&project_id)
@@ -219,30 +232,65 @@ pub async fn project_detail_page(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let latest = db
-        .get_latest_snapshot_summary(&project_id)
-        .await
-        .unwrap_or(None);
-
-    let series = db
-        .get_series_for_project(&project_id)
+    let branches = db
+        .get_branches_for_project(&project_id)
         .await
         .unwrap_or_default();
+    let selected_branch = query
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(String::from);
+
+    let latest = match selected_branch.as_deref() {
+        Some(branch) => db
+            .get_latest_snapshot_summary_for_branch(&project_id, branch)
+            .await
+            .unwrap_or(None),
+        None => db
+            .get_latest_snapshot_summary(&project_id)
+            .await
+            .unwrap_or(None),
+    };
+
+    let series = match selected_branch.as_deref() {
+        Some(branch) => db
+            .get_series_for_project_on_branch(&project_id, branch)
+            .await
+            .unwrap_or_default(),
+        None => db
+            .get_series_for_project(&project_id)
+            .await
+            .unwrap_or_default(),
+    };
 
     let mut targets = Vec::new();
     for (tname, sname) in &series {
         // Load full file payloads only for the newest 2 snapshots (current tree + file deltas).
-        let recent_full = db
-            .get_snapshots_for_project_by_series(&project_id, tname, sname, 2)
-            .await
-            .unwrap_or_default();
+        let recent_full = match selected_branch.as_deref() {
+            Some(branch) => db
+                .get_snapshots_for_project_by_series_and_branch(&project_id, tname, sname, branch, 2)
+                .await
+                .unwrap_or_default(),
+            None => db
+                .get_snapshots_for_project_by_series(&project_id, tname, sname, 2)
+                .await
+                .unwrap_or_default(),
+        };
         if let Some(snap) = recent_full.first() {
             let prev = recent_full.get(1);
             // Trend chart only needs summary rates + timestamps — never files_json.
-            let trend_snaps = db
-                .get_snapshot_summaries_by_series(&project_id, tname, sname, 30)
-                .await
-                .unwrap_or_default();
+            let trend_snaps = match selected_branch.as_deref() {
+                Some(branch) => db
+                    .get_snapshot_summaries_by_series_and_branch(&project_id, tname, sname, branch, 30)
+                    .await
+                    .unwrap_or_default(),
+                None => db
+                    .get_snapshot_summaries_by_series(&project_id, tname, sname, 30)
+                    .await
+                    .unwrap_or_default(),
+            };
             let mut trend: Vec<TrendEntry> = trend_snaps
                 .iter()
                 .map(|s| TrendEntry {
@@ -306,7 +354,13 @@ pub async fn project_detail_page(
         .branch_warn_threshold
         .unwrap_or(global_settings.default_branch_warn_threshold);
 
-    let activity = db.get_project_activity(&project_id, 15).await.unwrap_or_default();
+    let activity = match selected_branch.as_deref() {
+        Some(branch) => db
+            .get_project_activity_for_branch(&project_id, branch, 15)
+            .await
+            .unwrap_or_default(),
+        None => db.get_project_activity(&project_id, 15).await.unwrap_or_default(),
+    };
 
     // Ratchet status — evaluate per series when series_ratchets exist so
     // multi-target projects report accurate pass/fail status.
@@ -360,6 +414,8 @@ pub async fn project_detail_page(
         composite,
         has_dependencies,
         export_snapshots,
+        branches,
+        selected_branch,
         ratchet_enabled,
         ratchet_line_floor,
         ratchet_branch_floor,

@@ -175,7 +175,9 @@ pub async fn ingest_coverage(
         })?;
 
     let mut warnings = Vec::new();
+    let mut gate_passed = true;
     if ratchet.line_floor_violated {
+        gate_passed = false;
         if let Some(floor) = ratchet.line_floor {
             warnings.push(format!(
                 "Line coverage {:.1}% is below ratchet floor {:.1}%",
@@ -184,6 +186,7 @@ pub async fn ingest_coverage(
         }
     }
     if ratchet.branch_floor_violated {
+        gate_passed = false;
         if let Some(floor) = ratchet.branch_floor {
             warnings.push(format!(
                 "Branch coverage {:.1}% is below ratchet floor {:.1}%",
@@ -192,13 +195,14 @@ pub async fn ingest_coverage(
         }
     }
 
-    // Post PR comment if GitHub params are provided
-    if let (Some(repo), Some(pr_number)) = (&params.github_repo, params.pr_number) {
-        // The caller names both the repo and the PR number, and the server may
-        // hold a GITHUB_TOKEN with write access to many repositories. Without a
-        // check, anyone able to reach ingest could make the dashboard post
-        // arbitrary comments anywhere that token reaches, under the operator's
-        // identity. So:
+    let mut patch_line_rate: Option<f64> = None;
+
+    // GitHub integration: PR diff/patch coverage, PR comment, and commit status check.
+    if let Some(repo) = params.github_repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // The caller names the repo, and the server may hold a GITHUB_TOKEN with
+        // write access to many repositories. Without a check, anyone able to reach
+        // ingest could make the dashboard post arbitrary comments/statuses anywhere
+        // that token reaches, under the operator's identity. So:
         //   * the slug must be well-formed, and
         //   * the server's own token is only used when the repo matches what
         //     the project is configured with. A caller supplying their own
@@ -211,7 +215,7 @@ pub async fn ingest_coverage(
         let project_record = db.get_project(&snapshot.project_id).await.ok().flatten();
 
         let github_token = if !omnivore_core::validation::is_valid_repo_slug(repo) {
-            tracing::warn!(%repo, "Refusing PR comment: malformed repository slug");
+            tracing::warn!(%repo, "Refusing GitHub integration: malformed repository slug");
             None
         } else if caller_token.is_some() {
             caller_token
@@ -235,50 +239,118 @@ pub async fn ingest_coverage(
         };
 
         if let Some(token) = github_token {
-            let base_branch = params.base_branch.as_deref().unwrap_or("main");
-            let baseline = db
-                .get_latest_snapshot_for_branch_and_series(
-                    &snapshot.project_id,
-                    base_branch,
-                    &snapshot.target,
-                    &snapshot.source,
-                )
-                .await
-                .unwrap_or(None);
+            let client = github::GitHubClient::new(token, None);
+            let dashboard_url = std::env::var("OMNIVORE_DASHBOARD_URL").ok();
 
-            let global_settings = db.get_global_settings().await.unwrap_or_default();
-            let thresholds = github::CommentThresholds {
-                line_good: project_record
-                    .as_ref()
-                    .and_then(|p| p.line_threshold)
-                    .unwrap_or(global_settings.default_line_threshold),
-                line_warn: project_record
-                    .as_ref()
-                    .and_then(|p| p.line_warn_threshold)
-                    .unwrap_or(global_settings.default_line_warn_threshold),
+            // Compute PR diff / patch coverage when a PR number is provided.
+            let patch_coverage = if let Some(pr_number) = params.pr_number {
+                match client.get_pr_changed_lines(repo, pr_number).await {
+                    Ok(changed_files) => {
+                        let source_root = project_record
+                            .as_ref()
+                            .and_then(|p| p.source_root.as_deref());
+                        github::compute_patch_coverage(&changed_files, &report.files, source_root)
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to fetch PR diff for {repo}#{pr_number}: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
             };
 
-            let dashboard_url = std::env::var("OMNIVORE_DASHBOARD_URL").ok();
-            let comment_body = github::generate_comment_with_thresholds(
-                &snapshot,
-                baseline.as_ref(),
-                dashboard_url.as_deref(),
-                thresholds,
-            );
-            let marker = github::comment_marker(
-                &snapshot.project_id,
-                &snapshot.target,
-                &snapshot.source,
-            );
-
-            let client = github::GitHubClient::new(token, None);
-            if let Err(e) = client
-                .post_or_update_comment_with_marker(repo, pr_number, &comment_body, &marker)
-                .await
-            {
-                tracing::warn!("Failed to post PR comment to {repo}#{pr_number}: {e}");
+            if let Some(ref patch) = patch_coverage {
+                patch_line_rate = Some(patch.line_rate);
+                if let Some(min_patch) = project_record.as_ref().and_then(|p| p.patch_threshold) {
+                    if patch.line_rate < min_patch {
+                        gate_passed = false;
+                        warnings.push(format!(
+                            "Patch coverage {:.1}% ({}/{}) is below minimum threshold {:.1}%",
+                            patch.line_rate * 100.0,
+                            patch.lines_covered,
+                            patch.lines_total,
+                            min_patch * 100.0,
+                        ));
+                    }
+                }
             }
-        } else {
+
+            // Post or update the series-scoped PR comment.
+            if let Some(pr_number) = params.pr_number {
+                let base_branch = params.base_branch.as_deref().unwrap_or("main");
+                let baseline = db
+                    .get_latest_snapshot_for_branch_and_series(
+                        &snapshot.project_id,
+                        base_branch,
+                        &snapshot.target,
+                        &snapshot.source,
+                    )
+                    .await
+                    .unwrap_or(None);
+
+                let global_settings = db.get_global_settings().await.unwrap_or_default();
+                let thresholds = github::CommentThresholds {
+                    line_good: project_record
+                        .as_ref()
+                        .and_then(|p| p.line_threshold)
+                        .unwrap_or(global_settings.default_line_threshold),
+                    line_warn: project_record
+                        .as_ref()
+                        .and_then(|p| p.line_warn_threshold)
+                        .unwrap_or(global_settings.default_line_warn_threshold),
+                };
+
+                let comment_body = github::generate_comment_full(
+                    &snapshot,
+                    baseline.as_ref(),
+                    patch_coverage.as_ref(),
+                    dashboard_url.as_deref(),
+                    thresholds,
+                );
+                let marker = github::comment_marker(
+                    &snapshot.project_id,
+                    &snapshot.target,
+                    &snapshot.source,
+                );
+
+                if let Err(e) = client
+                    .post_or_update_comment_with_marker(repo, pr_number, &comment_body, &marker)
+                    .await
+                {
+                    tracing::warn!("Failed to post PR comment to {repo}#{pr_number}: {e}");
+                }
+            }
+
+            // Post GitHub Commit Status check when a commit SHA is recorded.
+            if let Some(sha) = snapshot.commit_sha.as_deref().filter(|s| !s.is_empty()) {
+                let state = if gate_passed { "success" } else { "failure" };
+                let context = format!("omnivore/coverage ({})", snapshot.target);
+                let mut desc = format!("Line {:.1}%", snapshot.line_rate * 100.0);
+                if let Some(ref patch) = patch_coverage {
+                    desc.push_str(&format!(
+                        " | Patch {:.1}% ({}/{})",
+                        patch.line_rate * 100.0,
+                        patch.lines_covered,
+                        patch.lines_total,
+                    ));
+                }
+                if !gate_passed {
+                    if let Some(first_warn) = warnings.first() {
+                        desc.push_str(&format!(" — {first_warn}"));
+                    }
+                }
+                let target_url = dashboard_url.as_deref().map(|u| {
+                    format!("{}/projects/{}", u.trim_end_matches('/'), snapshot.project_id)
+                });
+                if let Err(e) = client
+                    .post_commit_status(repo, sha, state, &desc, target_url.as_deref(), &context)
+                    .await
+                {
+                    tracing::warn!("Failed to post commit status to {repo}@{sha}: {e}");
+                }
+            }
+        } else if params.pr_number.is_some() {
             tracing::warn!(
                 "PR comment requested but no usable token — pass X-GitHub-Token, \
                  or link the project to {repo} and set GITHUB_TOKEN on the server"
@@ -294,6 +366,8 @@ pub async fn ingest_coverage(
             format: format!("{format:?}"),
             line_rate: snapshot.line_rate,
             branch_rate: snapshot.branch_rate,
+            patch_line_rate,
+            gate_passed,
             warnings,
         }),
     ))
@@ -306,6 +380,9 @@ pub struct IngestResponse {
     pub format: String,
     pub line_rate: f64,
     pub branch_rate: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch_line_rate: Option<f64>,
+    pub gate_passed: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

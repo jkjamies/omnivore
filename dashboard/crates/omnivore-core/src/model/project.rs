@@ -21,6 +21,10 @@ pub struct Project {
     pub line_warn_threshold: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_warn_threshold: Option<f64>,
+    /// Minimum required coverage on PR changed lines (0.0..=1.0). When set,
+    /// PR uploads whose patch coverage falls below this threshold fail the gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_threshold: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<String>,
     #[serde(default)]

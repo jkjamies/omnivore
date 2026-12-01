@@ -101,6 +101,17 @@
       </div>
       <div class="settings-field-hint">Global defaults: {{ self.global_branch_warn_pct() }}% / {{ self.global_branch_pct() }}%</div>
     </div>
+    <div class="settings-field">
+      <label for="patch_threshold">PR Patch Coverage Gate (optional)</label>
+      <div class="settings-input-group">
+        <input type="number" id="patch_threshold" name="patch_threshold"
+               value="{{ self.project_patch_pct() }}"
+               placeholder="Off"
+               min="0" max="100" step="1">
+        <span class="settings-unit">%</span>
+      </div>
+      <div class="settings-field-hint">Minimum coverage required on changed lines in a pull request. Leave empty to disable patch gating.</div>
+    </div>
     <button type="submit" class="btn" style="margin-top:8px;">Save</button>
   </form>
 </div>

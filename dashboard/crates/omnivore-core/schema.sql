@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS projects (
     branch_threshold REAL,
     line_warn_threshold REAL,
     branch_warn_threshold REAL,
+    patch_threshold REAL,
     ratchet_enabled INTEGER NOT NULL DEFAULT 0,
     ratchet_line_floor REAL,
     ratchet_branch_floor REAL,
