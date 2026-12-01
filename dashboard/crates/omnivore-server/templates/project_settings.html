@@ -197,7 +197,7 @@
           <td>{{ self.fmt_key_date(key) }}</td>
           <td>{{ self.fmt_key_last_used(key) }}</td>
           <td>
-            <form method="post" action="/projects/{{ project.id }}/api-keys/{{ key.id }}/delete" style="display:inline;" onsubmit="return confirm('Delete API key &quot;{{ key.name }}&quot;?')">
+            <form method="post" action="/projects/{{ project.id }}/api-keys/{{ key.id }}/delete" style="display:inline;" data-confirm="Delete API key &quot;{{ key.name }}&quot;?">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-danger btn-sm">Delete</button>
             </form>
@@ -220,7 +220,7 @@
     <h2>Danger Zone</h2>
   </div>
   <p class="settings-hint">Permanently delete this project and all its coverage data. This cannot be undone.</p>
-  <form method="post" action="/projects/{{ project.id }}/delete" onsubmit="return confirmDelete()">
+  <form method="post" action="/projects/{{ project.id }}/delete" data-confirm="Are you sure you want to delete &quot;{{ project.name }}&quot;? This will permanently remove the project and all its coverage data.">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <button type="submit" class="btn btn-danger">Delete Project</button>
   </form>
@@ -235,9 +235,6 @@ function copyBadge(id) {
     var btn = el.parentElement.querySelector('.btn-copy');
     if (btn) { var orig = btn.innerHTML; btn.innerHTML = '&#x2713;'; setTimeout(function(){ btn.innerHTML = orig; }, 1500); }
   });
-}
-function confirmDelete() {
-  return confirm('Are you sure you want to delete "{{ project.name }}"? This will permanently remove the project and all its coverage data.');
 }
 </script>
 {% endblock %}

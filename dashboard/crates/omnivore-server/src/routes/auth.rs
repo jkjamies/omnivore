@@ -171,7 +171,7 @@ pub async fn callback(
     let jar = jar.remove(Cookie::build((OAUTH_STATE_COOKIE, "")).path("/").build());
 
     // Exchange code for access token
-    let client = reqwest::Client::new();
+    let client = omnivore_core::http_client();
     let token_resp = client
         .post("https://github.com/login/oauth/access_token")
         .header("Accept", "application/json")
@@ -216,22 +216,37 @@ pub async fn callback(
     // Prune old sessions occasionally
     let _ = db.prune_expired_sessions().await;
 
-    // Set session cookie
+    // Set session cookie with Max-Age matching the 7-day DB session TTL
     let cookie = Cookie::build((SESSION_COOKIE, session.id))
         .path("/")
         .http_only(true)
         .secure(cookie_secure())
         .same_site(axum_extra::extract::cookie::SameSite::Lax)
+        .max_age(
+            std::time::Duration::from_secs(7 * 86_400)
+                .try_into()
+                .expect("7 days fits in cookie::time::Duration"),
+        )
         .build();
 
     Ok((jar.add(cookie), Redirect::to("/")))
+}
+
+#[derive(Deserialize)]
+pub struct LogoutForm {
+    #[serde(default)]
+    csrf_token: Option<String>,
 }
 
 /// Destroy session and clear cookie.
 pub async fn logout(
     State(db): State<Database>,
     jar: CookieJar,
-) -> (CookieJar, Redirect) {
+    axum::Form(form): axum::Form<LogoutForm>,
+) -> Result<(CookieJar, Redirect), Response> {
+    crate::routes::csrf::verify(&jar, form.csrf_token.as_deref())
+        .map_err(IntoResponse::into_response)?;
+
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
         let _ = db.delete_session(cookie.value()).await;
     }
@@ -242,7 +257,7 @@ pub async fn logout(
         .secure(cookie_secure())
         .build();
 
-    (jar.remove(removal), Redirect::to("/"))
+    Ok((jar.remove(removal), Redirect::to("/")))
 }
 
 #[derive(Serialize)]
@@ -253,6 +268,8 @@ pub struct AuthStatusResponse {
     pub username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub csrf_token: Option<String>,
 }
 
 /// Is OAuth configured? When it is not, the dashboard runs fully open by
@@ -265,15 +282,25 @@ pub fn oauth_enabled() -> bool {
 pub async fn me(
     State(db): State<Database>,
     jar: CookieJar,
-) -> Json<AuthStatusResponse> {
+) -> (CookieJar, Json<AuthStatusResponse>) {
     let oauth_enabled = OAuthConfig::from_env().is_some();
     let user = extract_user(&db, &jar).await;
-    Json(AuthStatusResponse {
-        oauth_enabled,
-        logged_in: user.is_some(),
-        username: user.as_ref().map(|u| u.username.clone()),
-        avatar_url: user.as_ref().and_then(|u| u.avatar_url.clone()),
-    })
+    let (jar, csrf_token) = if oauth_enabled && user.is_some() {
+        let (jar, tok) = crate::routes::csrf::issue(jar);
+        (jar, Some(tok))
+    } else {
+        (jar, None)
+    };
+    (
+        jar,
+        Json(AuthStatusResponse {
+            oauth_enabled,
+            logged_in: user.is_some(),
+            username: user.as_ref().map(|u| u.username.clone()),
+            avatar_url: user.as_ref().and_then(|u| u.avatar_url.clone()),
+            csrf_token,
+        }),
+    )
 }
 
 /// Extract the authenticated user from the session cookie.
@@ -286,6 +313,16 @@ pub async fn extract_user(db: &Database, jar: &CookieJar) -> Option<AuthUser> {
         github_token: session.github_token,
         avatar_url: session.avatar_url,
     })
+}
+
+/// Check whether `user` is permitted to read `repo` (either a dashboard admin
+/// or holding at least read permission on that GitHub repository).
+pub async fn can_read_repo(db: &Database, user: &AuthUser, repo: &str) -> bool {
+    if is_dashboard_admin(db, user).await {
+        return true;
+    }
+    let perm = check_repo_permission(db, user, repo).await;
+    perm != "none"
 }
 
 /// Check the user's permission on a GitHub repo.
@@ -312,7 +349,7 @@ pub async fn check_repo_permission(
 }
 
 async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Option<String> {
-    let client = reqwest::Client::new();
+    let client = omnivore_core::http_client();
     let url = format!(
         "https://api.github.com/repos/{}/collaborators/{}/permission",
         repo, username
@@ -346,15 +383,13 @@ async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Optio
 /// 1. `OMNIVORE_ADMIN_USERS` — an explicit comma-separated allowlist of GitHub
 ///    usernames. Unambiguous, and the recommended setting for a self-hosted
 ///    instance.
-/// 2. `OMNIVORE_GITHUB_ORG` — owners of that org are admins.
+/// 2. `OMNIVORE_GITHUB_ORG` — owners of that org are admins (cached 5 min).
 /// 3. Otherwise: nobody. There is deliberately no "admin on any linked repo"
 ///    fallback. Projects are auto-created by ingest, and anyone who can reach
 ///    an open ingest endpoint can create one pointing at a repo they own — so
 ///    that rule let an outsider promote themselves to dashboard admin by
 ///    uploading a report and linking their own repository.
 pub async fn is_dashboard_admin(db: &Database, user: &AuthUser) -> bool {
-    let _ = db;
-
     if let Ok(list) = std::env::var("OMNIVORE_ADMIN_USERS") {
         if !list.trim().is_empty() {
             return list
@@ -365,8 +400,16 @@ pub async fn is_dashboard_admin(db: &Database, user: &AuthUser) -> bool {
     }
 
     if let Ok(org) = std::env::var("OMNIVORE_GITHUB_ORG") {
-        if !org.trim().is_empty() {
-            return check_org_owner(&user.github_token, &user.username, org.trim()).await;
+        let org = org.trim();
+        if !org.is_empty() {
+            let cache_key = format!("org:{org}");
+            if let Ok(Some(cached)) = db.get_cached_permission(&user.username, &cache_key).await {
+                return cached == "admin";
+            }
+            let is_owner = check_org_owner(&user.github_token, &user.username, org).await;
+            let role = if is_owner { "admin" } else { "member" };
+            let _ = db.cache_permission(&user.username, &cache_key, role).await;
+            return is_owner;
         }
     }
 
@@ -587,7 +630,7 @@ impl axum::response::IntoResponse for AuthGuardError {
 }
 
 async fn check_org_owner(token: &str, username: &str, org: &str) -> bool {
-    let client = reqwest::Client::new();
+    let client = omnivore_core::http_client();
     let url = format!(
         "https://api.github.com/orgs/{}/memberships/{}",
         org, username

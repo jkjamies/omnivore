@@ -312,25 +312,37 @@ function updateBaseline() {
 }
 document.addEventListener('DOMContentLoaded', updateBaseline);
 
-function toggleDir(row, dirId) {
+function childRows(scope, dirId) {
+  var rows = scope.querySelectorAll('tbody tr[data-parent]');
+  var out = [];
+  for (var i = 0; i < rows.length; i++) {
+    if (rows[i].getAttribute('data-parent') === dirId) out.push(rows[i]);
+  }
+  return out;
+}
+function toggleDir(row) {
+  var dirId = row.getAttribute('data-dir');
+  if (dirId === null) return;
+  var scope = row.closest('table') || document;
   var arrow = row.querySelector('.tree-arrow');
   var isOpen = arrow.classList.contains('open');
   if (isOpen) {
     arrow.classList.remove('open');
-    collapseDir(dirId);
+    collapseDir(dirId, scope);
   } else {
     arrow.classList.add('open');
-    expandDir(dirId);
+    expandDir(dirId, scope);
   }
 }
-function expandDir(dirId) {
-  var rows = document.querySelectorAll('tr[data-parent="' + dirId + '"]');
+function expandDir(dirId, scope) {
+  var rows = childRows(scope || document, dirId);
   for (var i = 0; i < rows.length; i++) {
     rows[i].style.display = '';
   }
 }
-function collapseDir(dirId) {
-  var rows = document.querySelectorAll('tr[data-parent="' + dirId + '"]');
+function collapseDir(dirId, scope) {
+  var container = scope || document;
+  var rows = childRows(container, dirId);
   for (var i = 0; i < rows.length; i++) {
     rows[i].style.display = 'none';
     // Also collapse any open sub-directories
@@ -338,7 +350,7 @@ function collapseDir(dirId) {
     if (subDirId) {
       var arrow = rows[i].querySelector('.tree-arrow');
       if (arrow) arrow.classList.remove('open');
-      collapseDir(subDirId);
+      collapseDir(subDirId, container);
     }
   }
 }
@@ -349,7 +361,7 @@ document.addEventListener('DOMContentLoaded', function() {
     var dirId = topDirs[i].getAttribute('data-dir');
     var arrow = topDirs[i].querySelector('.tree-arrow');
     if (arrow) arrow.classList.add('open');
-    expandDir(dirId);
+    expandDir(dirId, topDirs[i].closest('table') || document);
   }
 });
 
@@ -418,10 +430,16 @@ function clearFilter(btn) {
 }
 
 function collectParents(row, parentSet) {
+  var table = row.closest('table') || document;
+  var dirRows = table.querySelectorAll('tr[data-dir]');
+  var byDir = {};
+  for (var i = 0; i < dirRows.length; i++) {
+    byDir[dirRows[i].getAttribute('data-dir')] = dirRows[i];
+  }
   var parentId = row.getAttribute('data-parent');
   while (parentId) {
     parentSet[parentId] = true;
-    var parentRow = document.querySelector('tr[data-dir="' + parentId + '"]');
+    var parentRow = byDir[parentId];
     if (!parentRow) break;
     parentId = parentRow.getAttribute('data-parent');
   }
