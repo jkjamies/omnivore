@@ -70,6 +70,7 @@ fn target_label(target: &str) -> &str {
         "GO_COVER" | "GoCover" => "Go",
         "PYTHON_COVERAGE" | "PythonCoverage" => "Python",
         "LCOV" | "Lcov" => "lcov",
+        "COBERTURA" | "Cobertura" => "Cobertura",
         other => other,
     }
 }

@@ -248,7 +248,7 @@ pub fn build_router(db: Database) -> Router {
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
                 "default-src 'self'; \
-                 script-src 'self' 'unsafe-inline' https://unpkg.com https://cdn.jsdelivr.net; \
+                 script-src 'self' 'unsafe-inline'; \
                  style-src 'self' 'unsafe-inline'; \
                  img-src 'self' data: https://avatars.githubusercontent.com; \
                  connect-src 'self'; \

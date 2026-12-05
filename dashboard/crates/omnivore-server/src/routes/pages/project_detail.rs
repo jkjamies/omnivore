@@ -2,7 +2,7 @@ use askama::Template;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Html;
-use omnivore_core::model::coverage::CoverageSnapshot;
+use omnivore_core::model::coverage::SnapshotSummary;
 use omnivore_core::model::project::Project;
 use omnivore_core::storage::{ActivityEntry, Database};
 
@@ -22,7 +22,7 @@ pub struct ExportSnapshotOption {
 #[template(path = "project_detail.html")]
 pub struct ProjectDetailPage {
     project: Project,
-    latest: Option<CoverageSnapshot>,
+    latest: Option<SnapshotSummary>,
     targets: Vec<TargetSnapshot>,
     composite: Option<CompositeSnapshot>,
     has_dependencies: bool,
@@ -220,7 +220,7 @@ pub async fn project_detail_page(
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let latest = db
-        .get_latest_snapshot(&project_id)
+        .get_latest_snapshot_summary(&project_id)
         .await
         .unwrap_or(None);
 
@@ -231,13 +231,19 @@ pub async fn project_detail_page(
 
     let mut targets = Vec::new();
     for (tname, sname) in &series {
-        let snaps = db
-            .get_snapshots_for_project_by_series(&project_id, tname, sname, 30)
+        // Load full file payloads only for the newest 2 snapshots (current tree + file deltas).
+        let recent_full = db
+            .get_snapshots_for_project_by_series(&project_id, tname, sname, 2)
             .await
             .unwrap_or_default();
-        if let Some(snap) = snaps.first() {
-            let prev = snaps.get(1);
-            let mut trend: Vec<TrendEntry> = snaps
+        if let Some(snap) = recent_full.first() {
+            let prev = recent_full.get(1);
+            // Trend chart only needs summary rates + timestamps — never files_json.
+            let trend_snaps = db
+                .get_snapshot_summaries_by_series(&project_id, tname, sname, 30)
+                .await
+                .unwrap_or_default();
+            let mut trend: Vec<TrendEntry> = trend_snaps
                 .iter()
                 .map(|s| TrendEntry {
                     line_rate: s.line_rate,
@@ -252,14 +258,14 @@ pub async fn project_detail_page(
 
     let composite = compute_composite(&targets);
 
-    let has_dependencies = latest
-        .as_ref()
-        .and_then(|s| s.dependencies_json.as_ref())
-        .is_some();
+    let has_dependencies = db
+        .has_dependencies_on_latest_snapshot(&project_id)
+        .await
+        .unwrap_or(false);
 
-    // Build deduplicated snapshot list for export modal
+    // Build deduplicated snapshot list for export modal without reading files_json
     let all_snaps = db
-        .get_snapshots_for_project(&project_id, 50)
+        .get_snapshot_summaries_for_project(&project_id, 50)
         .await
         .unwrap_or_default();
     let mut seen_dates = std::collections::HashSet::new();
