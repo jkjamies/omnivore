@@ -13,6 +13,17 @@
 
 <div class="page-header">
   <h1>{{ project.name }}<a href="/projects/{{ project.id }}/settings" class="settings-gear" title="Project settings">&#9881;</a></h1>
+  {% if branches.len() > 1 %}
+  <form method="get" action="/projects/{{ project.id }}" style="margin-top:8px;display:inline-flex;align-items:center;gap:8px;">
+    <label for="branchFilter" style="font-size:13px;color:var(--text-muted);">Branch:</label>
+    <select id="branchFilter" name="branch" onchange="this.form.submit()" style="padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:13px;">
+      <option value="">All branches</option>
+      {% for b in branches %}
+      <option value="{{ b }}"{% if self.is_selected_branch(b) %} selected{% endif %}>{{ b }}</option>
+      {% endfor %}
+    </select>
+  </form>
+  {% endif %}
   {% if let Some(snap) = latest %}
   <div class="meta">
     {% if let Some(sha) = snap.commit_sha %}
