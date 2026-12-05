@@ -121,20 +121,18 @@ User-configurable API key (Claude, OpenAI, etc.). Dashboard calls the API and re
 ### PR-Level AI Test Review (Medium-Large — Enterprise)
 On ingest with PR context, generate AI-powered test suggestions as part of the GitHub PR comment. Identifies uncovered new/changed lines and suggests specific tests to write. Depends on Diff Coverage being implemented first.
 
-## Plugin/Agent
-
-### iOS / Kotlin Native Support (Very Large)
-Instrument Kotlin/Native targets. Entirely new instrumentation approach beyond JVM bytecode.
+## Uploader CLI & Ecosystem
 
 ### Multi-Platform Dependency Graphs (Medium)
-Extend dependency graph extraction beyond Gradle to other ecosystems. Current Gradle/JVM support is complete (plugin extracts from `project.configurations`, dashboard visualizes with D3.js). Future platforms:
+Support dependency graph extraction via a standalone `omnivore` CLI binary for any ecosystem:
+- **Gradle**: export project dependencies JSON
 - **Rust**: `cargo metadata` → parse `resolve.nodes` (low complexity)
 - **Go**: `go mod graph` → parse space-separated pairs (low complexity)
 - **Swift/SPM**: `swift package show-dependencies --format=json` (low complexity)
 - **JS/npm**: `npm ls --json` (medium — massive trees, need depth cap)
 - **Python/pip**: `pipdeptree --json` (low complexity)
 
-Recommended approach: start with platform-specific CLI tools/scripts, later consolidate into a universal `omnivore` CLI binary. The existing `DependencyGraph` data model is already platform-agnostic — just needs different producers.
+The existing `DependencyGraph` data model in the dashboard is already platform-agnostic — it just needs producers.
 
 ## Monetization
 

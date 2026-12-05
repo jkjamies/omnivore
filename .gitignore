@@ -30,9 +30,3 @@ Thumbs.db
 # could not be configured at all from a clean checkout. Nobody noticed because
 # the file existed on the machine that wrote it.
 /gradle.properties
-
-
-# Omnivore coverage artifacts (execution data, probe maps, instrumentation stats)
-*.omnivore
-*.probes
-*.stats

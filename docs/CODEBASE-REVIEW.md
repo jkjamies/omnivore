@@ -1,5 +1,7 @@
 # Omnivore codebase review
 
+> **Note:** `coverage-plugin/` (the custom Gradle plugin and JVM/AGP agent) has since been removed from this repository in favor of ingesting reports from standard tools (Kover, JaCoCo, llvm-cov, Go coverprofile, coverage.py, lcov). Plugin/agent sections below are kept as historical context; all dashboard sections remain current.
+
 A full review of the plugin, agent, and dashboard, oriented around the current
 self-hosted deployment model.
 

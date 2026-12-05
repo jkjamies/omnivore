@@ -22,7 +22,6 @@ Tracks which features exist in the project and which tier they belong to. Featur
 | GitHub Action for CI upload (`.github/actions/upload-coverage/`) | Built |
 | Project delete with confirmation | Built |
 | Multi-target support (unit + instrumented shown separately + composite) | Built |
-| Compose-aware filtering (auto-detected, zero-cost on non-Compose) | Built |
 | Coverage sparklines on projects page | Built |
 | Project favoriting / pinning (per-browser via localStorage) | Built |
 | Project tags / labels | Built |
@@ -36,9 +35,7 @@ Tracks which features exist in the project and which tier they belong to. Featur
 | Per-user source fetching (no shared server token) | Built |
 | Embeddable SVG trend charts (`/embed/{project_id}/trend`) | Built |
 | Coverage ratchet (auto-advancing floor per project, main-line branches only) | Built |
-| Edge-based branch coverage (both outcomes of every condition, plus switch arms) | Built |
 | Per-series coverage API (`?target=`/`?source=`, `/series` discovery) | Built |
-| Instrumentation diagnostics (why classes were skipped, printed by `omnivoreReport`) | Built |
 | Ingest rate limiting (`OMNIVORE_INGEST_RATE_LIMIT`) | Built |
 | Optional login-to-view (`OMNIVORE_REQUIRE_LOGIN_TO_VIEW`) | Built |
 | Session token encryption at rest (opt-in via `OMNIVORE_SECRET_KEY`; plaintext without it) | Built |
