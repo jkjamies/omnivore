@@ -136,7 +136,7 @@ impl ProjectDetailPage {
                 let dir_id = html_escape(&node.full_path);
                 let hidden = if depth == 0 { "" } else { " style=\"display:none;\"" };
                 html.push_str(&format!(
-                    r#"<tr class="tree-dir" data-depth="{depth}" data-dir="{dir_id}" data-parent="{parent_id}"{hidden} onclick="toggleDir(this, '{dir_id}')">"#,
+                    r#"<tr class="tree-dir" data-depth="{depth}" data-dir="{dir_id}" data-parent="{parent_id}"{hidden} onclick="toggleDir(this)">"#,
                 ));
                 html.push_str(&format!(
                     r#"<td style="padding-left:{}px;cursor:pointer;"><span class="tree-arrow" data-dir="{dir_id}">&#x25B6;</span> <span class="tree-icon">&#x1F4C1;</span> <strong>{}</strong> <span class="tree-count">({} files)</span></td>"#,

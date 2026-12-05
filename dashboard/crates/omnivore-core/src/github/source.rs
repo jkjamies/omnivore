@@ -1,5 +1,4 @@
 use crate::validation::{is_safe_repo_path, is_valid_repo_slug};
-use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -27,7 +26,7 @@ pub async fn fetch_source(
         return None;
     }
 
-    let client = Client::new();
+    let client = crate::http_client();
     let git_ref = commit_sha.unwrap_or("HEAD");
     let url = format!(
         "https://raw.githubusercontent.com/{}/{}/{}",
@@ -182,7 +181,7 @@ async fn get_or_fetch_tree(
     }
 
     // Fetch from GitHub Git Trees API (recursive, single call)
-    let client = Client::new();
+    let client = crate::http_client();
     let url = format!(
         "https://api.github.com/repos/{}/git/trees/HEAD?recursive=1",
         github_repo

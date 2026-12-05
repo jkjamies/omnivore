@@ -154,6 +154,15 @@ pub async fn file_source_fragment(
     };
 
     if let Some(repo) = &project.github_repo {
+        // When OAuth is enabled, source_cache and TREE_CACHE are shared across
+        // all sessions — verify the caller actually has read access to this
+        // repository before serving cached source or probing its tree.
+        if let Some(ref user) = viewer {
+            if !auth::can_read_repo(&db, user, repo).await {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+
         let commit_ref = "";
         if let Ok(Some(cached)) = db.get_cached_source(repo, &file_path, commit_ref).await {
             file.source_content = Some(cached);

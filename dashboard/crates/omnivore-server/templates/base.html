@@ -44,17 +44,61 @@ document.addEventListener('keydown', function(e) {
   }
 });
 
-// Auth: user menu
+// Delegated confirmation handler for destructive forms (avoids interpolating
+// untrusted names into inline onsubmit JavaScript strings).
+document.addEventListener('submit', function(e) {
+  var form = e.target;
+  if (form && form.hasAttribute && form.hasAttribute('data-confirm')) {
+    if (!window.confirm(form.getAttribute('data-confirm'))) {
+      e.preventDefault();
+    }
+  }
+});
+
+// Auth: user menu (built via DOM APIs rather than innerHTML)
 (function(){
   var menu = document.getElementById('user-menu');
   fetch('/auth/me').then(function(r){ return r.json(); }).then(function(s){
     if (!s.oauth_enabled) return;
+    menu.textContent = '';
     if (s.logged_in) {
-      var img = s.avatar_url ? '<img src="'+s.avatar_url+'&s=28" class="avatar" width="28" height="28" alt="">' : '';
-      menu.innerHTML = img + '<span class="username">' + s.username + '</span>' +
-        '<form method="post" action="/auth/logout" style="display:inline"><button type="submit" class="btn-link">Logout</button></form>';
+      if (s.avatar_url) {
+        var img = document.createElement('img');
+        img.src = s.avatar_url + (s.avatar_url.indexOf('?') === -1 ? '?s=28' : '&s=28');
+        img.className = 'avatar';
+        img.width = 28;
+        img.height = 28;
+        img.alt = '';
+        menu.appendChild(img);
+      }
+      var nameSpan = document.createElement('span');
+      nameSpan.className = 'username';
+      nameSpan.textContent = s.username || '';
+      menu.appendChild(nameSpan);
+
+      var form = document.createElement('form');
+      form.method = 'post';
+      form.action = '/auth/logout';
+      form.style.display = 'inline';
+      if (s.csrf_token) {
+        var csrfInput = document.createElement('input');
+        csrfInput.type = 'hidden';
+        csrfInput.name = 'csrf_token';
+        csrfInput.value = s.csrf_token;
+        form.appendChild(csrfInput);
+      }
+      var btn = document.createElement('button');
+      btn.type = 'submit';
+      btn.className = 'btn-link';
+      btn.textContent = 'Logout';
+      form.appendChild(btn);
+      menu.appendChild(form);
     } else {
-      menu.innerHTML = '<a href="/auth/login" class="login-link">Login</a>';
+      var a = document.createElement('a');
+      a.href = '/auth/login';
+      a.className = 'login-link';
+      a.textContent = 'Login';
+      menu.appendChild(a);
     }
   }).catch(function(){});
 })();

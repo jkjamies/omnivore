@@ -26,7 +26,7 @@ impl GitHubClient {
         Self {
             token,
             api_base: api_base.unwrap_or_else(|| "https://api.github.com".into()),
-            http: reqwest::Client::new(),
+            http: crate::http_client().clone(),
         }
     }
 

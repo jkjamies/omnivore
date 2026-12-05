@@ -718,6 +718,30 @@ impl Database {
         Ok(())
     }
 
+    /// Delete a global API key (`project_id IS NULL`), returning whether a row was removed.
+    pub async fn delete_global_api_key(&self, id: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM api_keys WHERE id = ? AND project_id IS NULL")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Delete a project-scoped API key only if it belongs to `project_id`.
+    /// Prevents a writer on project A from deleting a global key or project B's key.
+    pub async fn delete_project_api_key(
+        &self,
+        id: &str,
+        project_id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM api_keys WHERE id = ? AND project_id = ?")
+            .bind(id)
+            .bind(project_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn validate_api_key(&self, raw_key: &str) -> Result<Option<ApiKey>, sqlx::Error> {
         let key_hash = Self::hash_key(raw_key);
         let result = sqlx::query_as!(
@@ -1503,6 +1527,11 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Gracefully close the SQLite connection pool so WAL frames checkpoint cleanly.
+    pub async fn close(&self) {
+        self.pool.close().await;
     }
 }
 
