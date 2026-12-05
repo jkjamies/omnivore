@@ -1,5 +1,5 @@
 plugins {
-    kotlin("jvm") version "2.4.21" apply false
+    kotlin("jvm") version "2.5.0" apply false
     // Kover produces a JaCoCo-compatible XML report (`koverXmlReport`) that the
     // Omnivore dashboard ingests via `?format=kover`.
     id("org.jetbrains.kotlinx.kover") version "0.9.11"
