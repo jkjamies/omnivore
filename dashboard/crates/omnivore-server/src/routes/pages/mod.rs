@@ -128,9 +128,25 @@ pub struct TrendEntry {
 
 pub struct HotspotFile {
     pub path: String,
+    pub target: String,
+    pub source: String,
     pub line_rate: f64,
     pub uncovered_lines: i64,
     pub total_lines: i64,
+}
+
+/// Percent-encode a string for use in a URL query parameter value.
+pub fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 
 // -- Pure functions --

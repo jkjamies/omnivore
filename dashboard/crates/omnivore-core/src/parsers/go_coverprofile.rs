@@ -1,6 +1,6 @@
 use crate::model::coverage::{
-    source, CoverageSummary, CoverageSnapshot, CoverageTarget, FileCoverage, LineCoverage,
-    OmnivoreReport, ProjectInfo, MAX_LINE_NUMBER,
+    source, CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport,
+    ProjectInfo, MAX_LINE_NUMBER,
 };
 use crate::parsers::{IngestMeta, ParseError};
 
@@ -175,6 +175,10 @@ pub fn parse(input: &str, meta: &GoCoverprofileMeta) -> Result<(OmnivoreReport, 
 
     let project_id = meta.project_id.clone().unwrap_or_else(|| "go-project".into());
     let project_name = meta.project_name.clone().unwrap_or_else(|| "go import".into());
+    let target_name = meta
+        .target
+        .clone()
+        .unwrap_or_else(|| crate::model::coverage::target::GO_COVER.into());
 
     let mut report = OmnivoreReport {
         version: "0.1.0".into(),
@@ -185,7 +189,7 @@ pub fn parse(input: &str, meta: &GoCoverprofileMeta) -> Result<(OmnivoreReport, 
             name: project_name,
             commit_sha: meta.commit_sha.clone(),
             branch: meta.branch.clone(),
-            target: CoverageTarget::GoCover,
+            target: target_name,
             source: Some(source::GO.into()),
         },
         coverage: CoverageSummary {
@@ -212,11 +216,26 @@ fn parse_line_num(s: &str) -> i32 {
     num_part.parse().unwrap_or(0)
 }
 
-fn find_common_prefix(files: &std::collections::HashMap<String, std::collections::HashMap<i32, i64>>) -> String {
+/// Strip the Go module prefix (e.g. `github.com/owner/repo/`) without stripping
+/// the entire directory path on single-file or single-package profiles.
+fn find_common_prefix(
+    files: &std::collections::HashMap<String, std::collections::HashMap<i32, i64>>,
+) -> String {
     let names: Vec<&str> = files.keys().map(|s| s.as_str()).collect();
     if names.is_empty() {
         return String::new();
     }
+
+    // If only a single file is present, never strip its local package path —
+    // only strip a standard `host.tld/owner/repo/` Go module prefix if present.
+    if names.len() == 1 {
+        let parts: Vec<&str> = names[0].split('/').collect();
+        if parts.len() > 3 && parts[0].contains('.') {
+            return format!("{}/{}/{}/", parts[0], parts[1], parts[2]);
+        }
+        return String::new();
+    }
+
     let first = names[0];
     let mut last_valid = 0;
     for (i, ch) in first.char_indices() {
@@ -230,7 +249,20 @@ fn find_common_prefix(files: &std::collections::HashMap<String, std::collections
             break;
         }
     }
-    first[..last_valid].to_string()
+
+    // Avoid stripping every file down to a bare filename if all files share one
+    // subdirectory inside a standard Go module (`host/owner/repo/pkg/a.go`,
+    // `host/owner/repo/pkg/b.go`): cap at `host/owner/repo/`.
+    let prefix = &first[..last_valid];
+    let segs: Vec<&str> = prefix.trim_end_matches('/').split('/').collect();
+    if segs.len() > 3 && segs[0].contains('.') {
+        let all_bare = names.iter().all(|n| !n[last_valid..].contains('/'));
+        if all_bare {
+            return format!("{}/{}/{}/", segs[0], segs[1], segs[2]);
+        }
+    }
+
+    prefix.to_string()
 }
 
 #[cfg(test)]
@@ -297,6 +329,7 @@ github.com/jkjamies/omnivore/go-test-rig/usecase/usecase.go:5.2,8.3 1 3
             project_name: Some("My Go Project".into()),
             commit_sha: Some("def456".into()),
             branch: Some("main".into()),
+            target: None,
         };
         let (report, snapshot) = parse(SAMPLE_COVERPROFILE, &meta).unwrap();
 
@@ -318,6 +351,13 @@ github.com/jkjamies/omnivore/go-test-rig/usecase/usecase.go:5.2,8.3 1 3
         assert!(snapshot.lines_covered > 0);
         assert!(snapshot.lines_total > 0);
         assert_eq!(snapshot.branches_total, 0); // Go has no branch data
+    }
+
+    #[test]
+    fn single_file_preserves_package_directory() {
+        let input = "mode: count\ngithub.com/acme/svc/internal/auth/login.go:10.1,12.1 1 1\n";
+        let (report, _) = parse(input, &GoCoverprofileMeta::default()).unwrap();
+        assert_eq!(report.files[0].path, "internal/auth/login.go");
     }
 
     #[test]

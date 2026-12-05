@@ -4,7 +4,7 @@ use axum::{
     Json,
 };
 use omnivore_core::github;
-use omnivore_core::model::coverage::{CoverageSnapshot, CoverageTarget, DependencyGraph};
+use omnivore_core::model::coverage::{target as coverage_target, CoverageSnapshot, DependencyGraph};
 use omnivore_core::parsers::{
     go_coverprofile, jacoco_xml, lcov, llvm_cov, omnivore_json, python_coverage, CoverageFormat,
     IngestMeta,
@@ -18,9 +18,8 @@ pub struct IngestParams {
     /// Explicit format: "omnivore", "lcov", "llvm-cov", "go", "python", "kover",
     /// or "jacoco". Auto-detected from the body if omitted.
     pub format: Option<String>,
-    /// Coverage target override (e.g. "JVM_UNIT", "ANDROID_INSTRUMENTED"). Only
-    /// used by formats that don't encode their own target (JaCoCo/Kover XML);
-    /// defaults to JVM_UNIT there. Ignored by formats with a fixed target.
+    /// Optional coverage target/flag override (e.g. "unit", "integration",
+    /// "JVM_UNIT", "ANDROID_INSTRUMENTED"). Supported across all formats.
     pub target: Option<String>,
     /// Project ID (required for lcov/llvm-cov, ignored for omnivore).
     pub project_id: Option<String>,
@@ -76,6 +75,19 @@ pub async fn ingest_coverage(
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Could not detect format. Specify ?format= query parameter".into()))?,
     };
 
+    // Validate optional target/flag override across all formats.
+    let target_override = match params.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(coverage_target::normalize(t).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Invalid target '{t}'. Targets must be 1-64 characters of ASCII letters, digits, '.', '_', or '-'."
+                ),
+            )
+        })?),
+        None => None,
+    };
+
     // Every format that lacks embedded project info reads it from the same query
     // params, so build the shared metadata once.
     let meta = IngestMeta {
@@ -83,11 +95,12 @@ pub async fn ingest_coverage(
         project_name: params.project_name.clone(),
         commit_sha: params.commit_sha.clone(),
         branch: params.branch.clone(),
+        target: target_override.clone(),
     };
 
     let (report, snapshot) = match format {
         CoverageFormat::Omnivore => {
-            omnivore_json::parse(&body)
+            omnivore_json::parse_with_target(&body, target_override.as_deref())
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid omnivore JSON: {e}")))?
         }
         CoverageFormat::Lcov => {
@@ -110,12 +123,9 @@ pub async fn ingest_coverage(
             // JaCoCo XML doesn't encode its execution environment; default to
             // JVM unit coverage, overridable via ?target=. Provenance comes from
             // the format alias (kover vs jacoco).
-            let target = match &params.target {
-                Some(t) => CoverageTarget::from_str_loose(t).ok_or_else(|| {
-                    (StatusCode::BAD_REQUEST, format!("Unknown target: {t}"))
-                })?,
-                None => CoverageTarget::JvmUnit,
-            };
+            let target = target_override
+                .as_deref()
+                .unwrap_or(coverage_target::JVM_UNIT);
             jacoco_xml::parse(&body, &meta, target, format.source())
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JaCoCo/Kover XML: {e}")))?
         }
@@ -194,22 +204,19 @@ pub async fn ingest_coverage(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
 
+        let project_record = db.get_project(&snapshot.project_id).await.ok().flatten();
+
         let github_token = if !omnivore_core::validation::is_valid_repo_slug(repo) {
             tracing::warn!(%repo, "Refusing PR comment: malformed repository slug");
             None
         } else if caller_token.is_some() {
             caller_token
         } else {
-            let linked_repo = db
-                .get_project(&snapshot.project_id)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|p| p.github_repo);
+            let linked_repo = project_record.as_ref().and_then(|p| p.github_repo.as_ref());
 
             match linked_repo {
                 // GitHub owner/repo names are case-insensitive.
-                Some(ref linked) if linked.eq_ignore_ascii_case(repo) => {
+                Some(linked) if linked.eq_ignore_ascii_case(repo) => {
                     std::env::var("GITHUB_TOKEN").ok()
                 }
                 _ => {
@@ -226,19 +233,45 @@ pub async fn ingest_coverage(
         if let Some(token) = github_token {
             let base_branch = params.base_branch.as_deref().unwrap_or("main");
             let baseline = db
-                .get_latest_snapshot_for_branch(&snapshot.project_id, base_branch)
+                .get_latest_snapshot_for_branch_and_series(
+                    &snapshot.project_id,
+                    base_branch,
+                    &snapshot.target,
+                    &snapshot.source,
+                )
                 .await
                 .unwrap_or(None);
 
+            let global_settings = db.get_global_settings().await.unwrap_or_default();
+            let thresholds = github::CommentThresholds {
+                line_good: project_record
+                    .as_ref()
+                    .and_then(|p| p.line_threshold)
+                    .unwrap_or(global_settings.default_line_threshold),
+                line_warn: project_record
+                    .as_ref()
+                    .and_then(|p| p.line_warn_threshold)
+                    .unwrap_or(global_settings.default_line_warn_threshold),
+            };
+
             let dashboard_url = std::env::var("OMNIVORE_DASHBOARD_URL").ok();
-            let comment_body = github::generate_comment(
+            let comment_body = github::generate_comment_with_thresholds(
                 &snapshot,
                 baseline.as_ref(),
                 dashboard_url.as_deref(),
+                thresholds,
+            );
+            let marker = github::comment_marker(
+                &snapshot.project_id,
+                &snapshot.target,
+                &snapshot.source,
             );
 
             let client = github::GitHubClient::new(token, None);
-            if let Err(e) = client.post_or_update_comment(repo, pr_number, &comment_body).await {
+            if let Err(e) = client
+                .post_or_update_comment_with_marker(repo, pr_number, &comment_body, &marker)
+                .await
+            {
                 tracing::warn!("Failed to post PR comment to {repo}#{pr_number}: {e}");
             }
         } else {

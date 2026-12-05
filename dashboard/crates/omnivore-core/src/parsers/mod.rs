@@ -35,6 +35,7 @@ pub struct IngestMeta {
     pub project_name: Option<String>,
     pub commit_sha: Option<String>,
     pub branch: Option<String>,
+    pub target: Option<String>,
 }
 
 /// Supported coverage report formats.

@@ -21,8 +21,7 @@
 //! before handing the document to the deserializer.
 
 use crate::model::coverage::{
-    CoverageSnapshot, CoverageSummary, CoverageTarget, FileCoverage, LineCoverage, OmnivoreReport,
-    ProjectInfo,
+    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport, ProjectInfo,
 };
 use crate::parsers::{IngestMeta, ParseError};
 use serde::Deserialize;
@@ -94,7 +93,7 @@ struct Counter {
 pub fn parse(
     xml: &str,
     meta: &IngestMeta,
-    target: CoverageTarget,
+    target: &str,
     source: &str,
 ) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
     let document = strip_prolog(xml);
@@ -210,7 +209,7 @@ pub fn parse(
             name: project_name,
             commit_sha: meta.commit_sha.clone(),
             branch: meta.branch.clone(),
-            target,
+            target: target.to_string(),
             source: Some(source.to_string()),
         },
         coverage: CoverageSummary {
@@ -264,7 +263,7 @@ fn strip_prolog(xml: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::coverage::source;
+    use crate::model::coverage::{source, target};
 
     const SAMPLE_JACOCO: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1.1//EN" "report.dtd">
@@ -304,13 +303,14 @@ mod tests {
             project_name: Some("KMP App".into()),
             commit_sha: Some("abc123".into()),
             branch: Some("main".into()),
+            target: None,
         };
         let (report, snapshot) =
-            parse(SAMPLE_JACOCO, &meta, CoverageTarget::JvmUnit, source::KOVER).unwrap();
+            parse(SAMPLE_JACOCO, &meta, target::JVM_UNIT, source::KOVER).unwrap();
 
         assert_eq!(report.format, "jacoco-xml");
         assert_eq!(report.project.id, "kmp-app");
-        assert_eq!(report.project.target, CoverageTarget::JvmUnit);
+        assert_eq!(report.project.target, target::JVM_UNIT);
         assert_eq!(report.files.len(), 1);
 
         // Path is package + sourcefile name.
@@ -344,7 +344,7 @@ mod tests {
         </report>"#;
         let meta = IngestMeta::default();
         let (report, snapshot) =
-            parse(xml, &meta, CoverageTarget::JvmUnit, source::JACOCO).unwrap();
+            parse(xml, &meta, target::JVM_UNIT, source::JACOCO).unwrap();
         assert_eq!(report.files[0].path, "Main.kt");
         assert_eq!(report.project.id, "jacoco-project");
         assert_eq!(snapshot.source, source::JACOCO);
@@ -362,7 +362,7 @@ mod tests {
           </package>
         </report>"#;
         let meta = IngestMeta::default();
-        let (_, snapshot) = parse(xml, &meta, CoverageTarget::JvmUnit, source::JACOCO).unwrap();
+        let (_, snapshot) = parse(xml, &meta, target::JVM_UNIT, source::JACOCO).unwrap();
         assert_eq!(snapshot.lines_total, 2);
         assert_eq!(snapshot.lines_covered, 1);
     }
@@ -381,7 +381,7 @@ mod tests {
         </report>"#;
         let meta = IngestMeta::default();
         let (report, snapshot) =
-            parse(xml, &meta, CoverageTarget::JvmUnit, source::JACOCO).unwrap();
+            parse(xml, &meta, target::JVM_UNIT, source::JACOCO).unwrap();
         // covered = 1 + 2 = 3; total = (1+1) + (0+2) = 4.
         assert_eq!(snapshot.branches_covered, 3);
         assert_eq!(snapshot.branches_total, 4);
@@ -392,7 +392,7 @@ mod tests {
     fn parse_jacoco_empty_fails() {
         let xml = r#"<report name="r"></report>"#;
         let meta = IngestMeta::default();
-        assert!(parse(xml, &meta, CoverageTarget::JvmUnit, source::JACOCO).is_err());
+        assert!(parse(xml, &meta, target::JVM_UNIT, source::JACOCO).is_err());
     }
 
     #[test]
@@ -404,7 +404,7 @@ mod tests {
         </report>"#;
         let meta = IngestMeta::default();
         let (_, snapshot) =
-            parse(xml, &meta, CoverageTarget::AndroidInstrumented, source::JACOCO).unwrap();
+            parse(xml, &meta, target::ANDROID_INSTRUMENTED, source::JACOCO).unwrap();
         assert_eq!(snapshot.target, "ANDROID_INSTRUMENTED");
     }
 }

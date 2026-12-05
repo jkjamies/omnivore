@@ -20,6 +20,16 @@ pub struct RatchetResult {
     pub branch_floor: Option<f64>,
 }
 
+/// Stored ratchet floors for a single `(project_id, target, source)` series.
+#[derive(Debug, Clone)]
+pub struct SeriesRatchet {
+    pub project_id: String,
+    pub target: String,
+    pub source: String,
+    pub line_floor: Option<f64>,
+    pub branch_floor: Option<f64>,
+}
+
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
@@ -418,6 +428,28 @@ impl Database {
         self.get_project(id).await
     }
 
+    /// Replace a project's GitHub repository and source root directly (used by
+    /// the settings UI, where clearing an input sets the field back to NULL).
+    pub async fn set_project_repository(
+        &self,
+        id: &str,
+        github_repo: Option<&str>,
+        source_root: Option<&str>,
+    ) -> Result<Option<Project>, sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE projects SET github_repo = ?, source_root = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(github_repo)
+        .bind(source_root)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+
+        self.get_project(id).await
+    }
+
     /// Delete a project and everything that references it.
     ///
     /// Runs in one transaction so a failure part-way through can't leave
@@ -427,6 +459,10 @@ impl Database {
         let mut tx = self.pool.begin().await?;
 
         sqlx::query("DELETE FROM coverage_snapshots WHERE project_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM series_ratchets WHERE project_id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -536,6 +572,7 @@ impl Database {
         branch_floor: Option<f64>,
     ) -> Result<Option<Project>, sqlx::Error> {
         let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "UPDATE projects SET ratchet_enabled = ?, ratchet_line_floor = ?, ratchet_branch_floor = ?, updated_at = ? WHERE id = ?",
         )
@@ -544,13 +581,120 @@ impl Database {
         .bind(branch_floor)
         .bind(&now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
+        // Reset per-series ratchet floors so manually lowering or clearing floors
+        // in project settings takes effect immediately.
+        sqlx::query("DELETE FROM series_ratchets WHERE project_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+
+        if line_floor.is_some() || branch_floor.is_some() {
+            sqlx::query(
+                "INSERT OR REPLACE INTO series_ratchets (project_id, target, source, line_floor, branch_floor, updated_at)
+                 SELECT DISTINCT project_id, target, source, ?, ?, ?
+                 FROM coverage_snapshots WHERE project_id = ?",
+            )
+            .bind(line_floor)
+            .bind(branch_floor)
+            .bind(&now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
         self.get_project(id).await
     }
 
-    /// Advance ratchet floors if new rates are higher. Uses MAX in SQL for atomicity.
+    pub async fn get_series_ratchet(
+        &self,
+        project_id: &str,
+        target: &str,
+        source: &str,
+    ) -> Result<Option<SeriesRatchet>, sqlx::Error> {
+        let row = sqlx::query_as::<_, (String, String, String, Option<f64>, Option<f64>)>(
+            "SELECT project_id, target, source, line_floor, branch_floor
+             FROM series_ratchets
+             WHERE project_id = ? AND target = ? AND source = ?",
+        )
+        .bind(project_id)
+        .bind(target)
+        .bind(source)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|(project_id, target, source, line_floor, branch_floor)| SeriesRatchet {
+            project_id,
+            target,
+            source,
+            line_floor,
+            branch_floor,
+        }))
+    }
+
+    pub async fn list_series_ratchets(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<SeriesRatchet>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, (String, String, String, Option<f64>, Option<f64>)>(
+            "SELECT project_id, target, source, line_floor, branch_floor
+             FROM series_ratchets
+             WHERE project_id = ?
+             ORDER BY target, source",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(project_id, target, source, line_floor, branch_floor)| SeriesRatchet {
+                project_id,
+                target,
+                source,
+                line_floor,
+                branch_floor,
+            })
+            .collect())
+    }
+
+    /// Advance ratchet floors for a single `(project_id, target, source)` series.
+    async fn advance_series_ratchet_floor(
+        &self,
+        project_id: &str,
+        target: &str,
+        source: &str,
+        initial_line_floor: Option<f64>,
+        initial_branch_floor: Option<f64>,
+        new_line_rate: f64,
+        new_branch_rate: f64,
+    ) -> Result<(), sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        let line_val = initial_line_floor.unwrap_or(0.0).max(new_line_rate);
+        let branch_val = initial_branch_floor.unwrap_or(0.0).max(new_branch_rate);
+        sqlx::query(
+            "INSERT INTO series_ratchets (project_id, target, source, line_floor, branch_floor, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(project_id, target, source) DO UPDATE SET
+               line_floor = MAX(COALESCE(series_ratchets.line_floor, 0), excluded.line_floor),
+               branch_floor = MAX(COALESCE(series_ratchets.branch_floor, 0), excluded.branch_floor),
+               updated_at = excluded.updated_at",
+        )
+        .bind(project_id)
+        .bind(target)
+        .bind(source)
+        .bind(line_val)
+        .bind(branch_val)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Advance project-level ratchet floors if new rates are higher. Uses MAX in SQL for atomicity.
     async fn advance_ratchet_floor(
         &self,
         project_id: &str,
@@ -896,6 +1040,38 @@ impl Database {
         .await
     }
 
+    /// Get the latest snapshot for a project on a specific branch and `(target, source)` series.
+    pub async fn get_latest_snapshot_for_branch_and_series(
+        &self,
+        project_id: &str,
+        branch: &str,
+        target: &str,
+        source: &str,
+    ) -> Result<Option<CoverageSnapshot>, sqlx::Error> {
+        sqlx::query_as!(
+            CoverageSnapshot,
+            r#"SELECT id as "id!: String", project_id,
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target, source, line_rate, branch_rate,
+                      lines_covered, lines_total,
+                      branches_covered, branches_total, file_count,
+                      created_at as "created_at!: DateTime<Utc>",
+                      files_json as "files_json: String",
+                      dependencies_json as "dependencies_json: String"
+               FROM coverage_snapshots
+               WHERE project_id = ? AND branch = ? AND target = ? AND source = ?
+               ORDER BY created_at DESC
+               LIMIT 1"#,
+            project_id,
+            branch,
+            target,
+            source
+        )
+        .fetch_optional(&self.pool)
+        .await
+    }
+
     /// Get the latest snapshot for a specific target.
     pub async fn get_latest_snapshot_by_target(
         &self,
@@ -1002,6 +1178,38 @@ impl Database {
                LIMIT 1"#,
             project_id,
             target,
+            date
+        )
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Get the snapshot for a `(target, source)` series closest to a given date.
+    pub async fn get_snapshot_closest_to_date_by_series(
+        &self,
+        project_id: &str,
+        target: &str,
+        source: &str,
+        date: &str,
+    ) -> Result<Option<CoverageSnapshot>, sqlx::Error> {
+        sqlx::query_as!(
+            CoverageSnapshot,
+            r#"SELECT id as "id!: String", project_id,
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target, source, line_rate, branch_rate,
+                      lines_covered, lines_total,
+                      branches_covered, branches_total, file_count,
+                      created_at as "created_at!: DateTime<Utc>",
+                      files_json as "files_json: String",
+                      dependencies_json as "dependencies_json: String"
+               FROM coverage_snapshots
+               WHERE project_id = ? AND target = ? AND source = ?
+               ORDER BY ABS(JULIANDAY(created_at) - JULIANDAY(?))
+               LIMIT 1"#,
+            project_id,
+            target,
+            source,
             date
         )
         .fetch_optional(&self.pool)
@@ -1243,14 +1451,33 @@ impl Database {
 
         self.insert_snapshot(snapshot).await?;
 
-        // Ratchet: check floors and advance if improved
+        // Ratchet: check floors and advance if improved, scoped per
+        // (project, target, source) series so an 85% unit suite never causes
+        // false regressions on a 35% instrumented suite in the same project.
         let project = self.get_project(&snapshot.project_id).await?;
         let ratchet = if let Some(ref proj) = project {
             if proj.ratchet_enabled {
-                let line_violated = proj.ratchet_line_floor
+                let series_ratchet = self
+                    .get_series_ratchet(&snapshot.project_id, &snapshot.target, &snapshot.source)
+                    .await?;
+                let existing_series_ratchets = self.list_series_ratchets(&snapshot.project_id).await?;
+
+                let (effective_line_floor, effective_branch_floor) = match series_ratchet {
+                    Some(sr) => (sr.line_floor, sr.branch_floor),
+                    // Inherit manual project-level floor only when no series
+                    // has established its own floor yet (single-series or fresh
+                    // manual override). A second distinct series starts from its
+                    // own baseline rather than inheriting another target's high water mark.
+                    None if existing_series_ratchets.is_empty() => {
+                        (proj.ratchet_line_floor, proj.ratchet_branch_floor)
+                    }
+                    None => (None, None),
+                };
+
+                let line_violated = effective_line_floor
                     .map(|floor| snapshot.line_rate < floor)
                     .unwrap_or(false);
-                let branch_violated = proj.ratchet_branch_floor
+                let branch_violated = effective_branch_floor
                     .map(|floor| snapshot.branch_rate < floor)
                     .unwrap_or(false);
 
@@ -1260,18 +1487,35 @@ impl Database {
                 // never merged, raise it to a number no build on the main line
                 // could reach again.
                 if self.ratchet.allows(snapshot.branch.as_deref()) {
-                    self.advance_ratchet_floor(
+                    self.advance_series_ratchet_floor(
                         &snapshot.project_id,
+                        &snapshot.target,
+                        &snapshot.source,
+                        effective_line_floor,
+                        effective_branch_floor,
                         snapshot.line_rate,
                         snapshot.branch_rate,
-                    ).await?;
+                    )
+                    .await?;
+
+                    // Keep the project-level floor columns in sync for single-series
+                    // projects and legacy callers.
+                    let series_count = self.list_series_ratchets(&snapshot.project_id).await?.len();
+                    if series_count <= 1 {
+                        self.advance_ratchet_floor(
+                            &snapshot.project_id,
+                            snapshot.line_rate,
+                            snapshot.branch_rate,
+                        )
+                        .await?;
+                    }
                 }
 
                 RatchetResult {
                     line_floor_violated: line_violated,
                     branch_floor_violated: branch_violated,
-                    line_floor: proj.ratchet_line_floor,
-                    branch_floor: proj.ratchet_branch_floor,
+                    line_floor: effective_line_floor,
+                    branch_floor: effective_branch_floor,
                 }
             } else {
                 RatchetResult::default()

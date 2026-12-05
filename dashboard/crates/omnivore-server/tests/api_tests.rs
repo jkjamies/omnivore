@@ -1508,3 +1508,206 @@ async fn settings_forms_avoid_inline_onsubmit_js_interpolation() {
     assert!(!global_html.contains("onsubmit="), "inline onsubmit must not be used");
     assert!(global_html.contains("data-confirm="));
 }
+
+/// Free-form `?target=` flags (e.g. `unit`, `integration`) work across all
+/// coverage formats and reject invalid characters.
+#[tokio::test]
+async fn custom_target_flag_works_across_formats_and_rejects_invalid_targets() {
+    let db = test_db().await;
+    let lcov_body = "SF:src/app.ts\nDA:1,1\nDA:2,0\nLF:2\nLH:1\nend_of_record\n";
+
+    for flag in ["unit", "integration"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/v1/ingest/coverage?format=lcov&project_id=flag-app&target={flag}"
+            ))
+            .body(Body::from(lcov_body))
+            .unwrap();
+        let (status, _) = send(db.clone(), req).await;
+        assert_eq!(status, 201);
+    }
+
+    let series = db.get_series_for_project("flag-app").await.unwrap();
+    assert_eq!(
+        series,
+        vec![
+            ("integration".to_string(), "lcov".to_string()),
+            ("unit".to_string(), "lcov".to_string()),
+        ]
+    );
+
+    // Invalid target characters must be rejected with 400.
+    let bad_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/ingest/coverage?format=lcov&project_id=flag-app&target=../escape")
+        .body(Body::from(lcov_body))
+        .unwrap();
+    let (status, _) = send(db.clone(), bad_req).await;
+    assert_eq!(status, 400);
+}
+
+/// Coverage ratchets are tracked per `(target, source)` series so a high-coverage
+/// unit test suite does not cause false warnings on a lower-coverage instrumented
+/// suite in the same project.
+#[tokio::test]
+async fn per_series_ratchet_isolates_unit_and_instrumented_floors() {
+    let db = test_db().await;
+
+    let make_report = |target: &str, rate: f64| {
+        let cov = (rate * 100.0).round() as i64;
+        serde_json::json!({
+            "version": "0.1.0", "format": "omnivore",
+            "project": {
+                "id": "multi-ratchet", "name": "Multi Ratchet",
+                "commitSha": "sha1", "branch": "main", "target": target
+            },
+            "coverage": {
+                "lineRate": rate, "branchRate": rate,
+                "linesCovered": cov, "linesTotal": 100,
+                "branchesCovered": cov, "branchesTotal": 100
+            },
+            "files": []
+        })
+        .to_string()
+    };
+
+    let post_report = |db: Database, body: String| async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/ingest/coverage")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let (status, bytes) = send(db, req).await;
+        assert_eq!(status, 201);
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+
+    // Bootstrap project and enable ratchet with auto-floors.
+    post_report(db.clone(), make_report("JVM_UNIT", 0.50)).await;
+    db.update_project_ratchet("multi-ratchet", true, None, None)
+        .await
+        .unwrap();
+
+    // Unit tests at 90% set the JVM_UNIT floor to 90%.
+    let res1 = post_report(db.clone(), make_report("JVM_UNIT", 0.90)).await;
+    assert!(res1.get("warnings").is_none());
+
+    // First instrumented upload at 35% establishes its own floor without violating JVM_UNIT's 90%.
+    let res2 = post_report(db.clone(), make_report("ANDROID_INSTRUMENTED", 0.35)).await;
+    assert!(
+        res2.get("warnings").is_none(),
+        "ANDROID_INSTRUMENTED should not inherit JVM_UNIT's 90% floor: {res2}"
+    );
+
+    // Dropping ANDROID_INSTRUMENTED below its own 35% floor triggers a warning.
+    let res3 = post_report(db.clone(), make_report("ANDROID_INSTRUMENTED", 0.20)).await;
+    let warnings3 = res3["warnings"].as_array().expect("expected warning");
+    assert!(warnings3.iter().any(|w| w.as_str().unwrap_or("").contains("35.0%")));
+
+    // Dropping JVM_UNIT below its own 90% floor triggers a warning.
+    let res4 = post_report(db.clone(), make_report("JVM_UNIT", 0.80)).await;
+    let warnings4 = res4["warnings"].as_array().expect("expected warning");
+    assert!(warnings4.iter().any(|w| w.as_str().unwrap_or("").contains("90.0%")));
+}
+
+/// File coverage pages honor `?target=&source=` so clicking a file under a
+/// specific target section displays that target's line hits rather than the
+/// alphabetically first series.
+#[tokio::test]
+async fn file_coverage_selects_requested_series() {
+    let db = test_db().await;
+
+    let report_for = |target: &str, hit: i64, rate: f64| {
+        serde_json::json!({
+            "version": "0.1.0", "format": "omnivore",
+            "project": {
+                "id": "series-file", "name": "Series File",
+                "commitSha": "abc1234", "branch": "main", "target": target
+            },
+            "coverage": {
+                "lineRate": rate, "branchRate": 0.0,
+                "linesCovered": hit, "linesTotal": 1,
+                "branchesCovered": 0, "branchesTotal": 0
+            },
+            "files": [{
+                "path": "src/Shared.kt",
+                "lineRate": rate, "branchRate": 0.0,
+                "lines": [{ "lineNumber": 1, "hitCount": hit }]
+            }]
+        })
+        .to_string()
+    };
+
+    assert_eq!(ingest(&db, report_for("ANDROID_INSTRUMENTED", 0, 0.0)).await, 201);
+    assert_eq!(ingest(&db, report_for("JVM_UNIT", 1, 1.0)).await, 201);
+
+    let (status, html_unit) = get_text(
+        &db,
+        "/projects/series-file/files/src/Shared.kt?target=JVM_UNIT&source=omnivore-agent",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(html_unit.contains("100.0%"), "expected 100.0% for JVM_UNIT");
+    assert!(
+        html_unit.contains("?target=JVM_UNIT&amp;source=omnivore-agent")
+            || html_unit.contains("?target=JVM_UNIT&source=omnivore-agent"),
+        "expected HTMX source fetch URL to preserve series query"
+    );
+
+    let (status, html_inst) = get_text(
+        &db,
+        "/projects/series-file/files/src/Shared.kt?target=ANDROID_INSTRUMENTED&source=omnivore-agent",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(html_inst.contains("0.0%"), "expected 0.0% for ANDROID_INSTRUMENTED");
+}
+
+/// Project settings UI form can configure, validate, and clear `github_repo`
+/// and `source_root`.
+#[tokio::test]
+async fn project_repository_settings_form_updates_and_clears_fields() {
+    let db = test_db().await;
+    assert_eq!(ingest(&db, report_with("repo-ui", "Repo UI", "A.kt")).await, 201);
+
+    // Valid update
+    let req = Request::builder()
+        .method("POST")
+        .uri("/projects/repo-ui/repository")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("github_repo=acme%2Fservice&source_root=%2Fpackages%2Fapi%2F"))
+        .unwrap();
+    let (status, _) = send(db.clone(), req).await;
+    assert!(status.is_redirection());
+
+    let proj = db.get_project("repo-ui").await.unwrap().unwrap();
+    assert_eq!(proj.github_repo.as_deref(), Some("acme/service"));
+    assert_eq!(proj.source_root.as_deref(), Some("packages/api"));
+
+    // Invalid slug is rejected
+    let bad_req = Request::builder()
+        .method("POST")
+        .uri("/projects/repo-ui/repository")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("github_repo=bad+slug&source_root="))
+        .unwrap();
+    let (status, _) = send(db.clone(), bad_req).await;
+    assert_eq!(status, 400);
+
+    // Clearing fields resets them to None
+    let clear_req = Request::builder()
+        .method("POST")
+        .uri("/projects/repo-ui/repository")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("github_repo=&source_root="))
+        .unwrap();
+    let (status, _) = send(db.clone(), clear_req).await;
+    assert!(status.is_redirection());
+
+    let proj = db.get_project("repo-ui").await.unwrap().unwrap();
+    assert_eq!(proj.github_repo, None);
+    assert_eq!(proj.source_root, None);
+}
+

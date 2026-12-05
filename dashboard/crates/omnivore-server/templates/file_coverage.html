@@ -43,7 +43,7 @@
   <div class="source-view">
     <table class="source-table">
       <tbody
-        hx-get="/api/v1/source/{{ project.id }}/files/{{ file_path }}"
+        hx-get="/api/v1/source/{{ project.id }}/files/{{ file_path }}?target={{ self.encoded_target() }}&amp;source={{ self.encoded_source() }}"
         hx-trigger="load"
         hx-swap="innerHTML"
       >
@@ -63,9 +63,13 @@
           <td class="line-hits">
             {% match line.status %}
               {% when LineStatus::Covered %}
-                <span class="hit-badge hit-covered">{{ line.hits }}x</span>
+                {% if line.hits > 1 %}
+                <span class="hit-badge hit-covered">{{ line.hits }}&times;</span>
+                {% else %}
+                <span class="hit-badge hit-covered" title="covered">&check;</span>
+                {% endif %}
               {% when LineStatus::Uncovered %}
-                <span class="hit-badge hit-uncovered">0x</span>
+                <span class="hit-badge hit-uncovered" title="not covered">&times;</span>
               {% when LineStatus::None %}
               {% endmatch %}
           </td>
