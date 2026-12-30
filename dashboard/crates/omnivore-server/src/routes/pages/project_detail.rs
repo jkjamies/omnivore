@@ -8,8 +8,8 @@ use omnivore_core::storage::{ActivityEntry, Database};
 use serde::Deserialize;
 
 use super::{
-    compute_composite, fmt_delta_html, fmt_pct_val, html_escape, rate_color_with_threshold,
-    CompositeSnapshot, FileTreeNode, HotspotFile, TargetSnapshot, TrendEntry,
+    CompositeSnapshot, FileTreeNode, HotspotFile, TargetSnapshot, TrendEntry, compute_composite,
+    fmt_delta_html, fmt_pct_val, html_escape, rate_color_with_threshold,
 };
 
 #[derive(Deserialize, Default)]
@@ -64,21 +64,25 @@ impl ProjectDetailPage {
         self.targets.iter().any(|t| t.trend.len() > 1)
     }
     fn all_trends_json(&self) -> String {
-        let datasets: Vec<serde_json::Value> = self.targets.iter().map(|t| {
-            // Include provenance in the chart label so two series that share a
-            // target (e.g. agent vs. Kover JVM_UNIT) stay visually distinct.
-            let label = if t.source_label.is_empty() {
-                t.label.clone()
-            } else {
-                format!("{} ({})", t.label, t.source_label)
-            };
-            serde_json::json!({
-                "label": label,
-                "target": t.target,
-                "source": t.source,
-                "data": t.trend,
+        let datasets: Vec<serde_json::Value> = self
+            .targets
+            .iter()
+            .map(|t| {
+                // Include provenance in the chart label so two series that share a
+                // target (e.g. agent vs. Kover JVM_UNIT) stay visually distinct.
+                let label = if t.source_label.is_empty() {
+                    t.label.clone()
+                } else {
+                    format!("{} ({})", t.label, t.source_label)
+                };
+                serde_json::json!({
+                    "label": label,
+                    "target": t.target,
+                    "source": t.source,
+                    "data": t.trend,
+                })
             })
-        }).collect();
+            .collect();
         super::json_for_script(&datasets, "[]")
     }
     fn hotspots(&self) -> Vec<HotspotFile> {
@@ -100,8 +104,13 @@ impl ProjectDetailPage {
                 }
             }
         }
-        all.sort_by(|a, b| b.uncovered_lines.cmp(&a.uncovered_lines)
-            .then(a.line_rate.partial_cmp(&b.line_rate).unwrap_or(std::cmp::Ordering::Equal)));
+        all.sort_by(|a, b| {
+            b.uncovered_lines.cmp(&a.uncovered_lines).then(
+                a.line_rate
+                    .partial_cmp(&b.line_rate)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+        });
         all.truncate(15);
         all
     }
@@ -123,19 +132,31 @@ impl ProjectDetailPage {
             .to_string()
     }
     fn ratchet_line_floor_pct(&self) -> String {
-        self.ratchet_line_floor.map(|v| format!("{:.1}", v * 100.0)).unwrap_or_else(|| "—".to_string())
+        self.ratchet_line_floor
+            .map(|v| format!("{:.1}", v * 100.0))
+            .unwrap_or_else(|| "—".to_string())
     }
     fn ratchet_branch_floor_pct(&self) -> String {
-        self.ratchet_branch_floor.map(|v| format!("{:.1}", v * 100.0)).unwrap_or_else(|| "—".to_string())
+        self.ratchet_branch_floor
+            .map(|v| format!("{:.1}", v * 100.0))
+            .unwrap_or_else(|| "—".to_string())
     }
     fn has_hotspots(&self) -> bool {
-        self.targets.iter().any(|t| t.files.iter().any(|f| {
-            let covered = f.lines.iter().filter(|l| l.hit_count > 0).count();
-            covered < f.lines.len()
-        }))
+        self.targets.iter().any(|t| {
+            t.files.iter().any(|f| {
+                let covered = f.lines.iter().filter(|l| l.hit_count > 0).count();
+                covered < f.lines.len()
+            })
+        })
     }
 
-    fn render_file_tree(&self, nodes: &[FileTreeNode], target: &str, source: &str, depth: usize) -> String {
+    fn render_file_tree(
+        &self,
+        nodes: &[FileTreeNode],
+        target: &str,
+        source: &str,
+        depth: usize,
+    ) -> String {
         let mut html = String::new();
         let query = self.series_query(target, source);
         self.render_file_tree_inner(nodes, depth, "", &query, &mut html);
@@ -151,15 +172,27 @@ impl ProjectDetailPage {
         html: &mut String,
     ) {
         for node in nodes {
-            let line_color = rate_color_with_threshold(node.line_rate, self.line_threshold, self.line_warn_threshold);
-            let branch_color = rate_color_with_threshold(node.branch_rate, self.branch_threshold, self.branch_warn_threshold);
+            let line_color = rate_color_with_threshold(
+                node.line_rate,
+                self.line_threshold,
+                self.line_warn_threshold,
+            );
+            let branch_color = rate_color_with_threshold(
+                node.branch_rate,
+                self.branch_threshold,
+                self.branch_warn_threshold,
+            );
             let indent_px = depth * 20 + 12;
             let delta_html = fmt_delta_html(node.line_delta);
             let branch_delta_html = fmt_delta_html(node.branch_delta);
 
             if node.is_dir {
                 let dir_id = html_escape(&node.full_path);
-                let hidden = if depth == 0 { "" } else { " style=\"display:none;\"" };
+                let hidden = if depth == 0 {
+                    ""
+                } else {
+                    " style=\"display:none;\""
+                };
                 html.push_str(&format!(
                     r#"<tr class="tree-dir" data-depth="{depth}" data-dir="{dir_id}" data-parent="{parent_id}"{hidden} onclick="toggleDir(this)">"#,
                 ));
@@ -171,11 +204,15 @@ impl ProjectDetailPage {
                 ));
                 html.push_str(&format!(
                     r#"<td><span style="font-weight:600;color:{}">{}</span> {}</td>"#,
-                    line_color, fmt_pct_val(node.line_rate), delta_html,
+                    line_color,
+                    fmt_pct_val(node.line_rate),
+                    delta_html,
                 ));
                 html.push_str(&format!(
                     r#"<td><span style="font-weight:600;color:{}">{}</span> {}</td>"#,
-                    branch_color, fmt_pct_val(node.branch_rate), branch_delta_html,
+                    branch_color,
+                    fmt_pct_val(node.branch_rate),
+                    branch_delta_html,
                 ));
                 html.push_str(&format!(
                     r#"<td><div class="coverage-bar"><div class="coverage-bar-fill" style="width:{}%;--rate:{:.4};"></div></div></td>"#,
@@ -184,7 +221,11 @@ impl ProjectDetailPage {
                 html.push_str("</tr>");
                 self.render_file_tree_inner(&node.children, depth + 1, &dir_id, series_query, html);
             } else {
-                let hidden = if depth == 0 { "" } else { " style=\"display:none;\"" };
+                let hidden = if depth == 0 {
+                    ""
+                } else {
+                    " style=\"display:none;\""
+                };
                 html.push_str(&format!(
                     r#"<tr class="tree-file" data-depth="{depth}" data-parent="{parent_id}" data-path="{path}" data-line-rate="{lr:.6}" data-branch-rate="{br:.6}"{hidden}>"#,
                     path = html_escape(&node.full_path),
@@ -201,11 +242,15 @@ impl ProjectDetailPage {
                 ));
                 html.push_str(&format!(
                     r#"<td><span style="font-weight:600;color:{}">{}</span> {}</td>"#,
-                    line_color, fmt_pct_val(node.line_rate), delta_html,
+                    line_color,
+                    fmt_pct_val(node.line_rate),
+                    delta_html,
                 ));
                 html.push_str(&format!(
                     r#"<td><span style="font-weight:600;color:{}">{}</span> {}</td>"#,
-                    branch_color, fmt_pct_val(node.branch_rate), branch_delta_html,
+                    branch_color,
+                    fmt_pct_val(node.branch_rate),
+                    branch_delta_html,
                 ));
                 html.push_str(&format!(
                     r#"<td><div class="coverage-bar"><div class="coverage-bar-fill" style="width:{}%;--rate:{:.4};"></div></div></td>"#,
@@ -270,7 +315,13 @@ pub async fn project_detail_page(
         // Load full file payloads only for the newest 2 snapshots (current tree + file deltas).
         let recent_full = match selected_branch.as_deref() {
             Some(branch) => db
-                .get_snapshots_for_project_by_series_and_branch(&project_id, tname, sname, branch, 2)
+                .get_snapshots_for_project_by_series_and_branch(
+                    &project_id,
+                    tname,
+                    sname,
+                    branch,
+                    2,
+                )
                 .await
                 .unwrap_or_default(),
             None => db
@@ -283,7 +334,13 @@ pub async fn project_detail_page(
             // Trend chart only needs summary rates + timestamps — never files_json.
             let trend_snaps = match selected_branch.as_deref() {
                 Some(branch) => db
-                    .get_snapshot_summaries_by_series_and_branch(&project_id, tname, sname, branch, 30)
+                    .get_snapshot_summaries_by_series_and_branch(
+                        &project_id,
+                        tname,
+                        sname,
+                        branch,
+                        30,
+                    )
                     .await
                     .unwrap_or_default(),
                 None => db
@@ -359,24 +416,33 @@ pub async fn project_detail_page(
             .get_project_activity_for_branch(&project_id, branch, 15)
             .await
             .unwrap_or_default(),
-        None => db.get_project_activity(&project_id, 15).await.unwrap_or_default(),
+        None => db
+            .get_project_activity(&project_id, 15)
+            .await
+            .unwrap_or_default(),
     };
 
     // Ratchet status — evaluate per series when series_ratchets exist so
     // multi-target projects report accurate pass/fail status.
     let ratchet_enabled = project.ratchet_enabled;
     let series_ratchets = if ratchet_enabled {
-        db.list_series_ratchets(&project_id).await.unwrap_or_default()
+        db.list_series_ratchets(&project_id)
+            .await
+            .unwrap_or_default()
     } else {
         vec![]
     };
     let (ratchet_line_floor, ratchet_branch_floor, ratchet_line_passed, ratchet_branch_passed) =
         if !series_ratchets.is_empty() {
-            let floor_map: std::collections::HashMap<(&str, &str), (Option<f64>, Option<f64>)> =
-                series_ratchets
-                    .iter()
-                    .map(|sr| ((sr.target.as_str(), sr.source.as_str()), (sr.line_floor, sr.branch_floor)))
-                    .collect();
+            let floor_map: std::collections::HashMap<_, _> = series_ratchets
+                .iter()
+                .map(|sr| {
+                    (
+                        (sr.target.as_str(), sr.source.as_str()),
+                        (sr.line_floor, sr.branch_floor),
+                    )
+                })
+                .collect();
             let line_ok = targets.iter().all(|t| {
                 floor_map
                     .get(&(t.target.as_str(), t.source.as_str()))
@@ -392,17 +458,33 @@ pub async fn project_detail_page(
                     .unwrap_or(true)
             });
             // Show the floor for the single series, or the highest active floor across series.
-            let max_line = series_ratchets.iter().filter_map(|sr| sr.line_floor).reduce(f64::max);
-            let max_branch = series_ratchets.iter().filter_map(|sr| sr.branch_floor).reduce(f64::max);
+            let max_line = series_ratchets
+                .iter()
+                .filter_map(|sr| sr.line_floor)
+                .reduce(f64::max);
+            let max_branch = series_ratchets
+                .iter()
+                .filter_map(|sr| sr.branch_floor)
+                .reduce(f64::max);
             (max_line, max_branch, line_ok, branch_ok)
         } else {
             let lf = project.ratchet_line_floor;
             let bf = project.ratchet_branch_floor;
             let line_ok = lf
-                .map(|floor| latest.as_ref().map(|s| s.line_rate >= floor).unwrap_or(true))
+                .map(|floor| {
+                    latest
+                        .as_ref()
+                        .map(|s| s.line_rate >= floor)
+                        .unwrap_or(true)
+                })
                 .unwrap_or(true);
             let branch_ok = bf
-                .map(|floor| latest.as_ref().map(|s| s.branch_rate >= floor).unwrap_or(true))
+                .map(|floor| {
+                    latest
+                        .as_ref()
+                        .map(|s| s.branch_rate >= floor)
+                        .unwrap_or(true)
+                })
                 .unwrap_or(true);
             (lf, bf, line_ok, branch_ok)
         };
@@ -427,6 +509,8 @@ pub async fn project_detail_page(
         branch_warn_threshold,
         activity,
     };
-    let html = page.render().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let html = page
+        .render()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Html(html))
 }

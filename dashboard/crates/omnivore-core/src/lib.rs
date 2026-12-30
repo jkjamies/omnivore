@@ -5,6 +5,7 @@ pub mod parsers;
 pub mod report;
 pub mod storage;
 pub mod validation;
+pub mod webhooks;
 
 use std::sync::LazyLock;
 use std::time::Duration;

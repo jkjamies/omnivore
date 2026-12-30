@@ -80,19 +80,78 @@ pub async fn authenticate_write(
         )
     })?;
 
-    key.map(Some).ok_or_else(|| {
-        (
+    key.map(Some)
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Invalid API key".to_string()))
+}
+
+/// Extract an API key from `X-API-Key` or `Authorization: Bearer <key>`.
+pub fn extract_api_key(headers: &HeaderMap) -> Option<&str> {
+    if let Some(raw) = headers
+        .get("X-API-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(raw);
+    }
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let trimmed = v.trim();
+            trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Authenticate a read-only MCP request.
+///
+/// Accepts `Authorization: Bearer <key>` or `X-API-Key`. If a key is presented
+/// it is always validated (and project-scoped keys remain scoped to their
+/// single project). When no key is presented, access is denied if API keys
+/// exist, `OMNIVORE_REQUIRE_API_KEY=true`, or `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`.
+pub async fn authenticate_mcp(
+    db: &Database,
+    headers: &HeaderMap,
+) -> Result<Option<ApiKey>, ApiAuthError> {
+    if let Some(raw_key) = extract_api_key(headers) {
+        let key = db.validate_api_key(raw_key).await.map_err(|e| {
+            tracing::error!(error = %e, "MCP API key validation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            )
+        })?;
+        return key
+            .map(Some)
+            .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Invalid API key".to_string()));
+    }
+
+    let required = api_key_required()
+        || crate::routes::auth::require_login_to_view()
+        || db.any_api_keys_exist().await.map_err(|e| {
+            tracing::error!(error = %e, "API key lookup failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            )
+        })?;
+
+    if required {
+        return Err((
             StatusCode::UNAUTHORIZED,
-            "Invalid API key".to_string(),
-        )
-    })
+            "Missing API key (provide Authorization: Bearer <key> or X-API-Key header)".to_string(),
+        ));
+    }
+
+    Ok(None)
 }
 
 /// Reject a project-scoped key being used against a different project.
-pub fn enforce_project_scope(
-    key: Option<&ApiKey>,
-    project_id: &str,
-) -> Result<(), ApiAuthError> {
+pub fn enforce_project_scope(key: Option<&ApiKey>, project_id: &str) -> Result<(), ApiAuthError> {
     let Some(scoped_to) = key.and_then(|k| k.project_id.as_deref()) else {
         return Ok(());
     };
@@ -101,6 +160,6 @@ pub fn enforce_project_scope(
     }
     Err((
         StatusCode::FORBIDDEN,
-        format!("API key is scoped to project '{scoped_to}', cannot write to '{project_id}'"),
+        format!("API key is scoped to project '{scoped_to}', cannot access '{project_id}'"),
     ))
 }

@@ -124,3 +124,36 @@ CREATE TABLE IF NOT EXISTS series_ratchets (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (project_id, target, source)
 );
+
+CREATE TABLE IF NOT EXISTS pr_patch_coverage (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    pr_number INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    source TEXT NOT NULL,
+    commit_sha TEXT,
+    branch TEXT,
+    lines_covered INTEGER NOT NULL,
+    lines_total INTEGER NOT NULL,
+    line_rate REAL NOT NULL,
+    uncovered_files_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, pr_number, target, source)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pr_patch_project_updated
+    ON pr_patch_coverage(project_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+    id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    format TEXT NOT NULL DEFAULT 'generic',
+    secret TEXT,
+    events TEXT NOT NULL DEFAULT 'gate_failed,ratchet_violated',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhooks_project
+    ON webhooks(project_id);

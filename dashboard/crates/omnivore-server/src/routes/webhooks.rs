@@ -1,0 +1,366 @@
+#![allow(clippy::result_large_err)]
+
+//! Webhook management routes (both JSON API and CSRF-protected Settings UI forms).
+
+use crate::routes::{api_auth, csrf};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::{Form, Json};
+use axum_extra::extract::cookie::CookieJar;
+use omnivore_core::model::webhook::{CreateWebhook, Webhook, WebhookFormat};
+use omnivore_core::storage::Database;
+use omnivore_core::webhooks::{
+    CoverageAlertEvent, allow_private_webhooks, normalize_events, send_webhook,
+    validate_webhook_url,
+};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+pub struct ListWebhooksQuery {
+    pub project_id: Option<String>,
+}
+
+/// `GET /api/v1/webhooks` — list configured webhooks (global by default, or
+/// `?project_id=...` for project-scoped webhooks).
+pub async fn api_list_webhooks(
+    State(db): State<Database>,
+    headers: HeaderMap,
+    Query(query): Query<ListWebhooksQuery>,
+) -> Result<Json<Vec<Webhook>>, (StatusCode, String)> {
+    let key = api_auth::authenticate_write(&db, &headers).await?;
+    let project_id = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(pid) = project_id {
+        api_auth::enforce_project_scope(key.as_ref(), pid)?;
+    } else if key.as_ref().and_then(|k| k.project_id.as_deref()).is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Project-scoped API keys cannot list global webhooks".to_string(),
+        ));
+    }
+
+    let hooks = db.list_webhooks(project_id).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to list webhooks".to_string(),
+        )
+    })?;
+    Ok(Json(hooks))
+}
+
+/// `POST /api/v1/webhooks` — create a global or project-scoped webhook.
+pub async fn api_create_webhook(
+    State(db): State<Database>,
+    headers: HeaderMap,
+    Json(input): Json<CreateWebhook>,
+) -> Result<(StatusCode, Json<Webhook>), (StatusCode, String)> {
+    let key = api_auth::authenticate_write(&db, &headers).await?;
+
+    let project_id = input
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(pid) = project_id {
+        api_auth::enforce_project_scope(key.as_ref(), pid)?;
+    } else if key.as_ref().and_then(|k| k.project_id.as_deref()).is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Project-scoped API keys cannot create global webhooks".to_string(),
+        ));
+    }
+
+    let name = input.name.trim();
+    if name.is_empty() || name.len() > 120 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Webhook name must be 1-120 characters".to_string(),
+        ));
+    }
+
+    let url = validate_webhook_url(&input.url, allow_private_webhooks())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+
+    let format = match input.format.as_deref() {
+        Some(f) if !f.trim().is_empty() => WebhookFormat::from_str_loose(f)
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Unknown webhook format '{f}'. Use generic, slack, or discord"),
+                )
+            })?
+            .as_str(),
+        _ => WebhookFormat::Generic.as_str(),
+    };
+
+    let events = normalize_events(
+        input
+            .events
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("gate_failed,ratchet_violated"),
+    )
+    .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+
+    let webhook = db
+        .create_webhook(
+            project_id,
+            name,
+            &url,
+            format,
+            input.secret.as_deref(),
+            &events,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to create webhook");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to create webhook".to_string(),
+            )
+        })?;
+
+    Ok((StatusCode::CREATED, Json(webhook)))
+}
+
+/// `DELETE /api/v1/webhooks/{webhook_id}` — delete a webhook.
+pub async fn api_delete_webhook(
+    State(db): State<Database>,
+    headers: HeaderMap,
+    Path(webhook_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let key = api_auth::authenticate_write(&db, &headers).await?;
+    let existing = db
+        .get_webhook(&webhook_id)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database error".to_string(),
+            )
+        })?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Webhook not found".to_string()))?;
+
+    if let Some(ref pid) = existing.project_id {
+        api_auth::enforce_project_scope(key.as_ref(), pid)?;
+    } else if key.as_ref().and_then(|k| k.project_id.as_deref()).is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Project-scoped API keys cannot delete global webhooks".to_string(),
+        ));
+    }
+
+    db.delete_webhook(&webhook_id, existing.project_id.as_deref())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database error".to_string(),
+            )
+        })?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// -- Settings UI form handlers --
+
+#[derive(Deserialize)]
+pub struct CreateWebhookForm {
+    #[serde(default)]
+    csrf_token: Option<String>,
+    name: String,
+    url: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    events: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct WebhookCsrfForm {
+    #[serde(default)]
+    csrf_token: Option<String>,
+}
+
+async fn handle_create_webhook_form(
+    db: &Database,
+    jar: &CookieJar,
+    project_id: Option<&str>,
+    form: CreateWebhookForm,
+    redirect_to: &str,
+) -> Result<Redirect, Response> {
+    csrf::verify(jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+
+    let name = form.name.trim();
+    if name.is_empty() || name.len() > 120 {
+        return Err((StatusCode::BAD_REQUEST, "Webhook name is required").into_response());
+    }
+
+    let url = validate_webhook_url(&form.url, allow_private_webhooks())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+
+    let format = form
+        .format
+        .as_deref()
+        .and_then(WebhookFormat::from_str_loose)
+        .unwrap_or(WebhookFormat::Generic)
+        .as_str();
+
+    let events = normalize_events(
+        form.events
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("gate_failed,ratchet_violated"),
+    )
+    .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+
+    db.create_webhook(
+        project_id,
+        name,
+        &url,
+        format,
+        form.secret.as_deref(),
+        &events,
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+
+    Ok(Redirect::to(redirect_to))
+}
+
+pub async fn create_global_webhook(
+    State(db): State<Database>,
+    jar: CookieJar,
+    Form(form): Form<CreateWebhookForm>,
+) -> Result<Redirect, Response> {
+    handle_create_webhook_form(&db, &jar, None, form, "/settings").await
+}
+
+pub async fn delete_global_webhook(
+    State(db): State<Database>,
+    Path(webhook_id): Path<String>,
+    jar: CookieJar,
+    Form(form): Form<WebhookCsrfForm>,
+) -> Result<Redirect, Response> {
+    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    db.delete_webhook(&webhook_id, None)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    Ok(Redirect::to("/settings"))
+}
+
+pub async fn test_global_webhook(
+    State(db): State<Database>,
+    Path(webhook_id): Path<String>,
+    jar: CookieJar,
+    Form(form): Form<WebhookCsrfForm>,
+) -> Result<Redirect, Response> {
+    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    let Some(webhook) = db
+        .get_webhook(&webhook_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .filter(|w| w.project_id.is_none())
+    else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+
+    let sample = sample_test_event("omnivore", "Omnivore");
+    if let Err(e) = send_webhook(&webhook, &sample, allow_private_webhooks()).await {
+        tracing::warn!(webhook_id = %webhook.id, error = %e, "Test webhook failed");
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("Test delivery failed: {e}"),
+        )
+            .into_response());
+    }
+
+    Ok(Redirect::to("/settings"))
+}
+
+pub async fn create_project_webhook(
+    State(db): State<Database>,
+    Path(project_id): Path<String>,
+    jar: CookieJar,
+    Form(form): Form<CreateWebhookForm>,
+) -> Result<Redirect, Response> {
+    let dest = format!("/projects/{project_id}/settings");
+    handle_create_webhook_form(&db, &jar, Some(&project_id), form, &dest).await
+}
+
+pub async fn delete_project_webhook(
+    State(db): State<Database>,
+    Path((project_id, webhook_id)): Path<(String, String)>,
+    jar: CookieJar,
+    Form(form): Form<WebhookCsrfForm>,
+) -> Result<Redirect, Response> {
+    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    db.delete_webhook(&webhook_id, Some(&project_id))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    Ok(Redirect::to(&format!("/projects/{project_id}/settings")))
+}
+
+pub async fn test_project_webhook(
+    State(db): State<Database>,
+    Path((project_id, webhook_id)): Path<(String, String)>,
+    jar: CookieJar,
+    Form(form): Form<WebhookCsrfForm>,
+) -> Result<Redirect, Response> {
+    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    let Some(webhook) = db
+        .get_webhook(&webhook_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .filter(|w| w.project_id.as_deref() == Some(project_id.as_str()))
+    else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+
+    let project_name = db
+        .get_project(&project_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|p| p.name)
+        .unwrap_or_else(|| project_id.clone());
+
+    let sample = sample_test_event(&project_id, &project_name);
+    if let Err(e) = send_webhook(&webhook, &sample, allow_private_webhooks()).await {
+        tracing::warn!(webhook_id = %webhook.id, error = %e, "Test webhook failed");
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("Test delivery failed: {e}"),
+        )
+            .into_response());
+    }
+
+    Ok(Redirect::to(&format!("/projects/{project_id}/settings")))
+}
+
+fn sample_test_event(project_id: &str, project_name: &str) -> CoverageAlertEvent {
+    CoverageAlertEvent {
+        event: "test".to_string(),
+        project_id: project_id.to_string(),
+        project_name: project_name.to_string(),
+        target: "JVM_UNIT".to_string(),
+        source: "omnivore".to_string(),
+        branch: Some("main".to_string()),
+        commit_sha: Some("0000000".to_string()),
+        line_rate: 0.85,
+        branch_rate: 0.78,
+        previous_line_rate: Some(0.84),
+        patch_line_rate: None,
+        gate_passed: true,
+        warnings: vec!["Test notification from Omnivore".to_string()],
+        dashboard_url: std::env::var("OMNIVORE_DASHBOARD_URL").ok(),
+    }
+}

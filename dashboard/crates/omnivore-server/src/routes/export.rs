@@ -1,5 +1,5 @@
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use omnivore_core::storage::Database;
 use serde::Deserialize;
@@ -29,25 +29,18 @@ pub async fn export_report(
 
     // Get "current" snapshots — either from the user-picked snapshot or latest per series
     let mut current_snapshots = Vec::new();
-    if let Some(current_id) = &params.current {
-        if !current_id.is_empty() {
-            if let Ok(Some(picked)) = db.get_snapshot_by_id(current_id).await {
-                if picked.project_id == project_id {
-                    let picked_date = picked.created_at.to_rfc3339();
-                    for (tname, sname) in &series {
-                        if let Ok(Some(snap)) = db
-                            .get_snapshot_closest_to_date_by_series(
-                                &project_id,
-                                tname,
-                                sname,
-                                &picked_date,
-                            )
-                            .await
-                        {
-                            current_snapshots.push(snap);
-                        }
-                    }
-                }
+    if let Some(current_id) = &params.current
+        && !current_id.is_empty()
+        && let Ok(Some(picked)) = db.get_snapshot_by_id(current_id).await
+        && picked.project_id == project_id
+    {
+        let picked_date = picked.created_at.to_rfc3339();
+        for (tname, sname) in &series {
+            if let Ok(Some(snap)) = db
+                .get_snapshot_closest_to_date_by_series(&project_id, tname, sname, &picked_date)
+                .await
+            {
+                current_snapshots.push(snap);
             }
         }
     }
@@ -70,25 +63,19 @@ pub async fn export_report(
     let mut baseline_snapshots: Vec<Option<_>> = Vec::new();
     let baseline_id = params.baseline.as_deref().filter(|s| !s.is_empty());
 
-    if let Some(baseline_id) = baseline_id {
-        if let Ok(Some(baseline_snap)) = db.get_snapshot_by_id(baseline_id).await {
-            if baseline_snap.project_id == project_id {
-                let baseline_date = baseline_snap.created_at.to_rfc3339();
-                for (tname, sname) in &series {
-                    let snap = db
-                        .get_snapshot_closest_to_date_by_series(
-                            &project_id,
-                            tname,
-                            sname,
-                            &baseline_date,
-                        )
-                        .await
-                        .ok()
-                        .flatten();
-                    let snap = snap.filter(|s| current_snapshots.iter().all(|c| c.id != s.id));
-                    baseline_snapshots.push(snap);
-                }
-            }
+    if let Some(baseline_id) = baseline_id
+        && let Ok(Some(baseline_snap)) = db.get_snapshot_by_id(baseline_id).await
+        && baseline_snap.project_id == project_id
+    {
+        let baseline_date = baseline_snap.created_at.to_rfc3339();
+        for (tname, sname) in &series {
+            let snap = db
+                .get_snapshot_closest_to_date_by_series(&project_id, tname, sname, &baseline_date)
+                .await
+                .ok()
+                .flatten();
+            let snap = snap.filter(|s| current_snapshots.iter().all(|c| c.id != s.id));
+            baseline_snapshots.push(snap);
         }
     }
 
@@ -117,10 +104,7 @@ pub async fn export_report(
                     (header::CONTENT_TYPE, "application/json"),
                     (
                         header::CONTENT_DISPOSITION,
-                        &format!(
-                            "attachment; filename=\"omnivore-report-{}.json\"",
-                            safe_id
-                        ),
+                        &format!("attachment; filename=\"omnivore-report-{}.json\"", safe_id),
                     ),
                 ],
                 body,
@@ -134,10 +118,7 @@ pub async fn export_report(
                     (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
                     (
                         header::CONTENT_DISPOSITION,
-                        &format!(
-                            "attachment; filename=\"omnivore-report-{}.md\"",
-                            safe_id
-                        ),
+                        &format!("attachment; filename=\"omnivore-report-{}.md\"", safe_id),
                     ),
                 ],
                 body,

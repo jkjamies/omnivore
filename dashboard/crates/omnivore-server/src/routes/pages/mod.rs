@@ -66,7 +66,11 @@ impl TargetSnapshot {
         let prev_files: std::collections::HashMap<String, (f64, f64)> = prev
             .and_then(|p| p.files_json.as_ref())
             .and_then(|json| serde_json::from_str::<Vec<FileCoverage>>(json).ok())
-            .map(|pf| pf.into_iter().map(|f| (f.path.clone(), (f.line_rate, f.branch_rate))).collect())
+            .map(|pf| {
+                pf.into_iter()
+                    .map(|f| (f.path.clone(), (f.line_rate, f.branch_rate)))
+                    .collect()
+            })
             .unwrap_or_default();
 
         let file_tree = build_file_tree(&files, &prev_files);
@@ -349,9 +353,17 @@ pub fn compute_composite(targets: &[TargetSnapshot]) -> Option<CompositeSnapshot
         // union; add its summary totals rather than dropping it entirely.
         let pruned = targets.iter().filter(|t| !has_lines(t));
         let (p_covered, p_total, p_files) = pruned.fold((0, 0, 0), |acc, t| {
-            (acc.0 + t.lines_covered, acc.1 + t.lines_total, acc.2 + t.file_count)
+            (
+                acc.0 + t.lines_covered,
+                acc.1 + t.lines_total,
+                acc.2 + t.file_count,
+            )
         });
-        (covered + p_covered, total + p_total, union.len() as i64 + p_files)
+        (
+            covered + p_covered,
+            total + p_total,
+            union.len() as i64 + p_files,
+        )
     } else {
         // Summary-only snapshots (file data pruned by retention) have no lines
         // to union, so fall back to summing. Over-counting a pruned historical
@@ -365,8 +377,16 @@ pub fn compute_composite(targets: &[TargetSnapshot]) -> Option<CompositeSnapshot
 
     let branches_covered: i64 = targets.iter().map(|t| t.branches_covered).sum();
     let branches_total: i64 = targets.iter().map(|t| t.branches_total).sum();
-    let line_rate = if lines_total > 0 { lines_covered as f64 / lines_total as f64 } else { 0.0 };
-    let branch_rate = if branches_total > 0 { branches_covered as f64 / branches_total as f64 } else { 0.0 };
+    let line_rate = if lines_total > 0 {
+        lines_covered as f64 / lines_total as f64
+    } else {
+        0.0
+    };
+    let branch_rate = if branches_total > 0 {
+        branches_covered as f64 / branches_total as f64
+    } else {
+        0.0
+    };
 
     let lines_are_union = have_file_data && targets.iter().all(has_lines);
 
@@ -375,9 +395,11 @@ pub fn compute_composite(targets: &[TargetSnapshot]) -> Option<CompositeSnapshot
     // when the current rate is a union, subtracting a summed rate would report
     // movement where there was none — leave the line delta out instead.
     let line_delta = if !lines_are_union && targets.iter().all(|t| t.line_delta.is_some()) {
-        let prev_line_rate = targets.iter()
+        let prev_line_rate = targets
+            .iter()
             .map(|t| {
-                let prev_covered = t.lines_covered as f64 - t.line_delta.unwrap() * t.lines_total as f64;
+                let prev_covered =
+                    t.lines_covered as f64 - t.line_delta.unwrap() * t.lines_total as f64;
                 (prev_covered, t.lines_total as f64)
             })
             .fold((0.0, 0.0), |acc, (c, t)| (acc.0 + c, acc.1 + t));
@@ -391,9 +413,11 @@ pub fn compute_composite(targets: &[TargetSnapshot]) -> Option<CompositeSnapshot
     };
 
     let branch_delta = if targets.iter().all(|t| t.branch_delta.is_some()) {
-        let prev_branch_rate = targets.iter()
+        let prev_branch_rate = targets
+            .iter()
             .map(|t| {
-                let prev_covered = t.branches_covered as f64 - t.branch_delta.unwrap() * t.branches_total as f64;
+                let prev_covered =
+                    t.branches_covered as f64 - t.branch_delta.unwrap() * t.branches_total as f64;
                 (prev_covered, t.branches_total as f64)
             })
             .fold((0.0, 0.0), |acc, (c, t)| (acc.0 + c, acc.1 + t));
@@ -407,8 +431,15 @@ pub fn compute_composite(targets: &[TargetSnapshot]) -> Option<CompositeSnapshot
     };
 
     Some(CompositeSnapshot {
-        line_rate, branch_rate, lines_covered, lines_total,
-        branches_covered, branches_total, file_count, line_delta, branch_delta,
+        line_rate,
+        branch_rate,
+        lines_covered,
+        lines_total,
+        branches_covered,
+        branches_total,
+        file_count,
+        line_delta,
+        branch_delta,
         lines_are_union,
         branches_are_union: false,
     })
@@ -416,7 +447,10 @@ pub fn compute_composite(targets: &[TargetSnapshot]) -> Option<CompositeSnapshot
 
 // -- File tree building --
 
-pub fn build_file_tree(files: &[FileCoverage], prev_rates: &std::collections::HashMap<String, (f64, f64)>) -> Vec<FileTreeNode> {
+pub fn build_file_tree(
+    files: &[FileCoverage],
+    prev_rates: &std::collections::HashMap<String, (f64, f64)>,
+) -> Vec<FileTreeNode> {
     use std::collections::BTreeMap;
 
     let mut groups: BTreeMap<String, Vec<&FileCoverage>> = BTreeMap::new();
@@ -452,7 +486,12 @@ pub fn build_file_tree(files: &[FileCoverage], prev_rates: &std::collections::Ha
     nodes
 }
 
-fn build_dir_node(dir_name: &str, parent_path: &str, files: &[&FileCoverage], prev_rates: &std::collections::HashMap<String, (f64, f64)>) -> FileTreeNode {
+fn build_dir_node(
+    dir_name: &str,
+    parent_path: &str,
+    files: &[&FileCoverage],
+    prev_rates: &std::collections::HashMap<String, (f64, f64)>,
+) -> FileTreeNode {
     use std::collections::BTreeMap;
 
     let full_dir = if parent_path.is_empty() {
@@ -502,8 +541,15 @@ fn build_dir_node(dir_name: &str, parent_path: &str, files: &[&FileCoverage], pr
     }
 
     let total_lines: i64 = files.iter().map(|f| f.lines.len() as i64).sum();
-    let covered_lines: i64 = files.iter().map(|f| f.lines.iter().filter(|l| l.hit_count > 0).count() as i64).sum();
-    let line_rate = if total_lines > 0 { covered_lines as f64 / total_lines as f64 } else { 0.0 };
+    let covered_lines: i64 = files
+        .iter()
+        .map(|f| f.lines.iter().filter(|l| l.hit_count > 0).count() as i64)
+        .sum();
+    let line_rate = if total_lines > 0 {
+        covered_lines as f64 / total_lines as f64
+    } else {
+        0.0
+    };
 
     // Weight branch coverage by the number of branches, not by the number of
     // files. The previous `sum(branch_rate) / file_count` gave a 3-branch file
@@ -557,10 +603,17 @@ mod tests {
         FileCoverage {
             path: path.to_string(),
             line_rate: 0.0,
-            branch_rate: if br_tot > 0 { br_cov as f64 / br_tot as f64 } else { 0.0 },
+            branch_rate: if br_tot > 0 {
+                br_cov as f64 / br_tot as f64
+            } else {
+                0.0
+            },
             lines: lines
                 .iter()
-                .map(|(n, h)| LineCoverage { line_number: *n, hit_count: *h })
+                .map(|(n, h)| LineCoverage {
+                    line_number: *n,
+                    hit_count: *h,
+                })
                 .collect(),
             branches_covered: br_cov,
             branches_total: br_tot,
@@ -578,7 +631,10 @@ mod tests {
             file("pkg/Big.kt", 0, 200, &[(1, 0)]),
         ];
         let tree = build_file_tree(&files, &std::collections::HashMap::new());
-        let dir = tree.iter().find(|n| n.is_dir).expect("expected a pkg/ directory node");
+        let dir = tree
+            .iter()
+            .find(|n| n.is_dir)
+            .expect("expected a pkg/ directory node");
 
         // Weighted: 2/202 ≈ 0.0099. The unweighted mean would be 0.5.
         assert!(
@@ -597,9 +653,13 @@ mod tests {
         a.branch_rate = 1.0;
         b.branch_rate = 0.0;
 
-        let tree = build_file_tree(&vec![a, b], &std::collections::HashMap::new());
+        let tree = build_file_tree(&[a, b], &std::collections::HashMap::new());
         let dir = tree.iter().find(|n| n.is_dir).unwrap();
-        assert!((dir.branch_rate - 0.5).abs() < 1e-9, "got {}", dir.branch_rate);
+        assert!(
+            (dir.branch_rate - 0.5).abs() < 1e-9,
+            "got {}",
+            dir.branch_rate
+        );
     }
 
     /// A branchless file must report 0, not 1.0 — "100% of no branches" used to
@@ -642,17 +702,30 @@ mod tests {
     fn composite_unions_shared_files() {
         let unit = target(
             "JVM_UNIT",
-            vec![file("pkg/Shared.kt", 0, 0, &[(1, 1), (2, 0), (3, 0), (4, 0)])],
+            vec![file(
+                "pkg/Shared.kt",
+                0,
+                0,
+                &[(1, 1), (2, 0), (3, 0), (4, 0)],
+            )],
         );
         let instrumented = target(
             "ANDROID_INSTRUMENTED",
-            vec![file("pkg/Shared.kt", 0, 0, &[(1, 0), (2, 1), (3, 0), (4, 0)])],
+            vec![file(
+                "pkg/Shared.kt",
+                0,
+                0,
+                &[(1, 0), (2, 1), (3, 0), (4, 0)],
+            )],
         );
 
         let composite = compute_composite(&[unit, instrumented]).expect("two targets");
 
         assert_eq!(composite.lines_total, 4, "the file has 4 lines, not 8");
-        assert_eq!(composite.lines_covered, 2, "lines 1 and 2 were covered between them");
+        assert_eq!(
+            composite.lines_covered, 2,
+            "lines 1 and 2 were covered between them"
+        );
         assert_eq!(composite.file_count, 1, "one distinct file");
         assert!(composite.lines_are_union);
     }
@@ -693,8 +766,10 @@ mod tests {
     #[test]
     fn composite_sums_distinct_files() {
         let unit = target("JVM_UNIT", vec![file("pkg/A.kt", 0, 0, &[(1, 1), (2, 1)])]);
-        let instrumented =
-            target("ANDROID_INSTRUMENTED", vec![file("pkg/B.kt", 0, 0, &[(1, 1), (2, 0)])]);
+        let instrumented = target(
+            "ANDROID_INSTRUMENTED",
+            vec![file("pkg/B.kt", 0, 0, &[(1, 1), (2, 0)])],
+        );
 
         let composite = compute_composite(&[unit, instrumented]).unwrap();
         assert_eq!(composite.lines_total, 4);
@@ -716,7 +791,10 @@ mod tests {
         let composite = compute_composite(&[a, b]).unwrap();
         assert_eq!(composite.lines_total, 30);
         assert_eq!(composite.lines_covered, 15);
-        assert!(!composite.lines_are_union, "should be flagged as a sum, not a union");
+        assert!(
+            !composite.lines_are_union,
+            "should be flagged as a sum, not a union"
+        );
     }
 
     /// One target with file data and one pruned to a summary: the pruned
@@ -733,7 +811,10 @@ mod tests {
         assert_eq!(composite.lines_total, 12);
         assert_eq!(composite.lines_covered, 5);
         assert_eq!(composite.file_count, 4);
-        assert!(!composite.lines_are_union, "partly summed, so not a pure union");
+        assert!(
+            !composite.lines_are_union,
+            "partly summed, so not a pure union"
+        );
     }
 
     #[test]

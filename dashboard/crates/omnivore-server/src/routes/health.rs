@@ -1,5 +1,5 @@
-use axum::extract::State;
 use axum::Json;
+use axum::extract::State;
 use omnivore_core::storage::Database;
 use serde::Serialize;
 
@@ -25,10 +25,7 @@ pub struct HealthResponse {
 }
 
 pub async fn health(State(db): State<Database>) -> Json<HealthResponse> {
-    let uptime = START_TIME
-        .get()
-        .map(|t| t.elapsed().as_secs())
-        .unwrap_or(0);
+    let uptime = START_TIME.get().map(|t| t.elapsed().as_secs()).unwrap_or(0);
 
     let stats = db.get_health_stats().await.ok();
 

@@ -1,6 +1,6 @@
 use crate::model::coverage::{
-    source, CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport,
-    ProjectInfo, MAX_LINE_NUMBER,
+    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, MAX_LINE_NUMBER, OmnivoreReport,
+    ProjectInfo, source,
 };
 use crate::parsers::{IngestMeta, ParseError};
 
@@ -25,7 +25,10 @@ pub type GoCoverprofileMeta = IngestMeta;
 ///
 /// We expand each block into per-line DA-style records, taking the max count when
 /// blocks overlap on the same line.
-pub fn parse(input: &str, meta: &GoCoverprofileMeta) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
+pub fn parse(
+    input: &str,
+    meta: &GoCoverprofileMeta,
+) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
     // Map: filename -> (line_number -> max_count)
     let mut files: std::collections::HashMap<String, std::collections::HashMap<i32, i64>> =
         std::collections::HashMap::new();
@@ -173,8 +176,14 @@ pub fn parse(input: &str, meta: &GoCoverprofileMeta) -> Result<(OmnivoreReport, 
         0.0
     };
 
-    let project_id = meta.project_id.clone().unwrap_or_else(|| "go-project".into());
-    let project_name = meta.project_name.clone().unwrap_or_else(|| "go import".into());
+    let project_id = meta
+        .project_id
+        .clone()
+        .unwrap_or_else(|| "go-project".into());
+    let project_name = meta
+        .project_name
+        .clone()
+        .unwrap_or_else(|| "go import".into());
     let target_name = meta
         .target
         .clone()
@@ -340,8 +349,16 @@ github.com/jkjamies/omnivore/go-test-rig/usecase/usecase.go:5.2,8.3 1 3
         // model/task.go: lines 10-15 hit (count=5), lines 17-20 not hit (count=0)
         assert_eq!(report.files[0].path, "model/task.go");
         let task_lines = &report.files[0].lines;
-        assert!(task_lines.iter().any(|l| l.line_number == 10 && l.hit_count == 5));
-        assert!(task_lines.iter().any(|l| l.line_number == 17 && l.hit_count == 0));
+        assert!(
+            task_lines
+                .iter()
+                .any(|l| l.line_number == 10 && l.hit_count == 5)
+        );
+        assert!(
+            task_lines
+                .iter()
+                .any(|l| l.line_number == 17 && l.hit_count == 0)
+        );
 
         // usecase/usecase.go: lines 5-8 hit (count=3)
         assert_eq!(report.files[1].path, "usecase/usecase.go");

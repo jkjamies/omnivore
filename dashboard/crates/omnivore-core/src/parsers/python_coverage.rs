@@ -1,6 +1,6 @@
 use crate::model::coverage::{
-    source, CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport,
-    ProjectInfo,
+    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport, ProjectInfo,
+    source,
 };
 use crate::parsers::{IngestMeta, ParseError};
 use serde::Deserialize;
@@ -52,12 +52,17 @@ struct TotalsSummary {
 }
 
 /// Parse a coverage.py JSON report (`coverage json` output).
-pub fn parse(input: &str, meta: &PythonCoverageMeta) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
+pub fn parse(
+    input: &str,
+    meta: &PythonCoverageMeta,
+) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
     let cov: CoverageJson = serde_json::from_str(input)
         .map_err(|e| ParseError::PythonCoverage(format!("Invalid JSON: {e}")))?;
 
     if cov.files.is_empty() {
-        return Err(ParseError::PythonCoverage("No files in coverage report".into()));
+        return Err(ParseError::PythonCoverage(
+            "No files in coverage report".into(),
+        ));
     }
 
     let mut file_coverages: Vec<FileCoverage> = Vec::new();
@@ -70,10 +75,16 @@ pub fn parse(input: &str, meta: &PythonCoverageMeta) -> Result<(OmnivoreReport, 
         // Build per-line coverage: executed lines get count=1, missing get count=0
         let mut lines: Vec<LineCoverage> = Vec::new();
         for &ln in &entry.executed_lines {
-            lines.push(LineCoverage { line_number: ln, hit_count: 1 });
+            lines.push(LineCoverage {
+                line_number: ln,
+                hit_count: 1,
+            });
         }
         for &ln in &entry.missing_lines {
-            lines.push(LineCoverage { line_number: ln, hit_count: 0 });
+            lines.push(LineCoverage {
+                line_number: ln,
+                hit_count: 0,
+            });
         }
         lines.sort_by_key(|l| l.line_number);
 
@@ -125,8 +136,14 @@ pub fn parse(input: &str, meta: &PythonCoverageMeta) -> Result<(OmnivoreReport, 
         0.0
     };
 
-    let project_id = meta.project_id.clone().unwrap_or_else(|| "python-project".into());
-    let project_name = meta.project_name.clone().unwrap_or_else(|| "python import".into());
+    let project_id = meta
+        .project_id
+        .clone()
+        .unwrap_or_else(|| "python-project".into());
+    let project_name = meta
+        .project_name
+        .clone()
+        .unwrap_or_else(|| "python import".into());
     let target_name = meta
         .target
         .clone()

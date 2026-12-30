@@ -1,6 +1,6 @@
 use crate::model::coverage::{
-    source, target, CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport,
-    ProjectInfo, MAX_LINE_NUMBER,
+    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, MAX_LINE_NUMBER, OmnivoreReport,
+    ProjectInfo, source, target,
 };
 use crate::parsers::{IngestMeta, ParseError};
 use serde::Deserialize;
@@ -43,7 +43,6 @@ struct LlvmCovTotals {
 struct LlvmCovMetric {
     count: i64,
     covered: i64,
-    percent: f64,
 }
 
 /// Parse an llvm-cov export JSON report.
@@ -55,7 +54,10 @@ struct LlvmCovMetric {
 /// expands region-transition segments `[line, col, count, has_count,
 /// is_region_entry, is_gap_region]` across multi-line blocks so every interior
 /// executable line receives its active execution count.
-pub fn parse(json: &str, meta: &LlvmCovMeta) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
+pub fn parse(
+    json: &str,
+    meta: &LlvmCovMeta,
+) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
     let export: LlvmCovExport = serde_json::from_str(json)?;
 
     if export.data.is_empty() {
@@ -94,11 +96,13 @@ pub fn parse(json: &str, meta: &LlvmCovMeta) -> Result<(OmnivoreReport, Coverage
                 continue;
             }
             let file_branches = file.summary.as_ref().and_then(|s| s.branches.as_ref());
-            let entry = by_path.entry(file.filename.clone()).or_insert_with(|| FileAccum {
-                lines: BTreeMap::new(),
-                branches_covered: 0,
-                branches_total: 0,
-            });
+            let entry = by_path
+                .entry(file.filename.clone())
+                .or_insert_with(|| FileAccum {
+                    lines: BTreeMap::new(),
+                    branches_covered: 0,
+                    branches_total: 0,
+                });
             for (ln, count) in line_map {
                 let slot = entry.lines.entry(ln).or_insert(0);
                 *slot = (*slot).max(count);
@@ -115,7 +119,10 @@ pub fn parse(json: &str, meta: &LlvmCovMeta) -> Result<(OmnivoreReport, Coverage
         let lines: Vec<LineCoverage> = acc
             .lines
             .into_iter()
-            .map(|(line_number, hit_count)| LineCoverage { line_number, hit_count })
+            .map(|(line_number, hit_count)| LineCoverage {
+                line_number,
+                hit_count,
+            })
             .collect();
         let total = lines.len() as f64;
         let covered = lines.iter().filter(|l| l.hit_count > 0).count() as f64;
@@ -173,8 +180,14 @@ pub fn parse(json: &str, meta: &LlvmCovMeta) -> Result<(OmnivoreReport, Coverage
         0.0
     };
 
-    let project_id = meta.project_id.clone().unwrap_or_else(|| "llvm-cov-project".into());
-    let project_name = meta.project_name.clone().unwrap_or_else(|| "llvm-cov import".into());
+    let project_id = meta
+        .project_id
+        .clone()
+        .unwrap_or_else(|| "llvm-cov-project".into());
+    let project_name = meta
+        .project_name
+        .clone()
+        .unwrap_or_else(|| "llvm-cov import".into());
     let target_name = meta
         .target
         .clone()
@@ -242,19 +255,19 @@ fn segments_to_line_map(segments: &[Vec<serde_json::Value>]) -> BTreeMap<i32, i6
             .unwrap_or(false);
 
         // Carry the previous active region across interior lines up to `line`.
-        if let Some((prev_line, prev_count)) = active {
-            if line > prev_line {
-                // If this closing/transition segment starts past column 1 on
-                // `line`, the previous region still spans the prefix of `line`.
-                let end_line = if !has_count && col == 1 {
-                    line - 1
-                } else {
-                    line
-                };
-                for ln in (prev_line + 1)..=end_line {
-                    let entry = line_counts.entry(ln).or_insert(0);
-                    *entry = (*entry).max(prev_count);
-                }
+        if let Some((prev_line, prev_count)) = active
+            && line > prev_line
+        {
+            // If this closing/transition segment starts past column 1 on
+            // `line`, the previous region still spans the prefix of `line`.
+            let end_line = if !has_count && col == 1 {
+                line - 1
+            } else {
+                line
+            };
+            for ln in (prev_line + 1)..=end_line {
+                let entry = line_counts.entry(ln).or_insert(0);
+                *entry = (*entry).max(prev_count);
             }
         }
 
@@ -331,7 +344,11 @@ mod tests {
         assert_eq!(report.project.id, "rust-app");
         assert_eq!(report.files.len(), 2);
 
-        let main_rs = report.files.iter().find(|f| f.path == "src/main.rs").unwrap();
+        let main_rs = report
+            .files
+            .iter()
+            .find(|f| f.path == "src/main.rs")
+            .unwrap();
         assert_eq!(main_rs.lines.len(), 3);
 
         // Totals from export

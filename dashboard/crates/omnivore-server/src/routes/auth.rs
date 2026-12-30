@@ -182,26 +182,43 @@ pub async fn callback(
         }))
         .send()
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("GitHub token exchange failed: {e}")))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("GitHub token exchange failed: {e}"),
+            )
+        })?;
 
-    let token_data: TokenResponse = token_resp
-        .json()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Invalid token response: {e}")))?;
+    let token_data: TokenResponse = token_resp.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Invalid token response: {e}"),
+        )
+    })?;
 
     // Fetch user profile
     let user_resp = client
         .get("https://api.github.com/user")
-        .header("Authorization", format!("Bearer {}", token_data.access_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", token_data.access_token),
+        )
         .header("User-Agent", "omnivore-dashboard")
         .send()
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("GitHub user fetch failed: {e}")))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("GitHub user fetch failed: {e}"),
+            )
+        })?;
 
-    let github_user: GitHubUser = user_resp
-        .json()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Invalid user response: {e}")))?;
+    let github_user: GitHubUser = user_resp.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Invalid user response: {e}"),
+        )
+    })?;
 
     // Create session
     let session = db
@@ -211,7 +228,12 @@ pub async fn callback(
             github_user.avatar_url.as_deref(),
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Session creation failed: {e}")))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Session creation failed: {e}"),
+            )
+        })?;
 
     // Prune old sessions occasionally
     let _ = db.prune_expired_sessions().await;
@@ -243,9 +265,8 @@ pub async fn logout(
     State(db): State<Database>,
     jar: CookieJar,
     axum::Form(form): axum::Form<LogoutForm>,
-) -> Result<(CookieJar, Redirect), Response> {
-    crate::routes::csrf::verify(&jar, form.csrf_token.as_deref())
-        .map_err(IntoResponse::into_response)?;
+) -> Result<(CookieJar, Redirect), (StatusCode, String)> {
+    crate::routes::csrf::verify(&jar, form.csrf_token.as_deref())?;
 
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
         let _ = db.delete_session(cookie.value()).await;
@@ -327,11 +348,7 @@ pub async fn can_read_repo(db: &Database, user: &AuthUser, repo: &str) -> bool {
 
 /// Check the user's permission on a GitHub repo.
 /// Returns the permission string: "admin", "maintain", "write", "read", or "none".
-pub async fn check_repo_permission(
-    db: &Database,
-    user: &AuthUser,
-    repo: &str,
-) -> String {
+pub async fn check_repo_permission(db: &Database, user: &AuthUser, repo: &str) -> String {
     // Check cache first
     if let Ok(Some(cached)) = db.get_cached_permission(&user.username, repo).await {
         return cached;
@@ -390,13 +407,13 @@ async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Optio
 ///    that rule let an outsider promote themselves to dashboard admin by
 ///    uploading a report and linking their own repository.
 pub async fn is_dashboard_admin(db: &Database, user: &AuthUser) -> bool {
-    if let Ok(list) = std::env::var("OMNIVORE_ADMIN_USERS") {
-        if !list.trim().is_empty() {
-            return list
-                .split(',')
-                .map(str::trim)
-                .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(&user.username));
-        }
+    if let Ok(list) = std::env::var("OMNIVORE_ADMIN_USERS")
+        && !list.trim().is_empty()
+    {
+        return list
+            .split(',')
+            .map(str::trim)
+            .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(&user.username));
     }
 
     if let Ok(org) = std::env::var("OMNIVORE_GITHUB_ORG") {
@@ -514,7 +531,9 @@ pub async fn require_project_write_middleware(
     let Some(project_id) = params.get("project_id") else {
         // Fail closed: this middleware is only mounted on routes that have a
         // {project_id}, so a missing one means a routing mistake.
-        tracing::error!("require_project_write_middleware mounted on a route without {{project_id}}");
+        tracing::error!(
+            "require_project_write_middleware mounted on a route without {{project_id}}"
+        );
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
@@ -568,11 +587,15 @@ pub async fn require_login(db: &Database, jar: &CookieJar) -> AuthResult {
 /// Require dashboard admin. Returns Ok(None) if OAuth is not configured.
 /// Returns Err(redirect to login) if not logged in.
 /// Returns Ok(Some(user)) if admin, or StatusCode::FORBIDDEN.
-pub async fn require_admin(db: &Database, jar: &CookieJar) -> Result<Option<AuthUser>, AuthGuardError> {
+pub async fn require_admin(
+    db: &Database,
+    jar: &CookieJar,
+) -> Result<Option<AuthUser>, AuthGuardError> {
     if OAuthConfig::from_env().is_none() {
         return Ok(None);
     }
-    let user = extract_user(db, jar).await
+    let user = extract_user(db, jar)
+        .await
         .ok_or(AuthGuardError::Redirect(Redirect::to("/auth/login")))?;
     if is_dashboard_admin(db, &user).await {
         Ok(Some(user))
@@ -591,7 +614,8 @@ pub async fn require_project_write(
     if OAuthConfig::from_env().is_none() {
         return Ok(None);
     }
-    let user = extract_user(db, jar).await
+    let user = extract_user(db, jar)
+        .await
         .ok_or(AuthGuardError::Redirect(Redirect::to("/auth/login")))?;
 
     // Dashboard admins can do anything
@@ -600,14 +624,13 @@ pub async fn require_project_write(
     }
 
     // Check project's linked repo
-    if let Ok(Some(project)) = db.get_project(project_id).await {
-        if let Some(ref repo) = project.github_repo {
-            if !repo.is_empty() {
-                let perm = check_repo_permission(db, &user, repo).await;
-                if perm == "admin" || perm == "maintain" || perm == "write" {
-                    return Ok(Some(user));
-                }
-            }
+    if let Ok(Some(project)) = db.get_project(project_id).await
+        && let Some(ref repo) = project.github_repo
+        && !repo.is_empty()
+    {
+        let perm = check_repo_permission(db, &user, repo).await;
+        if perm == "admin" || perm == "maintain" || perm == "write" {
+            return Ok(Some(user));
         }
     }
 

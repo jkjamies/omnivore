@@ -72,7 +72,9 @@ impl FileCoveragePage {
             hit_map.insert(line.line_number, line.hit_count);
         }
 
-        let source_lines: Vec<&str> = self.file.source_content
+        let source_lines: Vec<&str> = self
+            .file
+            .source_content
             .as_deref()
             .map(|s| s.lines().collect())
             .unwrap_or_default();
@@ -90,7 +92,13 @@ impl FileCoveragePage {
             // written before that does not get retroactively cleaned, and this
             // is a *read* path: whoever opens the page pays. Bound it here too,
             // so upgrading is enough to stop the bleeding without a migration.
-            let highest = self.file.lines.iter().map(|l| l.line_number).max().unwrap_or(1);
+            let highest = self
+                .file
+                .lines
+                .iter()
+                .map(|l| l.line_number)
+                .max()
+                .unwrap_or(1);
             highest.min(MAX_RENDERED_LINES)
         };
 
@@ -103,12 +111,30 @@ impl FileCoveragePage {
 
                 if let Some(&hits) = hit_map.get(&n) {
                     if hits > 0 {
-                        LineRow { number: n, hits, status: LineStatus::Covered, css_class: "line-covered", code }
+                        LineRow {
+                            number: n,
+                            hits,
+                            status: LineStatus::Covered,
+                            css_class: "line-covered",
+                            code,
+                        }
                     } else {
-                        LineRow { number: n, hits: 0, status: LineStatus::Uncovered, css_class: "line-uncovered", code }
+                        LineRow {
+                            number: n,
+                            hits: 0,
+                            status: LineStatus::Uncovered,
+                            css_class: "line-uncovered",
+                            code,
+                        }
                     }
                 } else {
-                    LineRow { number: n, hits: 0, status: LineStatus::None, css_class: "", code }
+                    LineRow {
+                        number: n,
+                        hits: 0,
+                        status: LineStatus::None,
+                        css_class: "",
+                        code,
+                    }
                 }
             })
             .collect()
@@ -138,7 +164,9 @@ pub async fn file_coverage_page(
         line_delta,
         branch_delta,
     };
-    let html = page.render().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let html = page
+        .render()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Html(html))
 }
 
@@ -178,15 +206,18 @@ pub async fn file_source_fragment(
         // When OAuth is enabled, source_cache and TREE_CACHE are shared across
         // all sessions — verify the caller actually has read access to this
         // repository before serving cached source or probing its tree.
-        if let Some(ref user) = viewer {
-            if !auth::can_read_repo(&db, user, repo).await {
-                return Err(StatusCode::FORBIDDEN);
-            }
+        if let Some(ref user) = viewer
+            && !auth::can_read_repo(&db, user, repo).await
+        {
+            return Err(StatusCode::FORBIDDEN);
         }
 
         // Pin source lookups to the snapshot's commit SHA when available so
         // coverage line numbers always align with the exact source revision.
-        let pinned_sha = commit_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let pinned_sha = commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let commit_ref = pinned_sha.unwrap_or("");
         if let Ok(Some(cached)) = db.get_cached_source(repo, &file_path, commit_ref).await {
             file.source_content = Some(cached);
@@ -281,10 +312,7 @@ pub async fn file_source_fragment(
     Ok(Html(html))
 }
 
-fn filter_series(
-    series: Vec<(String, String)>,
-    params: &SeriesParams,
-) -> Vec<(String, String)> {
+fn filter_series(series: Vec<(String, String)>, params: &SeriesParams) -> Vec<(String, String)> {
     let want_target = params.target.as_deref().filter(|s| !s.is_empty());
     let want_source = params.source.as_deref().filter(|s| !s.is_empty());
     series
@@ -303,12 +331,17 @@ async fn find_file_across_targets(
     params: &SeriesParams,
 ) -> Result<(FileCoverage, Option<String>, String, String), StatusCode> {
     let series = filter_series(
-        db.get_series_for_project(project_id).await.unwrap_or_default(),
+        db.get_series_for_project(project_id)
+            .await
+            .unwrap_or_default(),
         params,
     );
 
     for (tname, sname) in &series {
-        if let Ok(Some(snap)) = db.get_latest_snapshot_by_series(project_id, tname, sname).await {
+        if let Ok(Some(snap)) = db
+            .get_latest_snapshot_by_series(project_id, tname, sname)
+            .await
+        {
             let files: Vec<FileCoverage> = snap
                 .files_json
                 .as_ref()
@@ -330,7 +363,9 @@ async fn find_file_with_delta(
     params: &SeriesParams,
 ) -> Result<(FileCoverage, String, String, Option<f64>, Option<f64>), StatusCode> {
     let series = filter_series(
-        db.get_series_for_project(project_id).await.unwrap_or_default(),
+        db.get_series_for_project(project_id)
+            .await
+            .unwrap_or_default(),
         params,
     );
 
@@ -354,7 +389,10 @@ async fn find_file_with_delta(
                         .and_then(|json| serde_json::from_str(json).ok())
                         .unwrap_or_default();
                     if let Some(pf) = prev_files.iter().find(|pf| pf.path == file_path) {
-                        (Some(f.line_rate - pf.line_rate), Some(f.branch_rate - pf.branch_rate))
+                        (
+                            Some(f.line_rate - pf.line_rate),
+                            Some(f.branch_rate - pf.branch_rate),
+                        )
                     } else {
                         (None, None)
                     }

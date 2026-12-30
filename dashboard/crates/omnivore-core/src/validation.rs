@@ -51,7 +51,10 @@ pub fn is_safe_repo_path(path: &str) -> bool {
     if path.is_empty() || path.len() > 1024 || path.starts_with('/') {
         return false;
     }
-    if path.chars().any(|c| c.is_control() || matches!(c, '\\' | '?' | '#' | '%')) {
+    if path
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\\' | '?' | '#' | '%'))
+    {
         return false;
     }
     path.split('/')

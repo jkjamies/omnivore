@@ -122,8 +122,8 @@ impl Database {
         // with "no such column" and the server refuses to start. Indexes are
         // split out by inspection rather than by convention so this cannot
         // regress when a new index is added to schema.sql.
-        let (indexes, tables): (Vec<&str>, Vec<&str>) = Self::schema_statements()
-            .partition(|s| Self::is_create_index(s));
+        let (indexes, tables): (Vec<&str>, Vec<&str>) =
+            Self::schema_statements().partition(|s| Self::is_create_index(s));
 
         // Phase 1: tables and seed rows. Creates everything on a fresh install;
         // no-ops on an existing one.
@@ -154,11 +154,12 @@ impl Database {
         // Existing rows predate multi-source ingestion and came from the native
         // agent, so they backfill to 'omnivore-agent' via the column default.
         let has_source_col: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('coverage_snapshots') WHERE name = 'source'"
+            "SELECT COUNT(*) FROM pragma_table_info('coverage_snapshots') WHERE name = 'source'",
         )
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(0) > 0;
+        .unwrap_or(0)
+            > 0;
 
         if !has_source_col {
             sqlx::query(
@@ -170,11 +171,12 @@ impl Database {
 
         // Migration: add github_repo column to projects if missing
         let has_repo_col: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'github_repo'"
+            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'github_repo'",
         )
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(0) > 0;
+        .unwrap_or(0)
+            > 0;
 
         if !has_repo_col {
             sqlx::query("ALTER TABLE projects ADD COLUMN github_repo TEXT")
@@ -184,11 +186,12 @@ impl Database {
 
         // Migration: add source_root column to projects if missing
         let has_source_root_col: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'source_root'"
+            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'source_root'",
         )
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(0) > 0;
+        .unwrap_or(0)
+            > 0;
 
         if !has_source_root_col {
             sqlx::query("ALTER TABLE projects ADD COLUMN source_root TEXT")
@@ -198,11 +201,12 @@ impl Database {
 
         // Migration: add threshold columns to projects if missing
         let has_line_threshold: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'line_threshold'"
+            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'line_threshold'",
         )
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(0) > 0;
+        .unwrap_or(0)
+            > 0;
 
         if !has_line_threshold {
             sqlx::query("ALTER TABLE projects ADD COLUMN line_threshold REAL")
@@ -215,11 +219,12 @@ impl Database {
 
         // Migration: add warning threshold columns to projects if missing
         let has_line_warn_threshold: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'line_warn_threshold'"
+            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'line_warn_threshold'",
         )
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(0) > 0;
+        .unwrap_or(0)
+            > 0;
 
         if !has_line_warn_threshold {
             sqlx::query("ALTER TABLE projects ADD COLUMN line_warn_threshold REAL")
@@ -249,28 +254,34 @@ impl Database {
 
         // Migration: add retention columns to settings if missing
         let has_retention: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name = 'retention_full'"
+            "SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name = 'retention_full'",
         )
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(0) > 0;
+        .unwrap_or(0)
+            > 0;
 
         if !has_retention {
-            sqlx::query("ALTER TABLE settings ADD COLUMN retention_full INTEGER NOT NULL DEFAULT 30")
-                .execute(&self.pool)
-                .await?;
-            sqlx::query("ALTER TABLE settings ADD COLUMN retention_summary INTEGER NOT NULL DEFAULT 60")
-                .execute(&self.pool)
-                .await?;
+            sqlx::query(
+                "ALTER TABLE settings ADD COLUMN retention_full INTEGER NOT NULL DEFAULT 30",
+            )
+            .execute(&self.pool)
+            .await?;
+            sqlx::query(
+                "ALTER TABLE settings ADD COLUMN retention_summary INTEGER NOT NULL DEFAULT 60",
+            )
+            .execute(&self.pool)
+            .await?;
         }
 
         // Migration: add tags column to projects if missing
         let has_tags: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'tags'"
+            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'tags'",
         )
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(0) > 0;
+        .unwrap_or(0)
+            > 0;
 
         if !has_tags {
             sqlx::query("ALTER TABLE projects ADD COLUMN tags TEXT")
@@ -280,16 +291,19 @@ impl Database {
 
         // Migration: add ratchet columns to projects if missing
         let has_ratchet: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'ratchet_enabled'"
+            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'ratchet_enabled'",
         )
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(0) > 0;
+        .unwrap_or(0)
+            > 0;
 
         if !has_ratchet {
-            sqlx::query("ALTER TABLE projects ADD COLUMN ratchet_enabled INTEGER NOT NULL DEFAULT 0")
-                .execute(&self.pool)
-                .await?;
+            sqlx::query(
+                "ALTER TABLE projects ADD COLUMN ratchet_enabled INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&self.pool)
+            .await?;
             sqlx::query("ALTER TABLE projects ADD COLUMN ratchet_line_floor REAL")
                 .execute(&self.pool)
                 .await?;
@@ -342,7 +356,11 @@ impl Database {
         Self::SCHEMA_SQL.split(";\n").filter_map(|chunk| {
             let mut rest = chunk.trim_start();
             while let Some(stripped) = rest.strip_prefix("--") {
-                rest = stripped.find('\n').map(|i| &stripped[i + 1..]).unwrap_or("").trim_start();
+                rest = stripped
+                    .find('\n')
+                    .map(|i| &stripped[i + 1..])
+                    .unwrap_or("")
+                    .trim_start();
             }
             let rest = rest.trim();
             if rest.is_empty() { None } else { Some(rest) }
@@ -482,6 +500,14 @@ impl Database {
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM series_ratchets WHERE project_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM pr_patch_coverage WHERE project_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM webhooks WHERE project_id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -647,13 +673,15 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|(project_id, target, source, line_floor, branch_floor)| SeriesRatchet {
-            project_id,
-            target,
-            source,
-            line_floor,
-            branch_floor,
-        }))
+        Ok(row.map(
+            |(project_id, target, source, line_floor, branch_floor)| SeriesRatchet {
+                project_id,
+                target,
+                source,
+                line_floor,
+                branch_floor,
+            },
+        ))
     }
 
     pub async fn list_series_ratchets(
@@ -672,17 +700,20 @@ impl Database {
 
         Ok(rows
             .into_iter()
-            .map(|(project_id, target, source, line_floor, branch_floor)| SeriesRatchet {
-                project_id,
-                target,
-                source,
-                line_floor,
-                branch_floor,
-            })
+            .map(
+                |(project_id, target, source, line_floor, branch_floor)| SeriesRatchet {
+                    project_id,
+                    target,
+                    source,
+                    line_floor,
+                    branch_floor,
+                },
+            )
             .collect())
     }
 
     /// Advance ratchet floors for a single `(project_id, target, source)` series.
+    #[allow(clippy::too_many_arguments)]
     async fn advance_series_ratchet_floor(
         &self,
         project_id: &str,
@@ -763,7 +794,11 @@ impl Database {
     }
 
     /// Get recent ingest activity for a specific project.
-    pub async fn get_project_activity(&self, project_id: &str, limit: i64) -> Result<Vec<ActivityEntry>, sqlx::Error> {
+    pub async fn get_project_activity(
+        &self,
+        project_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ActivityEntry>, sqlx::Error> {
         sqlx::query_as!(
             ActivityEntry,
             r#"SELECT s.created_at as "created_at!: DateTime<Utc>",
@@ -969,19 +1004,15 @@ impl Database {
     }
 
     pub async fn any_api_keys_exist(&self) -> Result<bool, sqlx::Error> {
-        let count: i32 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM api_keys")
-                .fetch_one(&self.pool)
-                .await?;
+        let count: i32 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys")
+            .fetch_one(&self.pool)
+            .await?;
         Ok(count > 0)
     }
 
     // -- Coverage snapshots --
 
-    pub async fn insert_snapshot(
-        &self,
-        snapshot: &CoverageSnapshot,
-    ) -> Result<(), sqlx::Error> {
+    pub async fn insert_snapshot(&self, snapshot: &CoverageSnapshot) -> Result<(), sqlx::Error> {
         let created_at = snapshot.created_at.to_rfc3339();
         sqlx::query(
             "INSERT INTO coverage_snapshots
@@ -1643,7 +1674,11 @@ impl Database {
         path: &str,
         commit_ref: &str,
     ) -> Result<Option<String>, sqlx::Error> {
-        let ref_key = if commit_ref.is_empty() { "" } else { commit_ref };
+        let ref_key = if commit_ref.is_empty() {
+            ""
+        } else {
+            commit_ref
+        };
 
         let row = sqlx::query_as::<_, (String, String)>(
             "SELECT content, fetched_at FROM source_cache
@@ -1682,16 +1717,14 @@ impl Database {
     /// used to remove them — a dashboard accumulated every file anyone had ever
     /// viewed, forever.
     pub async fn prune_source_cache(&self) -> Result<u64, sqlx::Error> {
-        let cutoff = (Utc::now()
-            - chrono::Duration::seconds(Self::FLOATING_SOURCE_TTL_SECONDS))
-        .to_rfc3339();
+        let cutoff = (Utc::now() - chrono::Duration::seconds(Self::FLOATING_SOURCE_TTL_SECONDS))
+            .to_rfc3339();
 
-        let result = sqlx::query(
-            "DELETE FROM source_cache WHERE commit_ref = '' AND fetched_at < ?",
-        )
-        .bind(cutoff)
-        .execute(&self.pool)
-        .await?;
+        let result =
+            sqlx::query("DELETE FROM source_cache WHERE commit_ref = '' AND fetched_at < ?")
+                .bind(cutoff)
+                .execute(&self.pool)
+                .await?;
 
         Ok(result.rows_affected())
     }
@@ -1704,7 +1737,11 @@ impl Database {
         commit_ref: &str,
         content: &str,
     ) -> Result<(), sqlx::Error> {
-        let ref_key = if commit_ref.is_empty() { "" } else { commit_ref };
+        let ref_key = if commit_ref.is_empty() {
+            ""
+        } else {
+            commit_ref
+        };
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT OR REPLACE INTO source_cache (repo, path, commit_ref, content, fetched_at)
@@ -1727,33 +1764,31 @@ impl Database {
         snapshot: &CoverageSnapshot,
         project_name: Option<&str>,
     ) -> Result<RatchetResult, sqlx::Error> {
-        // Ensure project exists
-        if self.get_project(&snapshot.project_id).await?.is_none() {
-            if !self.allow_project_autocreate {
-                // Closed mode: a project must be created deliberately before
-                // it can receive coverage. Otherwise any caller who reaches
-                // ingest can mint rows for arbitrary project IDs — a typo in a
-                // CI config silently creates a second project rather than
-                // failing, and an open instance accumulates junk indefinitely.
-                return Err(sqlx::Error::Protocol(format!(
-                    "Project '{}' does not exist and OMNIVORE_ALLOW_PROJECT_AUTOCREATE is disabled",
-                    snapshot.project_id
-                )));
-            }
-            let input = CreateProject {
-                id: snapshot.project_id.clone(),
-                name: project_name
-                    .unwrap_or(&snapshot.project_id)
-                    .to_string(),
-                description: None,
-                github_repo: None,
-                source_root: None,
-                line_threshold: None,
-                branch_threshold: None,
-                line_warn_threshold: None,
-                branch_warn_threshold: None,
-            };
-            self.create_project(&input).await?;
+        // Ensure project exists atomically (concurrent CI matrix jobs uploading to a
+        // brand-new project at the same millisecond would otherwise race on INSERT).
+        if self.allow_project_autocreate {
+            let now = Utc::now().to_rfc3339();
+            let name = project_name.unwrap_or(&snapshot.project_id);
+            sqlx::query(
+                "INSERT OR IGNORE INTO projects (id, name, created_at, updated_at)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(&snapshot.project_id)
+            .bind(name)
+            .bind(&now)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
+        } else if self.get_project(&snapshot.project_id).await?.is_none() {
+            // Closed mode: a project must be created deliberately before
+            // it can receive coverage. Otherwise any caller who reaches
+            // ingest can mint rows for arbitrary project IDs — a typo in a
+            // CI config silently creates a second project rather than
+            // failing, and an open instance accumulates junk indefinitely.
+            return Err(sqlx::Error::Protocol(format!(
+                "Project '{}' does not exist and OMNIVORE_ALLOW_PROJECT_AUTOCREATE is disabled",
+                snapshot.project_id
+            )));
         }
 
         self.insert_snapshot(snapshot).await?;
@@ -1767,7 +1802,8 @@ impl Database {
                 let series_ratchet = self
                     .get_series_ratchet(&snapshot.project_id, &snapshot.target, &snapshot.source)
                     .await?;
-                let existing_series_ratchets = self.list_series_ratchets(&snapshot.project_id).await?;
+                let existing_series_ratchets =
+                    self.list_series_ratchets(&snapshot.project_id).await?;
 
                 let (effective_line_floor, effective_branch_floor) = match series_ratchet {
                     Some(sr) => (sr.line_floor, sr.branch_floor),
@@ -2080,6 +2116,360 @@ impl Database {
         Ok(())
     }
 
+    // -- PR Patch Coverage (for MCP & API inspection) --
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_pr_patch_coverage(
+        &self,
+        project_id: &str,
+        pr_number: u64,
+        target: &str,
+        source: &str,
+        commit_sha: Option<&str>,
+        branch: Option<&str>,
+        patch: &crate::github::PatchCoverage,
+    ) -> Result<(), sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        let uncovered_files_json =
+            serde_json::to_string(&patch.uncovered_files).unwrap_or_else(|_| "[]".to_string());
+        sqlx::query(
+            "INSERT INTO pr_patch_coverage
+                (project_id, pr_number, target, source, commit_sha, branch, lines_covered, lines_total, line_rate, uncovered_files_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(project_id, pr_number, target, source) DO UPDATE SET
+                commit_sha = excluded.commit_sha,
+                branch = excluded.branch,
+                lines_covered = excluded.lines_covered,
+                lines_total = excluded.lines_total,
+                line_rate = excluded.line_rate,
+                uncovered_files_json = excluded.uncovered_files_json,
+                updated_at = excluded.updated_at",
+        )
+        .bind(project_id)
+        .bind(pr_number as i64)
+        .bind(target)
+        .bind(source)
+        .bind(commit_sha)
+        .bind(branch)
+        .bind(patch.lines_covered as i64)
+        .bind(patch.lines_total as i64)
+        .bind(patch.line_rate)
+        .bind(uncovered_files_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Fetch persisted PR patch coverage records for a project, optionally
+    /// filtered by PR number, target, and/or source.
+    pub async fn get_pr_patch_coverage(
+        &self,
+        project_id: &str,
+        pr_number: Option<i64>,
+        target: Option<&str>,
+        source: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<crate::model::pr_patch::PrPatchRecord>, sqlx::Error> {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            i64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            f64,
+            String,
+            String,
+        )> = match pr_number {
+            Some(pr) => {
+                sqlx::query_as(
+                    "SELECT project_id, pr_number, target, source, commit_sha, branch,
+                            lines_covered, lines_total, line_rate, uncovered_files_json, updated_at
+                     FROM pr_patch_coverage
+                     WHERE project_id = ? AND pr_number = ?
+                     ORDER BY updated_at DESC
+                     LIMIT ?",
+                )
+                .bind(project_id)
+                .bind(pr)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as(
+                    "SELECT project_id, pr_number, target, source, commit_sha, branch,
+                            lines_covered, lines_total, line_rate, uncovered_files_json, updated_at
+                     FROM pr_patch_coverage
+                     WHERE project_id = ?
+                     ORDER BY updated_at DESC
+                     LIMIT ?",
+                )
+                .bind(project_id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+
+        let mut records = Vec::new();
+        for (
+            project_id,
+            pr_number,
+            row_target,
+            row_source,
+            commit_sha,
+            branch,
+            lines_covered,
+            lines_total,
+            line_rate,
+            uncovered_files_json,
+            updated_at,
+        ) in rows
+        {
+            if let Some(want_t) = target
+                && !want_t.eq_ignore_ascii_case(&row_target)
+            {
+                continue;
+            }
+            if let Some(want_s) = source
+                && !want_s.eq_ignore_ascii_case(&row_source)
+            {
+                continue;
+            }
+            let uncovered_files = serde_json::from_str(&uncovered_files_json).unwrap_or_default();
+            let updated_at = DateTime::parse_from_rfc3339(&updated_at)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            records.push(crate::model::pr_patch::PrPatchRecord {
+                project_id,
+                pr_number,
+                target: row_target,
+                source: row_source,
+                commit_sha,
+                branch,
+                lines_covered,
+                lines_total,
+                line_rate,
+                uncovered_files,
+                updated_at,
+            });
+        }
+        Ok(records)
+    }
+
+    // -- Webhooks --
+
+    pub async fn create_webhook(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+        url: &str,
+        format: &str,
+        secret: Option<&str>,
+        events: &str,
+    ) -> Result<crate::model::webhook::Webhook, sqlx::Error> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let stored_secret = secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::crypto::encrypt);
+        let has_secret = stored_secret.is_some();
+
+        sqlx::query(
+            "INSERT INTO webhooks (id, project_id, name, url, format, secret, events, enabled, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+        )
+        .bind(&id)
+        .bind(project_id)
+        .bind(name)
+        .bind(url)
+        .bind(format)
+        .bind(&stored_secret)
+        .bind(events)
+        .bind(now.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+
+        Ok(crate::model::webhook::Webhook {
+            id,
+            project_id: project_id.map(String::from),
+            name: name.to_string(),
+            url: url.to_string(),
+            format: format.to_string(),
+            secret: secret
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            has_secret,
+            events: events.to_string(),
+            enabled: true,
+            created_at: now,
+        })
+    }
+
+    pub async fn list_webhooks(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<crate::model::webhook::Webhook>, sqlx::Error> {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            String,
+        )> =
+            match project_id {
+                Some(pid) => sqlx::query_as(
+                    "SELECT id, project_id, name, url, format, secret, events, enabled, created_at
+                     FROM webhooks
+                     WHERE project_id = ?
+                     ORDER BY created_at DESC",
+                )
+                .bind(pid)
+                .fetch_all(&self.pool)
+                .await?,
+                None => sqlx::query_as(
+                    "SELECT id, project_id, name, url, format, secret, events, enabled, created_at
+                     FROM webhooks
+                     WHERE project_id IS NULL
+                     ORDER BY created_at DESC",
+                )
+                .fetch_all(&self.pool)
+                .await?,
+            };
+
+        Ok(rows.into_iter().map(Self::row_to_webhook).collect())
+    }
+
+    pub async fn list_active_webhooks_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<crate::model::webhook::Webhook>, sqlx::Error> {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            String,
+        )> = sqlx::query_as(
+            "SELECT id, project_id, name, url, format, secret, events, enabled, created_at
+             FROM webhooks
+             WHERE enabled = 1 AND (project_id IS NULL OR project_id = ?)
+             ORDER BY created_at ASC",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(Self::row_to_webhook).collect())
+    }
+
+    pub async fn get_webhook(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::model::webhook::Webhook>, sqlx::Error> {
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            String,
+        )> = sqlx::query_as(
+            "SELECT id, project_id, name, url, format, secret, events, enabled, created_at
+             FROM webhooks
+             WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(Self::row_to_webhook))
+    }
+
+    pub async fn delete_webhook(
+        &self,
+        id: &str,
+        project_id: Option<&str>,
+    ) -> Result<bool, sqlx::Error> {
+        let res = match project_id {
+            Some(pid) => {
+                sqlx::query("DELETE FROM webhooks WHERE id = ? AND project_id = ?")
+                    .bind(id)
+                    .bind(pid)
+                    .execute(&self.pool)
+                    .await?
+            }
+            None => {
+                sqlx::query("DELETE FROM webhooks WHERE id = ? AND project_id IS NULL")
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await?
+            }
+        };
+        Ok(res.rows_affected() > 0)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn row_to_webhook(
+        row: (
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            String,
+        ),
+    ) -> crate::model::webhook::Webhook {
+        let (id, project_id, name, url, format, stored_secret, events, enabled, created_at) = row;
+        let has_secret = stored_secret.as_deref().is_some_and(|s| !s.is_empty());
+        let secret = stored_secret.and_then(|s| match crate::crypto::decrypt(&s) {
+            Ok(plain) => Some(plain),
+            Err(e) => {
+                tracing::warn!(webhook_id = %id, error = %e, "Could not decrypt webhook secret");
+                None
+            }
+        });
+        let created_at = DateTime::parse_from_rfc3339(&created_at)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        crate::model::webhook::Webhook {
+            id,
+            project_id,
+            name,
+            url,
+            format,
+            secret,
+            has_secret,
+            events,
+            enabled: enabled != 0,
+            created_at,
+        }
+    }
+
     /// Reclaim freed pages and checkpoint the WAL without blocking readers.
     pub async fn reclaim_space(&self) -> Result<(), sqlx::Error> {
         sqlx::query("PRAGMA incremental_vacuum(200)")
@@ -2127,7 +2517,10 @@ pub struct RatchetPolicy {
 
 impl Default for RatchetPolicy {
     fn default() -> Self {
-        Self { branches: vec!["main".into(), "master".into()], require_branch: false }
+        Self {
+            branches: vec!["main".into(), "master".into()],
+            require_branch: false,
+        }
     }
 }
 
@@ -2193,7 +2586,10 @@ mod tests {
 
     #[test]
     fn ratchet_policy_can_require_a_branch_and_name_its_own() {
-        let policy = RatchetPolicy { branches: vec!["release".into()], require_branch: true };
+        let policy = RatchetPolicy {
+            branches: vec!["release".into()],
+            require_branch: true,
+        };
         assert!(policy.allows(Some("release")));
         assert!(!policy.allows(Some("main")));
         assert!(!policy.allows(None));
@@ -2201,11 +2597,15 @@ mod tests {
 
     #[test]
     fn index_detection_covers_every_create_index_form() {
-        assert!(Database::is_create_index("CREATE INDEX IF NOT EXISTS i ON t(c)"));
+        assert!(Database::is_create_index(
+            "CREATE INDEX IF NOT EXISTS i ON t(c)"
+        ));
         assert!(Database::is_create_index("create unique index i ON t(c)"));
         assert!(Database::is_create_index("CREATE\n    INDEX i ON t(c)"));
         assert!(Database::is_create_index("CREATE  UNIQUE\tINDEX i ON t(c)"));
-        assert!(!Database::is_create_index("CREATE TABLE IF NOT EXISTS t (c TEXT)"));
+        assert!(!Database::is_create_index(
+            "CREATE TABLE IF NOT EXISTS t (c TEXT)"
+        ));
         assert!(!Database::is_create_index("CREATE UNIQUE"));
         assert!(!Database::is_create_index("INSERT INTO t VALUES (1)"));
     }

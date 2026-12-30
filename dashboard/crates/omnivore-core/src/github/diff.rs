@@ -5,10 +5,11 @@
 //! gates report coverage specifically on the lines changed by the pull request.
 
 use crate::model::coverage::FileCoverage;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 
 /// Coverage computed strictly over executable lines added or modified in a PR.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PatchCoverage {
     pub lines_covered: usize,
     pub lines_total: usize,
@@ -17,7 +18,7 @@ pub struct PatchCoverage {
 }
 
 /// Per-file breakdown of uncovered changed lines in a PR.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PatchFileUncovered {
     pub path: String,
     pub uncovered_lines: Vec<i32>,
@@ -95,7 +96,8 @@ pub fn compute_patch_coverage(
         if changed_lines.is_empty() {
             continue;
         }
-        let Some(cov_file) = match_coverage_file(repo_path, coverage_files, normalized_root.as_deref())
+        let Some(cov_file) =
+            match_coverage_file(repo_path, coverage_files, normalized_root.as_deref())
         else {
             continue;
         };
@@ -183,10 +185,10 @@ fn match_coverage_file<'a>(
         if norm_cov == norm_repo {
             return Some(f);
         }
-        if let Some(ref stripped) = stripped_repo {
-            if norm_cov == *stripped {
-                return Some(f);
-            }
+        if let Some(ref stripped) = stripped_repo
+            && norm_cov == *stripped
+        {
+            return Some(f);
         }
     }
 
@@ -268,7 +270,10 @@ mod tests {
     fn computes_patch_coverage_with_source_root_and_suffix_matching() {
         let changed = vec![
             ("services/api/src/calc.rs".to_string(), vec![10, 11, 12, 13]),
-            ("app/src/main/kotlin/com/acme/Foo.kt".to_string(), vec![5, 6]),
+            (
+                "app/src/main/kotlin/com/acme/Foo.kt".to_string(),
+                vec![5, 6],
+            ),
             ("README.md".to_string(), vec![1, 2]),
         ];
 
@@ -278,9 +283,18 @@ mod tests {
                 line_rate: 0.75,
                 branch_rate: 0.0,
                 lines: vec![
-                    LineCoverage { line_number: 10, hit_count: 2 },
-                    LineCoverage { line_number: 11, hit_count: 0 },
-                    LineCoverage { line_number: 12, hit_count: 0 },
+                    LineCoverage {
+                        line_number: 10,
+                        hit_count: 2,
+                    },
+                    LineCoverage {
+                        line_number: 11,
+                        hit_count: 0,
+                    },
+                    LineCoverage {
+                        line_number: 12,
+                        hit_count: 0,
+                    },
                     // line 13 intentionally absent (non-executable comment/brace)
                 ],
                 branches_covered: 0,
@@ -292,8 +306,14 @@ mod tests {
                 line_rate: 1.0,
                 branch_rate: 0.0,
                 lines: vec![
-                    LineCoverage { line_number: 5, hit_count: 1 },
-                    LineCoverage { line_number: 6, hit_count: 1 },
+                    LineCoverage {
+                        line_number: 5,
+                        hit_count: 1,
+                    },
+                    LineCoverage {
+                        line_number: 6,
+                        hit_count: 1,
+                    },
                 ],
                 branches_covered: 0,
                 branches_total: 0,
@@ -317,7 +337,10 @@ mod tests {
             path: "src/lib.rs".into(),
             line_rate: 1.0,
             branch_rate: 0.0,
-            lines: vec![LineCoverage { line_number: 1, hit_count: 1 }],
+            lines: vec![LineCoverage {
+                line_number: 1,
+                hit_count: 1,
+            }],
             branches_covered: 0,
             branches_total: 0,
             source_content: None,

@@ -40,10 +40,10 @@ pub const FIELD_NAME: &str = "csrf_token";
 pub fn issue(jar: CookieJar) -> (CookieJar, String) {
     // Reuse an existing valid token so multiple forms on a page, and multiple
     // tabs, all agree.
-    if let Some(existing) = jar.get(COOKIE_NAME).map(|c| c.value().to_string()) {
-        if verify_signature(&existing) {
-            return (jar, existing);
-        }
+    if let Some(existing) = jar.get(COOKIE_NAME).map(|c| c.value().to_string())
+        && verify_signature(&existing)
+    {
+        return (jar, existing);
     }
 
     let token = mint();
@@ -145,7 +145,9 @@ mod tests {
     #[test]
     fn a_forged_token_does_not_verify() {
         // An attacker who can guess the random half still cannot sign it.
-        assert!(!verify_signature("deadbeef.0000000000000000000000000000000"));
+        assert!(!verify_signature(
+            "deadbeef.0000000000000000000000000000000"
+        ));
         assert!(!verify_signature("no-separator"));
         assert!(!verify_signature(""));
     }

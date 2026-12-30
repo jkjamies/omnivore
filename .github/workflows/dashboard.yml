@@ -44,18 +44,11 @@ jobs:
       - name: Create build database
         run: sqlite3 ci.db < crates/omnivore-core/schema.sql
 
-      # Advisory for now: the tree predates any rustfmt/clippy gate, so
-      # enforcing them here would fail on ~180 pre-existing diffs unrelated to
-      # whatever a PR actually changed. Run `cargo fmt --all` once, then flip
-      # both of these to hard failures (drop `continue-on-error`, add
-      # `-D warnings` to clippy).
-      - name: Check formatting (advisory)
+      - name: Check formatting
         run: cargo fmt --all --check
-        continue-on-error: true
 
-      - name: Clippy (advisory)
-        run: cargo clippy --all-targets
-        continue-on-error: true
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       # This one gates.
       - name: Test
@@ -75,6 +68,7 @@ jobs:
           for i in $(seq 1 30); do
             if curl -fsS http://localhost:3000/api/v1/health; then
               echo "dashboard is up"
+              docker exec omnivore-ci omnivore-dashboard healthcheck
               exit 0
             fi
             sleep 1

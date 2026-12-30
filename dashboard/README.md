@@ -356,16 +356,32 @@ RUST_LOG=debug DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo run
 
 If building from a clean state, create the database first by running the server once (it auto-creates tables), or use the `sqlite3` CLI to create the schema manually.
 
-## Feature Tiers
+## Read-Only MCP Server (`/mcp`)
 
-Omnivore uses a freemium open-core model. All current dashboard features are available in the free Community tier. See [features.md](../docs/features.md) for the full breakdown.
+The dashboard serves a stateless, read-only Streamable HTTP MCP endpoint at `POST /mcp` (authenticated with `Authorization: Bearer <key>` or `X-API-Key` when API keys or `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` are active). Exposed tools:
 
-| Tier | Includes |
-|---|---|
-| **Community (Free)** | All coverage formats, trends, file tree, hotspots, badges, thresholds, export, tags, pinning, activity log, health dashboard, dark/light theme, GitHub OAuth login, project permissions, per-user source fetching |
-| **Pro** | PR comments, per-project thresholds, two-snapshot export, API keys, admin role separation, status checks, coverage gates, notifications, diff coverage, AI prompts |
-| **Enterprise** | SSO/SAML, audit logs, per-project retention, inline AI, PR-level AI review, Postgres HA, priority support |
+- `list_projects`
+- `get_project_summary`
+- `get_uncovered_hotspots`
+- `get_file_uncovered_lines`
+- `get_pr_patch_gaps`
+
+Plain-Markdown hotspots are also available at `GET /api/v1/projects/{project_id}/hotspots.md`.
+
+## Webhooks
+
+Configure global or project-scoped Slack, Discord, or generic JSON webhooks from `/settings` or `/projects/{project_id}/settings` (or via `GET/POST /api/v1/webhooks` and `DELETE /api/v1/webhooks/{id}`). Supported events: `gate_failed`, `ratchet_violated`, `coverage_drop`, `all`. Optional secrets sign payloads with `X-Omnivore-Signature-256: sha256=<hex>`.
+
+Private/loopback webhook destinations are blocked by default; set `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS=true` to allow internal LAN URLs.
+
+## Single-Binary CLI
+
+```sh
+omnivore-dashboard [serve]         # Start the dashboard & MCP server (default)
+omnivore-dashboard upload --help   # Upload coverage from any CI or local shell
+omnivore-dashboard healthcheck     # Probe /api/v1/health (used by Docker HEALTHCHECK)
+```
 
 ## License
 
-Apache-2.0
+Copyright (c) 2026 jkjamies. Licensed under `AGPL-3.0-only` — see [LICENSE](../LICENSE) and [NOTICE](../NOTICE).

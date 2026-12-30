@@ -1,11 +1,12 @@
+pub mod cli;
 pub mod maintenance;
 pub mod routes;
 
 pub use routes::auth::OAuthConfig;
 pub use routes::health::init_uptime;
 
-use axum::http::{header, HeaderName, HeaderValue, Method};
-use axum::{routing, Router};
+use axum::http::{HeaderName, HeaderValue, Method, header};
+use axum::{Router, routing};
 use omnivore_core::storage::Database;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
@@ -63,7 +64,7 @@ fn cors_layer() -> CorsLayer {
 
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
-        .allow_methods([Method::GET, Method::POST, Method::PATCH])
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
         // The write API authenticates with X-API-Key and may forward a caller's
         // X-GitHub-Token; without them a cross-origin preflight is refused.
         .allow_headers([
@@ -91,6 +92,18 @@ pub fn build_router(db: Database) -> Router {
         .route(
             "/settings/api-keys/{key_id}/delete",
             routing::post(routes::settings::delete_global_api_key),
+        )
+        .route(
+            "/settings/webhooks",
+            routing::post(routes::webhooks::create_global_webhook),
+        )
+        .route(
+            "/settings/webhooks/{webhook_id}/delete",
+            routing::post(routes::webhooks::delete_global_webhook),
+        )
+        .route(
+            "/settings/webhooks/{webhook_id}/test",
+            routing::post(routes::webhooks::test_global_webhook),
         )
         .layer(axum::middleware::from_fn_with_state(
             db.clone(),
@@ -135,6 +148,18 @@ pub fn build_router(db: Database) -> Router {
             "/projects/{project_id}/api-keys/{key_id}/delete",
             routing::post(routes::settings::delete_project_api_key),
         )
+        .route(
+            "/projects/{project_id}/webhooks",
+            routing::post(routes::webhooks::create_project_webhook),
+        )
+        .route(
+            "/projects/{project_id}/webhooks/{webhook_id}/delete",
+            routing::post(routes::webhooks::delete_project_webhook),
+        )
+        .route(
+            "/projects/{project_id}/webhooks/{webhook_id}/test",
+            routing::post(routes::webhooks::test_project_webhook),
+        )
         .layer(axum::middleware::from_fn_with_state(
             db.clone(),
             routes::auth::require_project_write_middleware,
@@ -173,6 +198,10 @@ pub fn build_router(db: Database) -> Router {
             "/api/v1/projects",
             routing::get(routes::projects::list_projects),
         )
+        .route(
+            "/api/v1/projects/{project_id}/hotspots.md",
+            routing::get(routes::mcp::hotspots_markdown),
+        )
         // API: Coverage queries
         .route(
             "/api/v1/coverage/{project_id}/latest",
@@ -196,10 +225,7 @@ pub fn build_router(db: Database) -> Router {
             routing::get(routes::embed::trend_embed),
         )
         // Badge
-        .route(
-            "/badge/{project_id}",
-            routing::get(routes::badge::badge),
-        )
+        .route("/badge/{project_id}", routing::get(routes::badge::badge))
         .layer(axum::middleware::from_fn_with_state(
             db.clone(),
             routes::auth::require_login_to_view_middleware,
@@ -209,8 +235,8 @@ pub fn build_router(db: Database) -> Router {
     //
     // Health checks must answer for a load balancer regardless of auth, the
     // auth endpoints are how a user gets a session in the first place, and the
-    // write API authenticates with an API key rather than a session — putting
-    // any of them behind the read gate would deadlock the instance.
+    // machine endpoints (/mcp, ingest, webhooks API) authenticate with an API
+    // key rather than a browser session.
     let mut app = Router::new()
         .merge(admin_routes)
         .merge(project_settings_routes)
@@ -222,6 +248,19 @@ pub fn build_router(db: Database) -> Router {
         // returns openly, so gating it would protect nothing and could break a
         // health check pointed at it.
         .route("/health", routing::get(routes::pages::health_page))
+        .route(
+            "/mcp",
+            routing::post(routes::mcp::mcp_post).get(routes::mcp::mcp_get),
+        )
+        .route(
+            "/api/v1/webhooks",
+            routing::get(routes::webhooks::api_list_webhooks)
+                .post(routes::webhooks::api_create_webhook),
+        )
+        .route(
+            "/api/v1/webhooks/{webhook_id}",
+            routing::delete(routes::webhooks::api_delete_webhook),
+        )
         .route(
             "/api/v1/projects",
             routing::post(routes::projects::create_project),
@@ -275,17 +314,16 @@ pub fn build_router(db: Database) -> Router {
             .route("/auth/login", routing::get(routes::auth::login))
             .with_state(oauth_config.clone())
             // `state` is verified against a cookie set by /auth/login
-            .route(
-                "/auth/callback",
-                routing::get(routes::auth::callback),
-            )
+            .route("/auth/callback", routing::get(routes::auth::callback))
             .with_state((db, oauth_config));
 
         app = app.merge(auth_routes);
 
         tracing::info!("GitHub OAuth enabled");
     } else {
-        tracing::info!("GitHub OAuth not configured (GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET not set)");
+        tracing::info!(
+            "GitHub OAuth not configured (GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET not set)"
+        );
     }
 
     app
@@ -319,7 +357,9 @@ pub async fn log_security_posture(db: &Database) {
     }
 
     match (require_key, key_count) {
-        (true, _) => tracing::info!("Write access: API key required (OMNIVORE_REQUIRE_API_KEY=true)"),
+        (true, _) => {
+            tracing::info!("Write access: API key required (OMNIVORE_REQUIRE_API_KEY=true)")
+        }
         (false, true) => tracing::info!("Write access: API key required (keys exist)"),
         (false, false) => tracing::warn!(
             "Write access: OPEN — no API keys exist, so anyone can upload coverage and create \
