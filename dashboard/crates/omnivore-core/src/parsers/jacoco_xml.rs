@@ -203,7 +203,6 @@ pub fn parse(
     let mut report_out = OmnivoreReport {
         version: "0.1.0".into(),
         format: "jacoco-xml".into(),
-        dependencies: None,
         project: ProjectInfo {
             id: project_id,
             name: project_name,

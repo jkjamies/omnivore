@@ -4,32 +4,33 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Omnivore — self-hosted polyglot code coverage dashboard (Rust + Axum + Askama + SQLite). Ingests Kover XML, JaCoCo XML, llvm-cov JSON, Go coverprofile, Python coverage.py JSON, lcov, and Omnivore JSON formats.
+Omnivore — self-hosted, single-binary polyglot code coverage dashboard, CLI uploader, and read-only MCP server (Rust + Axum + Askama + SQLite). Ingests Kover XML, JaCoCo XML, Cobertura XML, llvm-cov JSON, Go coverprofile, Python coverage.py JSON, lcov, and Omnivore JSON formats.
 
 ## Architecture
 
 ```
-dashboard/                       REST API + HTMX frontend (Rust workspace, Axum + Askama + SQLite)
+dashboard/                       Single-binary Rust workspace (Axum + Askama + SQLite + /mcp + CLI)
+docker-compose.yml               Self-hosted Docker Compose setup
 test-rigs/
   kmp-test-rig/                  Multi-module Kotlin/JVM sample (Kover XML → dashboard)
   android-test-rig/              Multi-module Android sample (JaCoCo XML → dashboard)
   rust-test-rig/                 Rust workspace sample (native llvm-cov JSON → dashboard)
   go-test-rig/                   Go module sample (native coverprofile & lcov → dashboard)
   python-test-rig/               Python package sample (native coverage.py JSON → dashboard)
-.github/workflows/               CI workflows (dashboard.yml, coverage.yml, android.yml, secrets-check.yml)
+.github/workflows/               CI workflows (dashboard.yml, release.yml, coverage.yml, android.yml, secrets-check.yml)
 .github/actions/upload-coverage/ Reusable GitHub Action for uploading coverage reports
 ```
 
 Each sub-project has its own `CLAUDE.md` with detailed architecture, build commands, and conventions. See those for component-specific guidance.
 
-**Data flow:** Project runs tests with its ecosystem coverage tool (Kover, JaCoCo, cargo-llvm-cov, Go coverprofile, coverage.py, lcov) → uploads report to `POST /api/v1/ingest/coverage` → dashboard normalizes and stores snapshot in SQLite → HTMX frontend displays trends, hotspots, file trees, and posts PR comments.
+**Data flow:** Project runs tests with its ecosystem coverage tool (Kover, JaCoCo, Cobertura, cargo-llvm-cov, Go coverprofile, coverage.py, lcov) → uploads report via `omnivore-dashboard upload`, GitHub Action, or `POST /api/v1/ingest/coverage` → dashboard normalizes and stores snapshot in SQLite → HTMX frontend displays trends, hotspots, file trees, posts PR comments/status checks, dispatches webhooks, and serves read-only `/mcp` queries.
 
 ## Quick Reference
 
 ### Build Everything
 
 ```sh
-# Dashboard (Rust 2024 edition)
+# Dashboard (Rust 2024 edition, MSRV 1.94)
 # sqlx checks every query at COMPILE time against a real database, so the
 # tables must exist before `cargo build` — create them from the shared schema.
 # Do not try to "run the server once" first; it cannot be built without this.
@@ -53,21 +54,23 @@ cd test-rigs/go-test-rig && go test -coverprofile=coverage.out ./...
 cd test-rigs/python-test-rig && python3 -m coverage run -m pytest tests/ && python3 -m coverage json
 ```
 
-### Run Tests
+### Run Tests & Lint
 
 ```sh
-# Dashboard — all tests (needs the schema applied, as above)
-cd dashboard && DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo test
+# Dashboard — fmt, clippy, and all tests (needs the schema applied, as above)
+cd dashboard && cargo fmt --all --check
+cd dashboard && DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo clippy --all-targets -- -D warnings
+cd dashboard && DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo test --all-targets
 
 # Dashboard — single test
-cd dashboard && DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo test test_ingest_omnivore_format
+cd dashboard && DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo test ingest_omnivore_json
 ```
 
 ### Run Dashboard Locally
 
 ```sh
 cd dashboard && DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo run
-# Starts on http://localhost:3000
+# Starts on http://localhost:3000 (MCP at http://localhost:3000/mcp)
 ```
 
 ### End-to-End Flow (test-rig → dashboard)
@@ -105,23 +108,22 @@ curl -X POST "http://localhost:3000/api/v1/ingest/coverage?format=python&project
 ## Conventions
 
 - Project name: **Omnivore** (everywhere)
-- License: **Apache-2.0**
+- License: **AGPL-3.0-only**
 - Version: `0.1.0` (dashboard)
-- Coverage targets: `JVM_UNIT`, `ANDROID_INSTRUMENTED`, `IOS_UNIT`, `KOTLIN_NATIVE`, `COMPOSITE`, `RUST_LLVM_COV`, `GO_COVER`, `PYTHON_COVERAGE`, `LCOV`
-- **Target vs. source:** `target` is *where* code ran, `source` is *which tool* measured it (`kover`, `jacoco`, `llvm-cov`, `go`, `python-coverage`, `lcov`, …). The `(target, source)` pair is the "series" the dashboard trends, prunes, and reports on — never treat "the project's latest snapshot" as meaningful when several series exist.
+- Well-known coverage targets: `JVM_UNIT`, `ANDROID_INSTRUMENTED`, `IOS_UNIT`, `KOTLIN_NATIVE`, `COMPOSITE`, `RUST_LLVM_COV`, `GO_COVER`, `PYTHON_COVERAGE`, `LCOV`, `COBERTURA` (custom target/flag labels are also accepted)
+- **Target vs. source:** `target` is *where* code ran, `source` is *which tool* measured it (`kover`, `jacoco`, `cobertura`, `llvm-cov`, `go`, `python-coverage`, `lcov`, …). The `(target, source)` pair is the "series" the dashboard trends, prunes, and reports on — never treat "the project's latest snapshot" as meaningful when several series exist.
 
 ## CI/CD
 
-- **`dashboard.yml`** — dashboard changes: build, test, `docker build`, and a health smoke test
+- **`dashboard.yml`** — dashboard changes: hard `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`, `docker build`, and container healthcheck smoke test
+- **`release.yml`** — version tags (`v*`): multi-arch GHCR image (`linux/amd64`, `linux/arm64`) and Linux/macOS binary release tarballs with `SHA256SUMS`
 - **`coverage.yml`** — push to `main` + PRs: build `kmp-test-rig`, generate Kover XML, upload to dashboard
 - **`android.yml`** — `android-test-rig` changes: runs unit tests and verifies JaCoCo XML report generation across all modules
 - **`secrets-check.yml`** — fails CI if any `omni_...` API key is committed to a tracked file
 
-`dashboard.yml` runs `cargo fmt`/`clippy` as advisory (`continue-on-error`) because the tree predates any such gate; `cargo test` and the Docker build gate. Run `cargo fmt --all` once, then make both hard failures.
+## Security Invariants
 
-## Reviewing this codebase
-
-`docs/CODEBASE-REVIEW.md` is the standing record of known defects, why they mattered, and what was done about them. Read it before changing coverage computation or authorization.
-
-Key invariant to keep in mind:
-- **Both access controls default to open.** GitHub OAuth gates reading, API keys gate writing, and they are independent. The server logs its effective posture at startup.
+See [SECURITY.md](SECURITY.md) and [dashboard/README.md](dashboard/README.md#security-model) for the full security model. Key invariants:
+- **Both access controls default to open.** GitHub OAuth gates reading (and `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` closes anonymous reads + `/mcp`), API keys gate writing and `/mcp`, and they are independent. The server logs its effective posture at startup.
+- **Line numbers are bounded at ingest** (`MAX_LINE_NUMBER = 2_000_000`) inside `CoverageSnapshot::from_report`.
+- **Outbound webhooks enforce a DNS-pinned SSRF guard** blocking loopback, private, link-local, CGNAT, and IPv4-mapped IPv6 addresses unless `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS=true`.

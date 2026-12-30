@@ -20,20 +20,20 @@ project_name=My+App&\
 commit_sha=$(git rev-parse HEAD)&\
 branch=$(git branch --show-current)" \
   -H "Content-Type: application/json" \
-  -d @coverage.json
+  --data-binary @coverage.json
 ```
 
 ### Required Parameters
 
 | Parameter | Description |
 |---|---|
-| `format` | Must be `llvm-cov` (also accepts `llvm_cov` or `llvmcov`) |
 | `project_id` | Unique project identifier |
 
 ### Optional Parameters
 
 | Parameter | Default | Description |
 |---|---|---|
+| `format` | *(auto-detected)* | `llvm-cov` (also accepts `llvm_cov` or `llvmcov`) |
 | `project_name` | `"llvm-cov import"` | Display name on the dashboard |
 | `commit_sha` | — | Git commit SHA |
 | `branch` | — | Git branch name |
@@ -63,7 +63,7 @@ project_name=My+Rust+App&\
 commit_sha=$(git rev-parse HEAD)&\
 branch=$(git branch --show-current)" \
   -H "Content-Type: application/json" \
-  -d @coverage.json
+  --data-binary @coverage.json
 ```
 
 ### One-Liner for CI
@@ -72,7 +72,7 @@ branch=$(git branch --show-current)" \
 cargo llvm-cov --json | curl -s -X POST \
   "http://localhost:3000/api/v1/ingest/coverage?format=llvm-cov&project_id=my-app" \
   -H "Content-Type: application/json" \
-  -d @-
+  --data-binary @-
 ```
 
 ## Swift / Xcode Example
@@ -108,7 +108,7 @@ format=llvm-cov&\
 project_id=my-ios-app&\
 project_name=My+iOS+App" \
   -H "Content-Type: application/json" \
-  -d @coverage.json
+  --data-binary @coverage.json
 ```
 
 ## Expected JSON Format

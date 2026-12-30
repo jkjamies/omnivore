@@ -228,7 +228,6 @@ pub fn parse(
             branches_total: total_branches,
         },
         files,
-        dependencies: None,
     };
 
     let snapshot = CoverageSnapshot::from_report(&mut report, Some(source::COBERTURA));

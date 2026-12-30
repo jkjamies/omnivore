@@ -25,8 +25,6 @@ All configuration is via environment variables:
 | `RUST_LOG` | `info` | Log level (tracing filter) |
 | `GITHUB_TOKEN` | — | GitHub token for PR comments and fallback source fetching |
 | `OMNIVORE_DASHBOARD_URL` | — | Public URL for "View report" links in PR comments & webhooks |
-| `OMNIVORE_RETENTION_FULL` | `30` | Full snapshots to keep per project+target |
-| `OMNIVORE_RETENTION_SUMMARY` | `60` | Summary-only snapshots to keep beyond full |
 | `GITHUB_CLIENT_ID` | — | GitHub OAuth App client ID (enables login) |
 | `GITHUB_CLIENT_SECRET` | — | GitHub OAuth App client secret |
 | `OMNIVORE_GITHUB_SCOPES` | `read:user,read:org` | OAuth scopes requested at login. Add `repo` only if you need the source view for private repositories |
@@ -39,11 +37,13 @@ All configuration is via environment variables:
 | `OMNIVORE_RATCHET_BRANCHES` | `main,master` | Branches whose snapshots may raise a project's ratchet floor |
 | `OMNIVORE_RATCHET_REQUIRE_BRANCH` | `false` | When `true`, uploads with no branch never raise a project's ratchet floor |
 | `OMNIVORE_SECRET_KEY` | — | Encrypts session GitHub tokens and webhook secrets at rest, and signs CSRF tokens so they survive a restart |
-| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require a login to browse coverage (and API key or session for `/mcp` and `hotspots.md`) |
+| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require login to browse coverage, an API key for `/mcp`, and an API key or browser session for `hotspots.md` |
 | `OMNIVORE_ALLOW_PROJECT_AUTOCREATE` | `true` | Let ingest create a project it has not seen before |
 | `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS` | `false` | Allow private/LAN HTTP webhook destinations (blocked by default as an SSRF guard) |
 | `OMNIVORE_INGEST_RATE_LIMIT` | `60` | Ingest requests per minute per client (0 disables) |
 | `OMNIVORE_STATIC_DIR` | *(auto)* | Path to static assets directory (auto-detected beside binary, `./static`, or compile-time path) |
+
+Snapshot retention limits (default: 30 full / 60 summary per `(project, target, source)` series) are configured via the `/settings` UI and persisted in SQLite.
 
 ## Security model
 
@@ -66,7 +66,7 @@ Once OAuth is on:
   and caches the result.
 - By default coverage *numbers* remain readable without logging in; set
   `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` to require login for browsing coverage
-  pages and API key (or session) for `/mcp` and `hotspots.md`.
+  pages, an API key for `/mcp`, and an API key or browser session for `hotspots.md`.
 
 **Write access (uploads) — API keys.** For backwards compatibility, ingest and
 the project write API are open while no API key exists in the database. Create
@@ -123,7 +123,7 @@ Universal ingestion endpoint. Accepts omnivore JSON, lcov, llvm-cov, Go coverpro
 ```sh
 curl -X POST http://localhost:3000/api/v1/ingest/coverage \
   -H "Content-Type: application/json" \
-  -d @omnivore-report.json
+  --data-binary @omnivore-report.json
 ```
 
 **Go coverprofile**:
@@ -131,7 +131,7 @@ curl -X POST http://localhost:3000/api/v1/ingest/coverage \
 curl -X POST "http://localhost:3000/api/v1/ingest/coverage?\
 format=go&project_id=my-app&project_name=My+App&\
 commit_sha=abc123&branch=main" \
-  -d @coverage.out
+  --data-binary @coverage.out
 ```
 
 **Python coverage.py**:
@@ -139,15 +139,15 @@ commit_sha=abc123&branch=main" \
 curl -X POST "http://localhost:3000/api/v1/ingest/coverage?\
 format=python&project_id=my-app&project_name=My+App&\
 commit_sha=abc123&branch=main" \
-  -d @coverage.json
+  --data-binary @coverage.json
 ```
 
-**lcov** (C/C++):
+**lcov** (C/C++, JS/TS):
 ```sh
 curl -X POST "http://localhost:3000/api/v1/ingest/coverage?\
 format=lcov&project_id=my-app&project_name=My+App&\
 commit_sha=abc123&branch=main" \
-  -d @coverage.lcov
+  --data-binary @coverage.lcov
 ```
 
 **llvm-cov** (Rust, Swift):
@@ -155,7 +155,7 @@ commit_sha=abc123&branch=main" \
 curl -X POST "http://localhost:3000/api/v1/ingest/coverage?\
 format=llvm-cov&project_id=my-app&project_name=My+App&\
 commit_sha=abc123&branch=main" \
-  -d @llvm-cov-export.json
+  --data-binary @llvm-cov-export.json
 ```
 
 **Kover / JaCoCo XML** (Kotlin, Android, JVM — from `./gradlew koverXmlReport` or a JaCoCo `report.xml`):
@@ -206,10 +206,12 @@ and renders "unknown" instead of guessing.
 | `GET` | `/api/v1/projects` | List all projects |
 | `POST` | `/api/v1/projects` | Create a project |
 | `PATCH` | `/api/v1/projects/{project_id}` | Update project settings |
+| `GET` | `/api/v1/projects/{project_id}/hotspots.md` | Plain-Markdown uncovered hotspots report |
 | `GET` | `/api/v1/coverage/{project_id}/latest` | Latest snapshot for one series |
 | `GET` | `/api/v1/coverage/{project_id}/trend?limit=30` | Trend data for one series |
 | `GET` | `/api/v1/coverage/{project_id}/series` | List the `(target, source)` series a project has |
-| `GET` | `/api/v1/coverage/{project_id}/dependencies` | Dependency graph |
+| `GET/POST` | `/api/v1/webhooks` | List or create webhooks (`DELETE /api/v1/webhooks/{id}`) |
+| `POST` | `/mcp` | Read-only Streamable HTTP MCP JSON-RPC endpoint |
 | `GET` | `/api/v1/health` | Health check |
 
 ### Web Pages
@@ -219,9 +221,8 @@ and renders "unknown" instead of guessing.
 | `/` | Project list with sparklines, pinning, tags, activity log |
 | `/projects/{id}` | Coverage stats, trend chart, hotspots, file tree, activity log |
 | `/projects/{id}/files/{path}` | Source code with line-level coverage annotations |
-| `/projects/{id}/settings` | GitHub repo, source root, thresholds, tags |
-| `/projects/{id}/dependencies` | D3.js dependency graph visualization |
-| `/settings` | Global thresholds, retention policy, API keys (admin-only when OAuth enabled) |
+| `/projects/{id}/settings` | GitHub repo, source root, thresholds, ratchet, tags, API keys, webhooks |
+| `/settings` | Global thresholds, retention policy, API keys, webhooks (admin-only when OAuth enabled) |
 | `/health` | System health (uptime, DB size, snapshots, last ingest) |
 | `/badge/{project_id}` | Shields.io-style SVG coverage badge |
 | `/embed/{project_id}/trend` | Embeddable SVG trend chart |
@@ -250,7 +251,7 @@ The dashboard can post coverage summaries as comments on GitHub pull requests. C
 
 ### GitHub Token
 
-The token needs `pull_requests:write` permission. Provide it either:
+The token needs `pull-requests: write` permission for PR comments (and `statuses: write` for commit status merge gates). Provide it either:
 - **Per-request** via `X-GitHub-Token` header (recommended for CI — use `${{ secrets.GITHUB_TOKEN }}`)
 - **Server-wide** via `GITHUB_TOKEN` environment variable
 

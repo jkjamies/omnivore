@@ -36,7 +36,7 @@ pub mod source {
 /// anything downstream struggles.
 pub const MAX_LINE_NUMBER: i32 = 2_000_000;
 
-/// Omnivore report format — matches the JSON schema from the Kotlin plugin.
+/// Omnivore native JSON report format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmnivoreReport {
     pub version: String,
@@ -44,8 +44,6 @@ pub struct OmnivoreReport {
     pub project: ProjectInfo,
     pub coverage: CoverageSummary,
     pub files: Vec<FileCoverage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dependencies: Option<DependencyGraph>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,43 +227,6 @@ impl OmnivoreReport {
     }
 }
 
-// -- Dependency Graph --
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DependencyGraph {
-    pub modules: Vec<ModuleNode>,
-    pub edges: Vec<ModuleEdge>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModuleNode {
-    pub id: String,
-    pub name: String,
-    #[serde(rename = "type")]
-    pub module_type: ModuleType,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ModuleType {
-    Internal,
-    External,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModuleEdge {
-    pub from: String,
-    pub to: String,
-    pub configuration: String,
-}
-
 /// Stored coverage snapshot — what we persist in the database.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoverageSnapshot {
@@ -286,11 +247,9 @@ pub struct CoverageSnapshot {
     pub created_at: DateTime<Utc>,
     /// Full file-level coverage stored as JSON blob
     pub files_json: Option<String>,
-    /// Dependency graph stored as JSON blob
-    pub dependencies_json: Option<String>,
 }
 
-/// Lightweight snapshot metadata without `files_json` or `dependencies_json`.
+/// Lightweight snapshot metadata without `files_json`.
 ///
 /// Used by list, trend, badge, and embed paths so they never read or parse
 /// multi-megabyte file blobs from SQLite just to render summary rates.
@@ -315,26 +274,15 @@ pub struct SnapshotSummary {
 impl CoverageSnapshot {
     /// Build a storable snapshot from a normalized report.
     ///
-    /// Every parser funnels through here so snapshot construction lives in one
-    /// place: the `target` is persisted in its canonical `SCREAMING_SNAKE_CASE`
-    /// form (via [`CoverageTarget::as_str`]) and `source` records provenance.
-    /// A `None`/empty `source` argument falls back to the report's own
-    /// `project.source`, then to the Omnivore agent.
-    /// Build a snapshot from a parsed report.
-    ///
-    /// Takes `&mut` so it can sanitize first. Every parser funnels through here
-    /// on its way to storage, which makes this the one place a bound on line
-    /// numbers cannot be forgotten when a seventh format is added — and the
-    /// place it has to be, since `files_json` is serialized here and is what the
-    /// file coverage page later reads back.
+    /// Takes `&mut` so it can sanitize implausible line numbers first. Every
+    /// parser funnels through here on its way to storage, ensuring line-number
+    /// bounds are enforced uniformly before `files_json` is serialized. A
+    /// `None`/empty `source` argument falls back to the report's own
+    /// `project.source`, then to [`source::OMNIVORE_AGENT`].
     pub fn from_report(report: &mut OmnivoreReport, source: Option<&str>) -> Self {
         report.drop_implausible_lines();
 
         let files_json = serde_json::to_string(&report.files).ok();
-        let dependencies_json = report
-            .dependencies
-            .as_ref()
-            .and_then(|d| serde_json::to_string(d).ok());
 
         let source = source
             .filter(|s| !s.is_empty())
@@ -358,7 +306,6 @@ impl CoverageSnapshot {
             file_count: report.files.len() as i64,
             created_at: Utc::now(),
             files_json,
-            dependencies_json,
         }
     }
 }

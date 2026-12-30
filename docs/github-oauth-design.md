@@ -76,7 +76,9 @@ Permissions are derived from the user's access to the project's linked `github_r
 | `admin` / `maintain` / `write` | Yes | Yes | Yes | Yes |
 | `read` | Yes | No | Yes | Yes |
 | `none` / no access | Yes | No | Yes | No |
-| Not logged in | Yes | No | Yes | No |
+| Not logged in | Yes* | No | Yes* | No |
+
+\*When `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`, unauthenticated visitors cannot browse coverage, query read APIs, or export reports; they must sign in with GitHub first.
 
 Enforced by `require_project_write_middleware` on every mutating project route.
 A project with **no** linked `github_repo` has nothing to check against, so it
@@ -88,9 +90,9 @@ private source to every subsequent visitor.
 
 ### Key Design Decisions
 
-- **Coverage data is always visible.** Even users with no repo access can see coverage stats, trends, and hotspots. Coverage data isn't sensitive — it's the settings/actions and source code that need protection. Note the file *paths* are visible too, which reveals a fair amount about a private codebase; put the dashboard behind an authenticating proxy if that matters.
+- **Coverage data is visible by default, and lockable with one flag.** By default, users without repo access can see coverage stats, trends, and hotspots while settings, webhooks, keys, and source code stay protected. Because file paths can reveal internal codebase structure, set `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` whenever read access should require login.
 - **Source code access is gated by the user's own token, not the server's.** The logged-in user's OAuth token fetches from GitHub, so GitHub itself enforces access — no extra logic needed. The server's `GITHUB_TOKEN` is used as a fallback **only** when OAuth is disabled entirely. Falling back to it for anonymous visitors on an OAuth-enabled instance would defeat the whole mechanism: the fetched source is cached in `source_cache` and served to whoever asks next.
-- **No `github_repo` linked = public project.** Projects without a linked GitHub repo are visible to all authenticated users. Only dashboard admins can manage their settings.
+- **No `github_repo` linked = admin-managed project.** Projects without a linked GitHub repo are visible to viewers (subject to `OMNIVORE_REQUIRE_LOGIN_TO_VIEW`), and only dashboard admins can manage their settings.
 
 ### Permission Caching
 
@@ -110,7 +112,7 @@ On each permission check: if cache exists and not expired, use it. Otherwise fet
 
 ## Dashboard Admin Access
 
-Dashboard-level admin controls (global settings, global API keys) require an
+Dashboard-level admin controls (global settings, global API keys, global webhooks) require an
 explicit grant.
 
 **Resolution order:**
@@ -125,7 +127,7 @@ explicit grant.
 |---|---|
 | Solo dev | `OMNIVORE_ADMIN_USERS=yourname` |
 | Small startup (no org) | `OMNIVORE_ADMIN_USERS=lead1,lead2`; devs manage their own projects via repo permissions |
-| Enterprise (with org) | `OMNIVORE_GITHUB_ORG=acme` → org owners are admins |
+| Organization | `OMNIVORE_GITHUB_ORG=acme` → org owners are admins |
 
 > **Removed:** an earlier design auto-granted dashboard admin to anyone with
 > `admin`/`maintain` on *any* linked repo. Because ingest auto-creates projects
@@ -136,51 +138,32 @@ explicit grant.
 
 **What admins can do:**
 - Manage global settings (thresholds, retention)
-- Create and delete global API keys
+- Create and delete global API keys and global webhooks
 - Access all project settings (regardless of repo permission)
 
 **What viewers can do:**
 - View all projects, trends, hotspots
 - Access project settings/exports/source only where their repo permissions allow
 
-### Free vs Pro Behavior
-
-- **Free without OAuth configured** = fully open (today's behavior)
-- **Free with OAuth configured** = login required, everyone is admin (no role separation)
-- **Pro with OAuth configured** = login required, roles enforced (admin/viewer distinction active)
-
-## Feature Tier Placement
-
-| Feature | Tier | Notes |
-|---|---|---|
-| GitHub OAuth login | Free | Basic security shouldn't be paywalled |
-| Project permissions from repo roles | Free | Access control is fundamental |
-| Per-user source fetching (no shared token) | Free | Natural consequence of OAuth, not a separate feature |
-| Admin role separation | Pro | Solo/small teams don't need it — everyone's admin |
-| Org-based admin resolution | Pro | Only matters for teams with an org |
-| Server-persisted pinning (per-user) | Pro (tentative) | Depends on scope; localStorage pinning remains free |
-| Audit logs (who did what) | Enterprise (tentative) | Depends on scope |
-
 ## API Endpoint Access
 
 | Endpoint | Auth |
 |---|---|
-| `POST /api/v1/ingest/coverage` | API key (`X-API-Key` header) — unchanged |
-| `GET /api/v1/coverage/*`, `GET /api/v1/projects` | Open (read-only data, used by CI tools and badges) |
-| Web UI pages | OAuth session (when configured) |
-
-The ingest and query APIs are not gated by OAuth. API keys handle ingest auth. Query endpoints stay open for CI integrations and badge rendering.
+| `POST /api/v1/ingest/coverage` | API key (`X-API-Key` or `Authorization: Bearer`) |
+| `POST /mcp` | API key (`Authorization: Bearer` or `X-API-Key`; closes when keys exist, `OMNIVORE_REQUIRE_API_KEY=true`, or `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`) |
+| `GET /api/v1/projects/{id}/hotspots.md` | API key or browser OAuth session when login-to-view is enabled |
+| `GET /api/v1/coverage/*`, `GET /api/v1/projects` | Open by default, or OAuth session when `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` |
+| Web UI pages | OAuth session (mutating routes always; read routes when `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`) |
 
 ## Per-User Benefits
 
 Once users have individual sessions:
 
-- **Source fetching uses the user's token** instead of a shared server `GITHUB_TOKEN` — no god token
-- **Server-persisted pinning** can be tied to the user
-- **Audit logs** can attribute actions to users
-- **Configurable retention** can be admin-only
+- **Source fetching uses the user's token** instead of a shared server `GITHUB_TOKEN` — no shared privileged token
+- **Project permissions are derived directly from GitHub** without maintaining a parallel ACL database
+- **Configurable retention, global API keys, and global webhooks** are restricted to dashboard admins
 
-## Routes to Add
+## Auth Routes
 
 | Method | Path | Description |
 |---|---|---|
@@ -195,8 +178,11 @@ Once users have individual sessions:
 |---|---|---|
 | `GITHUB_CLIENT_ID` | No | GitHub OAuth App client ID (enables OAuth login) |
 | `GITHUB_CLIENT_SECRET` | No | GitHub OAuth App client secret |
-| `OMNIVORE_GITHUB_ORG` | No | GitHub organization slug; if set, org owners = admin, members = viewer (Pro) |
-| `GITHUB_TOKEN` | No | Fallback token for PR comments from CI (no logged-in user) |
+| `OMNIVORE_ADMIN_USERS` | No | Comma-separated GitHub usernames granted dashboard admin |
+| `OMNIVORE_GITHUB_ORG` | No | GitHub organization slug; if set, org owners = dashboard admin |
+| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | No | When `true`, require login to browse coverage, an API key for `/mcp`, and an API key or browser session for `hotspots.md` |
+| `OMNIVORE_SECRET_KEY` | No | ChaCha20-Poly1305 encryption key for session tokens and webhook secrets at rest |
+| `GITHUB_TOKEN` | No | Fallback token for PR comments from CI (and source fetching in open mode) |
 
 ## Future: GitHub App Migration
 

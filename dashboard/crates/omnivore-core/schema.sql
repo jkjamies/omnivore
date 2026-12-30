@@ -49,8 +49,7 @@ CREATE TABLE IF NOT EXISTS coverage_snapshots (
     branches_total INTEGER NOT NULL,
     file_count INTEGER NOT NULL,
     created_at TEXT NOT NULL,
-    files_json TEXT,
-    dependencies_json TEXT
+    files_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_snapshots_project

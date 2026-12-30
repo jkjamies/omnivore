@@ -152,7 +152,6 @@ pub fn parse(
     let mut report = OmnivoreReport {
         version: "0.1.0".into(),
         format: "python-coverage".into(),
-        dependencies: None,
         project: ProjectInfo {
             id: project_id,
             name: project_name,

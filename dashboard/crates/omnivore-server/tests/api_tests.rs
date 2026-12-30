@@ -509,61 +509,6 @@ async fn get_trend_after_ingest() {
     assert_eq!(trend[0]["line_rate"], 0.85);
 }
 
-#[tokio::test]
-async fn get_dependencies_returns_404_when_none() {
-    let db = test_db().await;
-
-    // Ingest a report without dependencies
-    let req = Request::post("/api/v1/ingest/coverage")
-        .header("Content-Type", "application/json")
-        .body(Body::from(sample_omnivore_report()))
-        .unwrap();
-    let (status, _) = send(db.clone(), req).await;
-    assert_eq!(status, 201);
-
-    let req = Request::get("/api/v1/coverage/my-app/dependencies")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _) = send(db, req).await;
-    assert_eq!(status, 404);
-}
-
-#[tokio::test]
-async fn get_dependencies_with_graph() {
-    let db = test_db().await;
-
-    // Ingest a report with dependencies
-    let mut report: Value = serde_json::from_str(&sample_omnivore_report()).unwrap();
-    report["dependencies"] = serde_json::json!({
-        "modules": [
-            {"id": "app", "name": "app", "type": "INTERNAL"},
-            {"id": "lib", "name": "lib", "type": "INTERNAL"}
-        ],
-        "edges": [
-            {"from": "app", "to": "lib", "configuration": "implementation"}
-        ]
-    });
-
-    let req = Request::post("/api/v1/ingest/coverage")
-        .header("Content-Type", "application/json")
-        .body(Body::from(report.to_string()))
-        .unwrap();
-    let (status, _) = send(db.clone(), req).await;
-    assert_eq!(status, 201);
-
-    // Query dependencies
-    let req = Request::get("/api/v1/coverage/my-app/dependencies")
-        .body(Body::empty())
-        .unwrap();
-    let (status, body) = send(db, req).await;
-    assert_eq!(status, 200);
-
-    let graph = json_body(&body);
-    assert_eq!(graph["modules"].as_array().unwrap().len(), 2);
-    assert_eq!(graph["edges"].as_array().unwrap().len(), 1);
-    assert_eq!(graph["edges"][0]["from"], "app");
-}
-
 // ── HTML pages ──────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -720,7 +665,6 @@ async fn retention_prunes_old_snapshots() {
             file_count: 10,
             created_at: Utc::now(),
             files_json: Some(format!(r#"[{{"path":"file{i}.kt","lineRate":0.5}}]"#)),
-            dependencies_json: None,
         };
         db.insert_snapshot(&snap).await.unwrap();
         db.prune_snapshots("retention-test", "JVM_UNIT", "omnivore-agent")
@@ -853,16 +797,17 @@ async fn embed_svg_clamps_dimensions() {
     assert!(svg.contains(r#"height="60""#), "height not clamped: {svg}");
 }
 
-/// Module names reach an inline `<script>` as JSON. `serde_json` does not
-/// escape `<`, so `</script>` in a module name used to close the element.
+/// Older Omnivore JSON payloads that include a legacy `dependencies` field
+/// still ingest cleanly (unknown fields are ignored), and the removed
+/// dependency graph endpoints return 404.
 #[tokio::test]
-async fn dependency_graph_json_cannot_close_script_tag() {
+async fn legacy_omnivore_json_with_dependencies_field_still_ingests() {
     let db = test_db().await;
     let body = serde_json::json!({
         "version": "0.1.0",
         "format": "omnivore",
         "project": {
-            "id": "dep-xss", "name": "Dep XSS",
+            "id": "legacy-json", "name": "Legacy JSON",
             "commitSha": "abc", "branch": "main", "target": "JVM_UNIT"
         },
         "coverage": {
@@ -875,27 +820,78 @@ async fn dependency_graph_json_cannot_close_script_tag() {
             "lines": [{"lineNumber": 1, "hitCount": 1}]
         }],
         "dependencies": {
-            "modules": [{
-                "id": ":evil",
-                "name": "</script><script>alert(1)</script>",
-                "type": "INTERNAL"
-            }],
+            "modules": [{"id": ":app", "name": "app", "type": "INTERNAL"}],
             "edges": []
         }
     })
     .to_string();
     assert_eq!(ingest(&db, body).await, 201);
 
-    let (status, html) = get_text(&db, "/projects/dep-xss/dependencies").await;
-    assert_eq!(status, 200);
-    assert!(
-        !html.contains("</script><script>alert(1)"),
-        "module name broke out of the script block"
+    let (page_status, _) = get_text(&db, "/projects/legacy-json/dependencies").await;
+    assert_eq!(page_status, 404);
+    let (api_status, _) = get_text(&db, "/api/v1/coverage/legacy-json/dependencies").await;
+    assert_eq!(api_status, 404);
+}
+
+/// Databases created by earlier versions that still carry a `dependencies_json`
+/// column must continue to open, read existing rows, and insert new snapshots.
+#[tokio::test]
+async fn migrates_a_database_with_legacy_dependencies_json_column() {
+    let dir = std::env::temp_dir().join(format!("omnivore-legacy-deps-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let url = format!("sqlite:{}?mode=rwc", dir.join("legacy-deps.db").display());
+
+    {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        for stmt in [
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT,
+                github_repo TEXT, source_root TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+            "CREATE TABLE coverage_snapshots (id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id), commit_sha TEXT, branch TEXT,
+                target TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'omnivore-agent',
+                line_rate REAL NOT NULL, branch_rate REAL NOT NULL,
+                lines_covered INTEGER NOT NULL, lines_total INTEGER NOT NULL,
+                branches_covered INTEGER NOT NULL, branches_total INTEGER NOT NULL,
+                file_count INTEGER NOT NULL, created_at TEXT NOT NULL,
+                files_json TEXT, dependencies_json TEXT)",
+            "INSERT INTO projects VALUES ('legacy-deps','Legacy Deps',NULL,NULL,NULL,
+                '2025-01-01T00:00:00Z','2025-01-01T00:00:00Z')",
+            "INSERT INTO coverage_snapshots VALUES ('s1','legacy-deps','abc','main','JVM_UNIT',
+                'omnivore-agent',0.8,0.6,8,10,3,5,1,'2025-01-01T00:00:00Z','[]',
+                '{\"modules\":[],\"edges\":[]}')",
+        ] {
+            sqlx::query(stmt).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+    }
+
+    let db = Database::new(&url)
+        .await
+        .expect("opening DB with legacy dependencies_json column must succeed");
+
+    let existing = db
+        .get_latest_snapshot("legacy-deps")
+        .await
+        .unwrap()
+        .expect("existing snapshot should remain readable");
+    assert_eq!(existing.id, "s1");
+
+    assert_eq!(
+        ingest(&db, report_with("legacy-deps", "Legacy Deps", "New.kt")).await,
+        201
     );
-    assert!(
-        html.contains(r"\u003c/script\u003e\u003cscript\u003ealert(1)"),
-        "expected the module name with '<' and '>' escaped in embedded JSON"
-    );
+    let latest = db
+        .get_latest_snapshot("legacy-deps")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(latest.id, "s1");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// File paths are interpolated into `onclick="toggleDir(this, '…')"`, so a
