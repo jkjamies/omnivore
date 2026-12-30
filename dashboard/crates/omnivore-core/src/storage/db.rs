@@ -992,12 +992,17 @@ impl Database {
         .await?;
 
         if let Some(ref key) = result {
-            let now = Utc::now().to_rfc3339();
-            sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
-                .bind(&now)
-                .bind(&key.id)
-                .execute(&self.pool)
-                .await?;
+            let now = Utc::now();
+            let should_touch = key
+                .last_used_at
+                .is_none_or(|prev| (now - prev).num_seconds() >= 60);
+            if should_touch {
+                let _ = sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
+                    .bind(now.to_rfc3339())
+                    .bind(&key.id)
+                    .execute(&self.pool)
+                    .await;
+            }
         }
 
         Ok(result)
@@ -2161,8 +2166,45 @@ impl Database {
         Ok(())
     }
 
-    /// Fetch persisted PR patch coverage records for a project, optionally
-    /// filtered by PR number, target, and/or source.
+    /// Clear stale PR patch coverage when a subsequent push touches no instrumented lines.
+    pub async fn delete_pr_patch_coverage(
+        &self,
+        project_id: &str,
+        pr_number: u64,
+        target: &str,
+        source: &str,
+    ) -> Result<(), sqlx::Error> {
+        let Ok(pr_i64) = i64::try_from(pr_number) else {
+            return Ok(());
+        };
+        sqlx::query(
+            "DELETE FROM pr_patch_coverage
+             WHERE project_id = ? AND pr_number = ? AND target = ? AND source = ?",
+        )
+        .bind(project_id)
+        .bind(pr_i64)
+        .bind(target)
+        .bind(source)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Prune stale PR patch coverage rows older than `max_age_days`.
+    pub async fn prune_pr_patch_coverage(&self, max_age_days: i64) -> Result<u64, sqlx::Error> {
+        let cutoff = (Utc::now() - chrono::Duration::days(max_age_days)).to_rfc3339();
+        let res = sqlx::query("DELETE FROM pr_patch_coverage WHERE updated_at < ?")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Fetch persisted PR patch coverage records for a project.
+    ///
+    /// Filters `target` and `source` in SQL before applying `limit`. When
+    /// `pr_number` is `None`, resolves the single most recently updated PR
+    /// matching the filters and returns series records for that PR only.
     pub async fn get_pr_patch_coverage(
         &self,
         project_id: &str,
@@ -2171,6 +2213,31 @@ impl Database {
         source: Option<&str>,
         limit: i64,
     ) -> Result<Vec<crate::model::pr_patch::PrPatchRecord>, sqlx::Error> {
+        let resolved_pr = match pr_number {
+            Some(pr) => pr,
+            None => {
+                let latest: Option<i64> = sqlx::query_scalar(
+                    "SELECT pr_number FROM pr_patch_coverage
+                     WHERE project_id = ?
+                       AND (? IS NULL OR LOWER(target) = LOWER(?))
+                       AND (? IS NULL OR LOWER(source) = LOWER(?))
+                     ORDER BY updated_at DESC
+                     LIMIT 1",
+                )
+                .bind(project_id)
+                .bind(target)
+                .bind(target)
+                .bind(source)
+                .bind(source)
+                .fetch_optional(&self.pool)
+                .await?;
+                match latest {
+                    Some(pr) => pr,
+                    None => return Ok(Vec::new()),
+                }
+            }
+        };
+
         #[allow(clippy::type_complexity)]
         let rows: Vec<(
             String,
@@ -2184,39 +2251,28 @@ impl Database {
             f64,
             String,
             String,
-        )> = match pr_number {
-            Some(pr) => {
-                sqlx::query_as(
-                    "SELECT project_id, pr_number, target, source, commit_sha, branch,
-                            lines_covered, lines_total, line_rate, uncovered_files_json, updated_at
-                     FROM pr_patch_coverage
-                     WHERE project_id = ? AND pr_number = ?
-                     ORDER BY updated_at DESC
-                     LIMIT ?",
-                )
-                .bind(project_id)
-                .bind(pr)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-            }
-            None => {
-                sqlx::query_as(
-                    "SELECT project_id, pr_number, target, source, commit_sha, branch,
-                            lines_covered, lines_total, line_rate, uncovered_files_json, updated_at
-                     FROM pr_patch_coverage
-                     WHERE project_id = ?
-                     ORDER BY updated_at DESC
-                     LIMIT ?",
-                )
-                .bind(project_id)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-            }
-        };
+        )> = sqlx::query_as(
+            "SELECT project_id, pr_number, target, source, commit_sha, branch,
+                    lines_covered, lines_total, line_rate, uncovered_files_json, updated_at
+             FROM pr_patch_coverage
+             WHERE project_id = ?
+               AND pr_number = ?
+               AND (? IS NULL OR LOWER(target) = LOWER(?))
+               AND (? IS NULL OR LOWER(source) = LOWER(?))
+             ORDER BY updated_at DESC
+             LIMIT ?",
+        )
+        .bind(project_id)
+        .bind(resolved_pr)
+        .bind(target)
+        .bind(target)
+        .bind(source)
+        .bind(source)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
 
-        let mut records = Vec::new();
+        let mut records = Vec::with_capacity(rows.len());
         for (
             project_id,
             pr_number,
@@ -2231,16 +2287,6 @@ impl Database {
             updated_at,
         ) in rows
         {
-            if let Some(want_t) = target
-                && !want_t.eq_ignore_ascii_case(&row_target)
-            {
-                continue;
-            }
-            if let Some(want_s) = source
-                && !want_s.eq_ignore_ascii_case(&row_source)
-            {
-                continue;
-            }
             let uncovered_files = serde_json::from_str(&uncovered_files_json).unwrap_or_default();
             let updated_at = DateTime::parse_from_rfc3339(&updated_at)
                 .map(|dt| dt.with_timezone(&Utc))
@@ -2262,6 +2308,45 @@ impl Database {
         Ok(records)
     }
 
+    /// Return the single most recent `SnapshotSummary` per project in one query
+    /// (eliminating N+1 queries when listing projects).
+    pub async fn get_latest_snapshot_summaries_by_project(
+        &self,
+    ) -> Result<std::collections::HashMap<String, SnapshotSummary>, sqlx::Error> {
+        let rows = sqlx::query_as!(
+            SnapshotSummary,
+            r#"SELECT id as "id!: String",
+                      project_id as "project_id!: String",
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target as "target!: String",
+                      source as "source!: String",
+                      line_rate as "line_rate!: f64",
+                      branch_rate as "branch_rate!: f64",
+                      lines_covered as "lines_covered!: i64",
+                      lines_total as "lines_total!: i64",
+                      branches_covered as "branches_covered!: i64",
+                      branches_total as "branches_total!: i64",
+                      file_count as "file_count!: i64",
+                      created_at as "created_at!: DateTime<Utc>"
+               FROM (
+                   SELECT id, project_id, commit_sha, branch, target, source,
+                          line_rate, branch_rate, lines_covered, lines_total,
+                          branches_covered, branches_total, file_count, created_at,
+                          ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY created_at DESC) AS rn
+                   FROM coverage_snapshots
+               )
+               WHERE rn = 1"#
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|s| (s.project_id.clone(), s))
+            .collect())
+    }
+
     // -- Webhooks --
 
     pub async fn create_webhook(
@@ -2275,10 +2360,9 @@ impl Database {
     ) -> Result<crate::model::webhook::Webhook, sqlx::Error> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now();
-        let stored_secret = secret
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(crate::crypto::encrypt);
+        // Preserve raw secret bytes verbatim (only treat empty string as unset).
+        let raw_secret = secret.filter(|s| !s.is_empty());
+        let stored_secret = raw_secret.map(crate::crypto::encrypt);
         let has_secret = stored_secret.is_some();
 
         sqlx::query(
@@ -2302,10 +2386,7 @@ impl Database {
             name: name.to_string(),
             url: url.to_string(),
             format: format.to_string(),
-            secret: secret
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from),
+            secret: raw_secret.map(String::from),
             has_secret,
             events: events.to_string(),
             enabled: true,

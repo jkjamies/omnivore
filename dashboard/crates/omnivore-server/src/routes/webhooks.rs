@@ -2,33 +2,41 @@
 
 //! Webhook management routes (both JSON API and CSRF-protected Settings UI forms).
 
-use crate::routes::{api_auth, csrf};
+use crate::routes::{api_auth, csrf, rate_limit};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Json};
 use axum_extra::extract::cookie::CookieJar;
 use omnivore_core::model::webhook::{CreateWebhook, Webhook, WebhookFormat};
 use omnivore_core::storage::Database;
 use omnivore_core::webhooks::{
-    CoverageAlertEvent, allow_private_webhooks, normalize_events, send_webhook,
-    validate_webhook_url,
+    CoverageAlertEvent, allow_private_webhooks, mask_webhook_url, normalize_events,
+    public_dashboard_url, send_webhook, validate_webhook_url,
 };
 use serde::Deserialize;
+
+const MAX_WEBHOOK_SECRET_LEN: usize = 512;
 
 #[derive(Deserialize)]
 pub struct ListWebhooksQuery {
     pub project_id: Option<String>,
 }
 
+fn mask_for_api(mut hook: Webhook) -> Webhook {
+    hook.url = mask_webhook_url(&hook.url);
+    hook
+}
+
 /// `GET /api/v1/webhooks` — list configured webhooks (global by default, or
-/// `?project_id=...` for project-scoped webhooks).
+/// `?project_id=...` for project-scoped webhooks). URLs are masked so embedded
+/// Slack/Discord tokens are not disclosed back over the machine API.
 pub async fn api_list_webhooks(
     State(db): State<Database>,
     headers: HeaderMap,
     Query(query): Query<ListWebhooksQuery>,
 ) -> Result<Json<Vec<Webhook>>, (StatusCode, String)> {
-    let key = api_auth::authenticate_write(&db, &headers).await?;
+    let key = api_auth::authenticate_webhook_api(&db, &headers).await?;
     let project_id = query
         .project_id
         .as_deref()
@@ -44,12 +52,18 @@ pub async fn api_list_webhooks(
         ));
     }
 
-    let hooks = db.list_webhooks(project_id).await.map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to list webhooks".to_string(),
-        )
-    })?;
+    let hooks = db
+        .list_webhooks(project_id)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to list webhooks".to_string(),
+            )
+        })?
+        .into_iter()
+        .map(mask_for_api)
+        .collect();
     Ok(Json(hooks))
 }
 
@@ -59,7 +73,7 @@ pub async fn api_create_webhook(
     headers: HeaderMap,
     Json(input): Json<CreateWebhook>,
 ) -> Result<(StatusCode, Json<Webhook>), (StatusCode, String)> {
-    let key = api_auth::authenticate_write(&db, &headers).await?;
+    let key = api_auth::authenticate_webhook_api(&db, &headers).await?;
 
     let project_id = input
         .project_id
@@ -69,6 +83,15 @@ pub async fn api_create_webhook(
 
     if let Some(pid) = project_id {
         api_auth::enforce_project_scope(key.as_ref(), pid)?;
+        let exists = db.get_project(pid).await.map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to look up project".to_string(),
+            )
+        })?;
+        if exists.is_none() {
+            return Err((StatusCode::NOT_FOUND, format!("Project '{pid}' not found")));
+        }
     } else if key.as_ref().and_then(|k| k.project_id.as_deref()).is_some() {
         return Err((
             StatusCode::FORBIDDEN,
@@ -81,6 +104,15 @@ pub async fn api_create_webhook(
         return Err((
             StatusCode::BAD_REQUEST,
             "Webhook name must be 1-120 characters".to_string(),
+        ));
+    }
+
+    if let Some(ref secret) = input.secret
+        && secret.len() > MAX_WEBHOOK_SECRET_LEN
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Webhook secret must be at most {MAX_WEBHOOK_SECRET_LEN} bytes"),
         ));
     }
 
@@ -126,7 +158,7 @@ pub async fn api_create_webhook(
             )
         })?;
 
-    Ok((StatusCode::CREATED, Json(webhook)))
+    Ok((StatusCode::CREATED, Json(mask_for_api(webhook))))
 }
 
 /// `DELETE /api/v1/webhooks/{webhook_id}` — delete a webhook.
@@ -135,7 +167,27 @@ pub async fn api_delete_webhook(
     headers: HeaderMap,
     Path(webhook_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let key = api_auth::authenticate_write(&db, &headers).await?;
+    let key = api_auth::authenticate_webhook_api(&db, &headers).await?;
+
+    // Project-scoped keys can only delete webhooks belonging to their own project;
+    // return a uniform 404 on miss so other projects' webhook IDs cannot be enumerated.
+    if let Some(scoped_pid) = key.as_ref().and_then(|k| k.project_id.as_deref()) {
+        let deleted = db
+            .delete_webhook(&webhook_id, Some(scoped_pid))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Database error".to_string(),
+                )
+            })?;
+        return if deleted {
+            Ok(StatusCode::NO_CONTENT)
+        } else {
+            Err((StatusCode::NOT_FOUND, "Webhook not found".to_string()))
+        };
+    }
+
     let existing = db
         .get_webhook(&webhook_id)
         .await
@@ -146,15 +198,6 @@ pub async fn api_delete_webhook(
             )
         })?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Webhook not found".to_string()))?;
-
-    if let Some(ref pid) = existing.project_id {
-        api_auth::enforce_project_scope(key.as_ref(), pid)?;
-    } else if key.as_ref().and_then(|k| k.project_id.as_deref()).is_some() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Project-scoped API keys cannot delete global webhooks".to_string(),
-        ));
-    }
 
     db.delete_webhook(&webhook_id, existing.project_id.as_deref())
         .await
@@ -199,9 +242,25 @@ async fn handle_create_webhook_form(
 ) -> Result<Redirect, Response> {
     csrf::verify(jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
 
+    if let Some(pid) = project_id {
+        let exists = db
+            .get_project(pid)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        if exists.is_none() {
+            return Err((StatusCode::NOT_FOUND, "Project not found").into_response());
+        }
+    }
+
     let name = form.name.trim();
     if name.is_empty() || name.len() > 120 {
         return Err((StatusCode::BAD_REQUEST, "Webhook name is required").into_response());
+    }
+
+    if let Some(ref secret) = form.secret
+        && secret.len() > MAX_WEBHOOK_SECRET_LEN
+    {
+        return Err((StatusCode::BAD_REQUEST, "Webhook secret is too long").into_response());
     }
 
     let url = validate_webhook_url(&form.url, allow_private_webhooks())
@@ -259,11 +318,22 @@ pub async fn delete_global_webhook(
 
 pub async fn test_global_webhook(
     State(db): State<Database>,
+    extensions: Extensions,
+    headers: HeaderMap,
     Path(webhook_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<WebhookCsrfForm>,
 ) -> Result<Redirect, Response> {
     csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip());
+    rate_limit::check(&format!(
+        "wh-test:{}",
+        rate_limit::client_key(&headers, peer_ip)
+    ))
+    .map_err(IntoResponse::into_response)?;
+
     let Some(webhook) = db
         .get_webhook(&webhook_id)
         .await
@@ -278,7 +348,7 @@ pub async fn test_global_webhook(
         tracing::warn!(webhook_id = %webhook.id, error = %e, "Test webhook failed");
         return Err((
             StatusCode::BAD_GATEWAY,
-            format!("Test delivery failed: {e}"),
+            "Webhook test delivery failed; check server logs for details",
         )
             .into_response());
     }
@@ -311,11 +381,22 @@ pub async fn delete_project_webhook(
 
 pub async fn test_project_webhook(
     State(db): State<Database>,
+    extensions: Extensions,
+    headers: HeaderMap,
     Path((project_id, webhook_id)): Path<(String, String)>,
     jar: CookieJar,
     Form(form): Form<WebhookCsrfForm>,
 ) -> Result<Redirect, Response> {
     csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip());
+    rate_limit::check(&format!(
+        "wh-test:{}",
+        rate_limit::client_key(&headers, peer_ip)
+    ))
+    .map_err(IntoResponse::into_response)?;
+
     let Some(webhook) = db
         .get_webhook(&webhook_id)
         .await
@@ -338,7 +419,7 @@ pub async fn test_project_webhook(
         tracing::warn!(webhook_id = %webhook.id, error = %e, "Test webhook failed");
         return Err((
             StatusCode::BAD_GATEWAY,
-            format!("Test delivery failed: {e}"),
+            "Webhook test delivery failed; check server logs for details",
         )
             .into_response());
     }
@@ -361,6 +442,6 @@ fn sample_test_event(project_id: &str, project_name: &str) -> CoverageAlertEvent
         patch_line_rate: None,
         gate_passed: true,
         warnings: vec!["Test notification from Omnivore".to_string()],
-        dashboard_url: std::env::var("OMNIVORE_DASHBOARD_URL").ok(),
+        dashboard_url: public_dashboard_url(),
     }
 }

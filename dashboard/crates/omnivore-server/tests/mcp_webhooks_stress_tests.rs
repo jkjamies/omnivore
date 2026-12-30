@@ -762,3 +762,343 @@ async fn stress_large_corpus_and_concurrent_wal_ingests() {
     db.close().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn adversarial_hardening_regressions() {
+    let (app, db) = setup_memory_app().await;
+
+    // 1. MCP Origin DNS-rebinding guard rejects mismatched Origin AND matching non-loopback attacker Origin/Host.
+    let bad_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "localhost:3000")
+                .header("origin", "https://evil.example")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    let rebind_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "attacker.example:3000")
+                .header("origin", "http://attacker.example:3000")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebind_origin.status(), StatusCode::FORBIDDEN);
+
+    // 2. Invalid JSON returns JSON-RPC -32700 Parse error; id: null returns -32600.
+    let parse_err = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from("{not-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parse_err.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response_json(parse_err).await["error"]["code"], -32700);
+
+    let null_id = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "id": null, "method": "ping" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_id.status(), StatusCode::OK);
+    assert_eq!(response_json(null_id).await["error"]["code"], -32600);
+
+    // 3. Batch JSON-RPC request works.
+    let batch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!([
+                        { "jsonrpc": "2.0", "id": "a", "method": "ping" },
+                        { "jsonrpc": "2.0", "method": "notifications/initialized" },
+                        { "jsonrpc": "2.0", "id": "b", "method": "ping" }
+                    ])
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_resp.status(), StatusCode::OK);
+    let batch_json = response_json(batch_resp).await;
+    assert_eq!(batch_json.as_array().unwrap().len(), 2);
+
+    // 4. Ambiguous suffix path in get_file_uncovered_lines returns an error listing matches.
+    let multi_lib = "\
+SF:crates/a/src/lib.rs
+DA:1,0
+end_of_record
+SF:crates/b/src/lib.rs
+DA:1,0
+end_of_record
+";
+    let ing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/ingest/coverage?format=lcov&project_id=ambig")
+                .body(Body::from(multi_lib))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ing.status(), StatusCode::CREATED);
+
+    let ambig_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": { "name": "get_file_uncovered_lines", "arguments": { "project_id": "ambig", "path": "lib.rs" } }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ambig_json = response_json(ambig_resp).await;
+    assert_eq!(ambig_json["result"]["isError"], json!(true));
+    assert!(
+        ambig_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("matches multiple files")
+    );
+
+    // 5. get_pr_patch_gaps defaults to ONLY the single latest PR, and filters target/source in SQL.
+    let patch = PatchCoverage {
+        lines_covered: 1,
+        lines_total: 2,
+        line_rate: 0.5,
+        uncovered_files: vec![],
+    };
+    db.upsert_pr_patch_coverage("ambig", 10, "JVM_UNIT", "kover", None, None, &patch)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    db.upsert_pr_patch_coverage("ambig", 11, "JVM_UNIT", "kover", None, None, &patch)
+        .await
+        .unwrap();
+
+    let latest_pr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": { "name": "get_pr_patch_gaps", "arguments": { "project_id": "ambig" } }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let latest_pr_json = response_json(latest_pr).await;
+    let prs = latest_pr_json["result"]["structuredContent"]["pull_requests"]
+        .as_array()
+        .unwrap();
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0]["pr_number"], 11);
+
+    // 6. Webhook API masks secret URLs, rejects nonexistent project_id with 404,
+    //    and send_webhook fails closed if has_secret is true with missing decrypted secret.
+    let missing_proj = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/webhooks")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Missing Proj Hook",
+                        "project_id": "does-not-exist",
+                        "url": "https://hooks.slack.com/services/T00/B00/SECRET"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_proj.status(), StatusCode::NOT_FOUND);
+
+    let created_wh = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/webhooks")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Masked Slack",
+                        "url": "https://hooks.slack.com/services/T00/B00/SUPERSECRET"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created_wh.status(), StatusCode::CREATED);
+    let created_wh_json = response_json(created_wh).await;
+    assert!(
+        !created_wh_json["url"]
+            .as_str()
+            .unwrap()
+            .contains("SUPERSECRET")
+    );
+
+    let unreadable_secret_hook = omnivore_core::model::webhook::Webhook {
+        id: "h1".into(),
+        project_id: None,
+        name: "Signed".into(),
+        url: "http://127.0.0.1:1/hook".into(),
+        format: "generic".into(),
+        secret: None,
+        has_secret: true,
+        events: "all".into(),
+        enabled: true,
+        created_at: chrono::Utc::now(),
+    };
+    let ev = CoverageAlertEvent {
+        event: "test".into(),
+        project_id: "p".into(),
+        project_name: "P".into(),
+        target: "T".into(),
+        source: "S".into(),
+        branch: None,
+        commit_sha: None,
+        line_rate: 1.0,
+        branch_rate: 1.0,
+        previous_line_rate: None,
+        patch_line_rate: None,
+        gate_passed: true,
+        warnings: vec![],
+        dashboard_url: None,
+    };
+    let err = send_webhook(&unreadable_secret_hook, &ev, true)
+        .await
+        .unwrap_err();
+    assert!(err.contains("could not be decrypted"));
+
+    // 7. Authorization: Bearer works on /api/v1/ingest/coverage as documented.
+    let key = db.create_api_key("ci-bearer", None).await.unwrap();
+    let bearer_ingest = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/ingest/coverage?format=lcov&project_id=bearer-test")
+                .header("authorization", format!("BEARER {}", key.key))
+                .body(Body::from(sample_lcov()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bearer_ingest.status(), StatusCode::CREATED);
+
+    // 8. CLI upload fails on HTTP 302 redirect and on non-JSON 200 reverse-proxy HTML page.
+    let trap_app = Router::new()
+        .route(
+            "/redir/api/v1/ingest/coverage",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "http://evil.example/steal")],
+                )
+            }),
+        )
+        .route(
+            "/html/api/v1/ingest/coverage",
+            post(|| async { (StatusCode::OK, "<html><body>Sign in</body></html>") }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, trap_app).await;
+    });
+
+    let tmp = std::env::temp_dir().join(format!("omnivore-trap-{}.lcov", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, sample_lcov()).unwrap();
+
+    let redir_err = run_upload(UploadArgs {
+        server: format!("http://{addr}/redir"),
+        project_id: "p".into(),
+        files: vec![(tmp.clone(), None)],
+        api_key: Some("secret".into()),
+        ..Default::default()
+    })
+    .await;
+    assert!(redir_err.is_err(), "CLI must refuse redirects");
+
+    let html_err = run_upload(UploadArgs {
+        server: format!("http://{addr}/html"),
+        project_id: "p".into(),
+        files: vec![(tmp.clone(), None)],
+        fail_on_gate: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        html_err.is_err(),
+        "CLI must fail on non-JSON 200 proxy response"
+    );
+
+    let _ = std::fs::remove_file(&tmp);
+}

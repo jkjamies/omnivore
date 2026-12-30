@@ -8,30 +8,26 @@
 //! Also serves a plain-Markdown hotspot summary (`GET /api/v1/projects/{id}/hotspots.md`)
 //! for lightweight scripts and non-MCP agents.
 
-use crate::routes::api_auth;
 use crate::routes::coverage::{SeriesParams, resolve_series_or_newest};
+use crate::routes::{api_auth, auth, rate_limit};
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use axum_extra::extract::cookie::CookieJar;
 use omnivore_core::model::api_key::ApiKey;
 use omnivore_core::model::coverage::FileCoverage;
 use omnivore_core::model::pr_patch::compact_line_ranges;
 use omnivore_core::storage::Database;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
-
-#[derive(Deserialize)]
-pub struct JsonRpcRequest {
-    pub jsonrpc: String,
-    #[serde(default)]
-    pub id: Option<Value>,
-    pub method: String,
-    #[serde(default)]
-    pub params: Option<Value>,
-}
+const MAX_BATCH_SIZE: usize = 20;
+const MAX_MCP_BODY_BYTES: usize = 64 * 1024;
+const MAX_UNCOVERED_LINES_RETURNED: usize = 500;
+const MAX_UNCOVERED_RANGES_RETURNED: usize = 100;
 
 #[derive(Serialize)]
 struct JsonRpcResponse {
@@ -72,6 +68,75 @@ impl JsonRpcResponse {
     }
 }
 
+/// Validate `Origin` header per MCP Streamable HTTP DNS-rebinding guidance.
+///
+/// Requests with no `Origin` header (CLI / server-to-server MCP clients) are
+/// allowed. Browser requests carrying `Origin` must match `Host`,
+/// `OMNIVORE_DASHBOARD_URL`, or `OMNIVORE_CORS_ORIGINS`.
+fn validate_mcp_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    let Some(origin_raw) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+
+    let Ok(origin_url) = reqwest::Url::parse(origin_raw) else {
+        return Err((StatusCode::FORBIDDEN, "Malformed Origin header".to_string()));
+    };
+
+    // Match against configured OMNIVORE_CORS_ORIGINS
+    let cors = std::env::var("OMNIVORE_CORS_ORIGINS").unwrap_or_default();
+    let cors = cors.trim();
+    if cors == "*"
+        || cors
+            .split(',')
+            .map(str::trim)
+            .any(|allowed| !allowed.is_empty() && allowed.eq_ignore_ascii_case(origin_raw))
+    {
+        return Ok(());
+    }
+
+    // Match against configured OMNIVORE_DASHBOARD_URL origin
+    if let Some(dash) = omnivore_core::webhooks::public_dashboard_url()
+        && let Ok(dash_url) = reqwest::Url::parse(&dash)
+        && dash_url.origin() == origin_url.origin()
+    {
+        return Ok(());
+    }
+
+    // Allow explicit local development origins ONLY when both Origin and Host
+    // are loopback (blocking DNS rebinding where attacker.example resolves to
+    // 127.0.0.1 and sends Host: attacker.example + Origin: http://attacker.example).
+    let is_loopback_host = |h: &str| {
+        let lower = h.trim().to_ascii_lowercase();
+        matches!(lower.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+    };
+    if origin_url.host_str().is_some_and(is_loopback_host) {
+        let host_ok = match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+            None => true,
+            Some(host_hdr) => {
+                // Parse via synthetic URL so IPv6 brackets and optional ports are handled safely.
+                reqwest::Url::parse(&format!("http://{host_hdr}"))
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .is_some_and(|h| is_loopback_host(&h))
+            }
+        };
+        if host_ok {
+            return Ok(());
+        }
+    }
+
+    Err((
+        StatusCode::FORBIDDEN,
+        "Cross-origin MCP request rejected (Origin not allowed by OMNIVORE_DASHBOARD_URL, OMNIVORE_CORS_ORIGINS, or loopback policy)"
+            .to_string(),
+    ))
+}
+
 /// `GET /mcp` — SSE server-initiated streams are not used by this stateless
 /// read-only endpoint, so return `405 Method Not Allowed` per Streamable HTTP.
 pub async fn mcp_get() -> Response {
@@ -84,35 +149,148 @@ pub async fn mcp_get() -> Response {
 }
 
 /// `POST /mcp` — Streamable HTTP JSON-RPC 2.0 endpoint for read-only coverage tools.
+///
+/// Validates `Origin`, authenticates, and rate-limits before parsing the JSON
+/// payload, returning spec-compliant JSON-RPC 2.0 error objects (`-32700` /
+/// `-32600` / `-32601` / `-32602`) and supporting single or bounded batch requests.
 pub async fn mcp_post(
     State(db): State<Database>,
+    extensions: Extensions,
     headers: HeaderMap,
-    Json(req): Json<JsonRpcRequest>,
+    body: Bytes,
 ) -> Response {
+    if let Err((status, msg)) = validate_mcp_origin(&headers) {
+        return (status, msg).into_response();
+    }
+
     let validated_key = match api_auth::authenticate_mcp(&db, &headers).await {
         Ok(key) => key,
         Err((status, msg)) => return (status, msg).into_response(),
     };
 
-    if req.jsonrpc != "2.0" {
-        let id = req.id.unwrap_or(Value::Null);
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip());
+    if let Err((status, msg)) = rate_limit::check(&format!(
+        "mcp:{}",
+        rate_limit::client_key(&headers, peer_ip)
+    )) {
+        return (status, msg).into_response();
+    }
+
+    if body.len() > MAX_MCP_BODY_BYTES {
         return (
-            StatusCode::BAD_REQUEST,
+            StatusCode::PAYLOAD_TOO_LARGE,
             Json(JsonRpcResponse::err(
-                id,
+                Value::Null,
                 -32600,
-                "Invalid Request: jsonrpc must be \"2.0\"",
+                "MCP request payload too large",
             )),
         )
             .into_response();
     }
 
-    // Notifications carry no `id` and expect 202 Accepted with no body.
-    let Some(id) = req.id else {
-        return StatusCode::ACCEPTED.into_response();
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(JsonRpcResponse::err(Value::Null, -32700, "Parse error")),
+            )
+                .into_response();
+        }
     };
 
-    let response = match req.method.as_str() {
+    match parsed {
+        Value::Object(obj) => match process_single_rpc(&db, validated_key.as_ref(), obj).await {
+            Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            None => StatusCode::ACCEPTED.into_response(),
+        },
+        Value::Array(items) => {
+            if items.is_empty() || items.len() > MAX_BATCH_SIZE {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(JsonRpcResponse::err(
+                        Value::Null,
+                        -32600,
+                        format!("Invalid batch: expected 1..={MAX_BATCH_SIZE} requests"),
+                    )),
+                )
+                    .into_response();
+            }
+            let mut responses = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Object(obj) => {
+                        if let Some(resp) =
+                            process_single_rpc(&db, validated_key.as_ref(), obj).await
+                        {
+                            responses.push(resp);
+                        }
+                    }
+                    _ => {
+                        responses.push(JsonRpcResponse::err(Value::Null, -32600, "Invalid Request"))
+                    }
+                }
+            }
+            if responses.is_empty() {
+                StatusCode::ACCEPTED.into_response()
+            } else {
+                (StatusCode::OK, Json(responses)).into_response()
+            }
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(JsonRpcResponse::err(Value::Null, -32600, "Invalid Request")),
+        )
+            .into_response(),
+    }
+}
+
+async fn process_single_rpc(
+    db: &Database,
+    key: Option<&ApiKey>,
+    mut obj: Map<String, Value>,
+) -> Option<JsonRpcResponse> {
+    let has_id = obj.contains_key("id");
+    let raw_id = obj.remove("id");
+
+    // Per MCP 2025-03-26: RequestId MUST be a string or number (never null/bool/array/object).
+    let id = if has_id {
+        match raw_id {
+            Some(v @ Value::String(_)) | Some(v @ Value::Number(_)) => Some(v),
+            _ => {
+                return Some(JsonRpcResponse::err(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: id must be a string or number",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let jsonrpc_ok = obj
+        .get("jsonrpc")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v == "2.0");
+    let method = obj.get("method").and_then(Value::as_str).map(String::from);
+
+    if !jsonrpc_ok || method.is_none() {
+        return Some(JsonRpcResponse::err(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\" and method must be a string",
+        ));
+    }
+    let method = method.unwrap();
+    let params = obj.remove("params");
+
+    // JSON-RPC notifications omit `id` and expect no response body.
+    let id = id?;
+
+    let response = match method.as_str() {
         "initialize" => JsonRpcResponse::ok(
             id,
             json!({
@@ -131,11 +309,11 @@ pub async fn mcp_post(
         ),
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tool_call(&db, validated_key.as_ref(), id, req.params).await,
+        "tools/call" => handle_tool_call(db, key, id, params).await,
         other => JsonRpcResponse::err(id, -32601, format!("Method not found: {other}")),
     };
 
-    (StatusCode::OK, Json(response)).into_response()
+    Some(response)
 }
 
 fn tool_definitions() -> Value {
@@ -155,7 +333,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "tag": {
                         "type": "string",
-                        "description": "Optional tag filter (case-insensitive substring match)."
+                        "description": "Optional tag filter (exact case-insensitive match)."
                     }
                 },
                 "additionalProperties": false
@@ -164,7 +342,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_project_summary",
-            "description": "Get latest coverage summary, available (target, source) series, delta versus the previous snapshot, thresholds, and ratchet floors for a project.",
+            "description": "Get latest coverage summary, available (target, source) series, delta versus the previous snapshot on the same branch, thresholds, and ratchet floors for a project.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -200,7 +378,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "project_id": { "type": "string", "description": "Project identifier." },
-                    "path": { "type": "string", "description": "File path or path suffix (e.g., src/auth.rs or auth.rs)." },
+                    "path": { "type": "string", "description": "File path or unambiguous path suffix (e.g., src/auth.rs or auth.rs)." },
                     "target": { "type": "string", "description": "Optional target filter." },
                     "source": { "type": "string", "description": "Optional source filter." }
                 },
@@ -211,12 +389,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_pr_patch_gaps",
-            "description": "Return persisted PR diff/patch coverage and exact uncovered added or modified lines for a pull request (or the most recently analyzed PR).",
+            "description": "Return persisted PR diff/patch coverage and exact uncovered added or modified lines for a pull request (or the single most recently analyzed PR).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_id": { "type": "string", "description": "Project identifier." },
-                    "pr_number": { "type": "integer", "minimum": 1, "description": "Optional PR number. Defaults to the latest analyzed PR for this project." },
+                    "pr_number": { "type": "integer", "minimum": 1, "description": "Optional PR number. Defaults to the single most recently analyzed PR for this project." },
                     "target": { "type": "string", "description": "Optional target filter." },
                     "source": { "type": "string", "description": "Optional source filter." }
                 },
@@ -232,7 +410,7 @@ fn tool_definitions() -> Value {
 struct ToolCallParams {
     name: String,
     #[serde(default)]
-    arguments: Value,
+    arguments: Option<Value>,
 }
 
 fn tool_ok(text: String, structured: Value) -> Value {
@@ -262,15 +440,15 @@ async fn handle_tool_call(
     };
     let call: ToolCallParams = match serde_json::from_value(params_val) {
         Ok(c) => c,
-        Err(e) => {
-            return JsonRpcResponse::err(id, -32602, format!("Invalid tool call params: {e}"));
-        }
+        Err(_) => return JsonRpcResponse::err(id, -32602, "Invalid tool call params"),
     };
 
-    let args = if call.arguments.is_null() {
-        json!({})
-    } else {
-        call.arguments
+    let args = match call.arguments {
+        None | Some(Value::Null) => json!({}),
+        Some(obj @ Value::Object(_)) => obj,
+        Some(_) => {
+            return JsonRpcResponse::err(id, -32602, "Tool arguments must be a JSON object");
+        }
     };
 
     let result = match call.name.as_str() {
@@ -297,7 +475,17 @@ async fn tool_list_projects(db: &Database, key: Option<&ApiKey>, args: &Value) -
     let global = db.get_global_settings().await.unwrap_or_default();
     let projects = match db.list_projects().await {
         Ok(p) => p,
-        Err(e) => return tool_err(format!("Failed to list projects: {e}")),
+        Err(e) => {
+            tracing::error!(error = %e, "MCP list_projects failed");
+            return tool_err("Internal database error");
+        }
+    };
+    let latest_map = match db.get_latest_snapshot_summaries_by_project().await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::error!(error = %e, "MCP latest summaries query failed");
+            return tool_err("Internal database error");
+        }
     };
 
     let scoped_id = key.and_then(|k| k.project_id.as_deref());
@@ -324,11 +512,7 @@ async fn tool_list_projects(db: &Database, key: Option<&ApiKey>, args: &Value) -
             }
         }
 
-        let latest = db
-            .get_latest_snapshot_summary(&project.id)
-            .await
-            .ok()
-            .flatten();
+        let latest = latest_map.get(&project.id);
         let line_good = project
             .line_threshold
             .unwrap_or(global.default_line_threshold);
@@ -336,14 +520,14 @@ async fn tool_list_projects(db: &Database, key: Option<&ApiKey>, args: &Value) -
             .line_warn_threshold
             .unwrap_or(global.default_line_warn_threshold);
 
-        let status = match latest.as_ref() {
+        let status = match latest {
             Some(s) if s.line_rate >= line_good => "passing",
             Some(s) if s.line_rate >= line_warn => "warning",
             Some(_) => "failing",
             None => "no_data",
         };
 
-        if let Some(ref s) = latest {
+        if let Some(s) = latest {
             lines.push(format!(
                 "- {} (`{}`): Line {:.1}% ({}/{}), Branch {:.1}% [{}]",
                 project.name,
@@ -404,7 +588,10 @@ async fn tool_get_project_summary(db: &Database, key: Option<&ApiKey>, args: &Va
     let project = match db.get_project(project_id).await {
         Ok(Some(p)) => p,
         Ok(None) => return tool_err(format!("Project '{project_id}' not found")),
-        Err(e) => return tool_err(format!("Failed to load project: {e}")),
+        Err(e) => {
+            tracing::error!(error = %e, %project_id, "MCP get_project failed");
+            return tool_err("Internal database error");
+        }
     };
 
     let series_params = SeriesParams {
@@ -430,7 +617,23 @@ async fn tool_get_project_summary(db: &Database, key: Option<&ApiKey>, args: &Va
     let Some(latest) = recent.first() else {
         return tool_err(format!("No snapshots found for series {target}/{source}"));
     };
-    let previous = recent.get(1);
+
+    // Compare against the previous snapshot on the same branch when branch is recorded,
+    // so feature-branch uploads never distort main's delta.
+    let same_branch_recent = match latest.branch.as_deref().filter(|b| !b.is_empty()) {
+        Some(branch) => db
+            .get_snapshot_summaries_by_series_and_branch(project_id, &target, &source, branch, 2)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let previous = if same_branch_recent.len() >= 2 {
+        same_branch_recent.get(1)
+    } else if latest.branch.is_none() {
+        recent.get(1)
+    } else {
+        None
+    };
     let line_delta = previous.map(|p| latest.line_rate - p.line_rate);
     let branch_delta = previous.map(|p| latest.branch_rate - p.branch_rate);
 
@@ -515,35 +718,53 @@ async fn tool_get_project_summary(db: &Database, key: Option<&ApiKey>, args: &Va
     tool_ok(text, structured)
 }
 
+enum LoadFilesError {
+    NotFound(String),
+    Internal,
+}
+
 async fn load_latest_files(
     db: &Database,
     project_id: &str,
     target: Option<&str>,
     source: Option<&str>,
-) -> Result<(String, String, Vec<FileCoverage>), String> {
+) -> Result<(String, String, Vec<FileCoverage>), LoadFilesError> {
     let params = SeriesParams {
         target: target.map(String::from),
         source: source.map(String::from),
     };
     let (resolved_target, resolved_source) = resolve_series_or_newest(db, project_id, &params)
         .await
-        .ok_or_else(|| format!("No coverage snapshots found for project '{project_id}'"))?;
+        .ok_or_else(|| {
+            LoadFilesError::NotFound(format!(
+                "No coverage snapshots found for project '{project_id}'"
+            ))
+        })?;
 
     let snapshot = db
         .get_latest_snapshot_by_series(project_id, &resolved_target, &resolved_source)
         .await
-        .map_err(|e| format!("Database error: {e}"))?
-        .ok_or_else(|| format!("No snapshot found for {resolved_target}/{resolved_source}"))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, %project_id, "Failed to fetch latest snapshot");
+            LoadFilesError::Internal
+        })?
+        .ok_or_else(|| {
+            LoadFilesError::NotFound(format!(
+                "No snapshot found for {resolved_target}/{resolved_source}"
+            ))
+        })?;
 
     let Some(files_json) = snapshot.files_json else {
-        return Err(
+        return Err(LoadFilesError::NotFound(
             "Latest snapshot is summary-only (file-level coverage was pruned by retention)"
                 .to_string(),
-        );
+        ));
     };
 
-    let files: Vec<FileCoverage> = serde_json::from_str(&files_json)
-        .map_err(|e| format!("Failed to parse stored file coverage: {e}"))?;
+    let files: Vec<FileCoverage> = serde_json::from_str(&files_json).map_err(|e| {
+        tracing::error!(error = %e, %project_id, "Failed to deserialize files_json");
+        LoadFilesError::Internal
+    })?;
 
     Ok((resolved_target, resolved_source, files))
 }
@@ -567,7 +788,8 @@ async fn tool_get_uncovered_hotspots(db: &Database, key: Option<&ApiKey>, args: 
     let (resolved_target, resolved_source, files) =
         match load_latest_files(db, project_id, target, source).await {
             Ok(data) => data,
-            Err(msg) => return tool_err(msg),
+            Err(LoadFilesError::NotFound(msg)) => return tool_err(msg),
+            Err(LoadFilesError::Internal) => return tool_err("Internal database error"),
         };
 
     let hotspots = compute_hotspots(&files, limit);
@@ -645,13 +867,15 @@ fn compute_hotspots(files: &[FileCoverage], limit: usize) -> Vec<HotspotEntry> {
                 return None;
             }
             let covered = total - uncovered.len();
+            let mut ranges = compact_line_ranges(&uncovered);
+            ranges.truncate(MAX_UNCOVERED_RANGES_RETURNED);
             Some(HotspotEntry {
                 path: f.path.clone(),
                 line_rate: f.line_rate,
                 lines_covered: covered,
                 lines_total: total,
                 lines_uncovered: uncovered.len(),
-                uncovered_ranges: compact_line_ranges(&uncovered),
+                uncovered_ranges: ranges,
             })
         })
         .collect();
@@ -666,31 +890,52 @@ fn compute_hotspots(files: &[FileCoverage], limit: usize) -> Vec<HotspotEntry> {
 }
 
 fn normalize_path(path: &str) -> String {
-    path.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
+    let replaced = path.trim().replace('\\', "/");
+    let mut slice = replaced.as_str();
+    loop {
+        if let Some(rest) = slice.strip_prefix('/') {
+            slice = rest;
+        } else if let Some(rest) = slice.strip_prefix("./") {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    slice.to_string()
 }
 
-fn find_file<'a>(files: &'a [FileCoverage], query: &str) -> Option<&'a FileCoverage> {
+enum FileMatch<'a> {
+    Found(&'a FileCoverage),
+    Ambiguous(Vec<String>),
+    NotFound,
+}
+
+fn find_file<'a>(files: &'a [FileCoverage], query: &str) -> FileMatch<'a> {
     let want = normalize_path(query);
     if want.is_empty() {
-        return None;
+        return FileMatch::NotFound;
     }
 
     if let Some(exact) = files.iter().find(|f| normalize_path(&f.path) == want) {
-        return Some(exact);
+        return FileMatch::Found(exact);
     }
 
     let suffix = format!("/{want}");
-    files
+    let matches: Vec<&FileCoverage> = files
         .iter()
-        .filter(|f| {
-            let p = normalize_path(&f.path);
-            p.ends_with(&suffix) || want.ends_with(&format!("/{p}"))
-        })
-        .max_by_key(|f| f.path.len())
+        .filter(|f| normalize_path(&f.path).ends_with(&suffix))
+        .collect();
+
+    match matches.as_slice() {
+        [] => FileMatch::NotFound,
+        [only] => FileMatch::Found(only),
+        many => {
+            let mut paths: Vec<String> = many.iter().map(|f| f.path.clone()).collect();
+            paths.sort();
+            paths.truncate(10);
+            FileMatch::Ambiguous(paths)
+        }
+    }
 }
 
 async fn tool_get_file_uncovered_lines(db: &Database, key: Option<&ApiKey>, args: &Value) -> Value {
@@ -710,13 +955,23 @@ async fn tool_get_file_uncovered_lines(db: &Database, key: Option<&ApiKey>, args
     let (resolved_target, resolved_source, files) =
         match load_latest_files(db, project_id, target, source).await {
             Ok(data) => data,
-            Err(msg) => return tool_err(msg),
+            Err(LoadFilesError::NotFound(msg)) => return tool_err(msg),
+            Err(LoadFilesError::Internal) => return tool_err("Internal database error"),
         };
 
-    let Some(file) = find_file(&files, path) else {
-        return tool_err(format!(
-            "File '{path}' not found in `{project_id}` ({resolved_target}/{resolved_source})"
-        ));
+    let file = match find_file(&files, path) {
+        FileMatch::Found(f) => f,
+        FileMatch::NotFound => {
+            return tool_err(format!(
+                "File '{path}' not found in `{project_id}` ({resolved_target}/{resolved_source})"
+            ));
+        }
+        FileMatch::Ambiguous(candidates) => {
+            return tool_err(format!(
+                "Path '{path}' matches multiple files in `{project_id}`; specify a more specific path: {}",
+                candidates.join(", ")
+            ));
+        }
     };
 
     let mut uncovered_lines: Vec<i32> = file
@@ -729,20 +984,29 @@ async fn tool_get_file_uncovered_lines(db: &Database, key: Option<&ApiKey>, args
     uncovered_lines.dedup();
 
     let total = file.lines.len();
-    let covered = total.saturating_sub(uncovered_lines.len());
-    let ranges = compact_line_ranges(&uncovered_lines);
+    let uncovered_count = uncovered_lines.len();
+    let covered = total.saturating_sub(uncovered_count);
+    let all_ranges = compact_line_ranges(&uncovered_lines);
 
-    let text = if uncovered_lines.is_empty() {
+    let truncated = uncovered_lines.len() > MAX_UNCOVERED_LINES_RETURNED
+        || all_ranges.len() > MAX_UNCOVERED_RANGES_RETURNED;
+    uncovered_lines.truncate(MAX_UNCOVERED_LINES_RETURNED);
+    let ranges: Vec<String> = all_ranges
+        .into_iter()
+        .take(MAX_UNCOVERED_RANGES_RETURNED)
+        .collect();
+
+    let text = if uncovered_count == 0 {
         format!(
             "`{}` ({resolved_target}/{resolved_source}): 100.0% covered ({covered}/{total} lines).",
             file.path
         )
     } else {
+        let suffix = if truncated { " (truncated)" } else { "" };
         format!(
-            "`{}` ({resolved_target}/{resolved_source}): {:.1}% ({covered}/{total} covered, {} uncovered)\nUncovered line ranges: {}",
+            "`{}` ({resolved_target}/{resolved_source}): {:.1}% ({covered}/{total} covered, {uncovered_count} uncovered)\nUncovered line ranges{suffix}: {}",
             file.path,
             file.line_rate * 100.0,
-            uncovered_lines.len(),
             ranges.join(", ")
         )
     };
@@ -758,8 +1022,10 @@ async fn tool_get_file_uncovered_lines(db: &Database, key: Option<&ApiKey>, args
             "branch_rate": file.branch_rate,
             "lines_covered": covered,
             "lines_total": total,
+            "lines_uncovered": uncovered_count,
             "uncovered_lines": uncovered_lines,
             "uncovered_ranges": ranges,
+            "truncated": truncated,
         }),
     )
 }
@@ -772,7 +1038,13 @@ async fn tool_get_pr_patch_gaps(db: &Database, key: Option<&ApiKey>, args: &Valu
         return tool_err(msg);
     }
 
-    let pr_number = args.get("pr_number").and_then(Value::as_i64);
+    let pr_number = match args.get("pr_number") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) if n >= 1 => Some(n),
+            _ => return tool_err("pr_number must be an integer >= 1"),
+        },
+    };
     let target = args.get("target").and_then(Value::as_str);
     let source = args.get("source").and_then(Value::as_str);
 
@@ -781,7 +1053,10 @@ async fn tool_get_pr_patch_gaps(db: &Database, key: Option<&ApiKey>, args: &Valu
         .await
     {
         Ok(r) => r,
-        Err(e) => return tool_err(format!("Failed to load PR patch coverage: {e}")),
+        Err(e) => {
+            tracing::error!(error = %e, %project_id, "MCP get_pr_patch_gaps failed");
+            return tool_err("Internal database error");
+        }
     };
 
     if records.is_empty() {
@@ -865,39 +1140,93 @@ pub struct HotspotsQuery {
     pub source: Option<String>,
 }
 
+fn sanitize_md_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '|' => out.push_str("\\|"),
+            '`' => out.push('\''),
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// `GET /api/v1/projects/{project_id}/hotspots.md` — Markdown hotspot summary
 /// for scripts and non-MCP agents.
+///
+/// Accepts either a valid API key (`Authorization: Bearer` / `X-API-Key`,
+/// respecting project scope) or an authenticated browser session cookie. Fails
+/// closed whenever `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` (even without OAuth)
+/// or API keys are active.
 pub async fn hotspots_markdown(
     State(db): State<Database>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    jar: CookieJar,
     Path(project_id): Path<String>,
     Query(query): Query<HotspotsQuery>,
 ) -> Result<([(header::HeaderName, &'static str); 1], String), (StatusCode, String)> {
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip());
+    rate_limit::check(&format!(
+        "hotspots-md:{}",
+        rate_limit::client_key(&headers, peer_ip)
+    ))?;
+
+    // Check API key first (machine clients), else fall back to session cookie if OAuth is on.
+    if api_auth::extract_api_key(&headers).is_some() {
+        let key = api_auth::authenticate_mcp(&db, &headers).await?;
+        api_auth::enforce_project_scope(key.as_ref(), &project_id)?;
+    } else if auth::oauth_enabled() && auth::extract_user(&db, &jar).await.is_some() {
+        // Logged-in browser user may read hotspots.
+    } else {
+        // Enforce same fail-closed rule as `/mcp` (handles REQUIRE_LOGIN_TO_VIEW even without OAuth).
+        let _ = api_auth::authenticate_mcp(&db, &headers).await?;
+    }
+
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let (target, source, files) = load_latest_files(
+    let (target, source, files) = match load_latest_files(
         &db,
         &project_id,
         query.target.as_deref(),
         query.source.as_deref(),
     )
     .await
-    .map_err(|msg| (StatusCode::NOT_FOUND, msg))?;
+    {
+        Ok(data) => data,
+        Err(LoadFilesError::NotFound(msg)) => return Err((StatusCode::NOT_FOUND, msg)),
+        Err(LoadFilesError::Internal) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            ));
+        }
+    };
 
     let hotspots = compute_hotspots(&files, limit);
-    let mut out = format!("# Uncovered Hotspots — `{project_id}` ({target}/{source})\n\n");
+    let safe_project = sanitize_md_cell(&project_id);
+    let safe_target = sanitize_md_cell(&target);
+    let safe_source = sanitize_md_cell(&source);
+    let mut out =
+        format!("# Uncovered Hotspots — `{safe_project}` ({safe_target}/{safe_source})\n\n");
     if hotspots.is_empty() {
         out.push_str("All executable lines are covered.\n");
     } else {
         out.push_str("| File | Line Coverage | Uncovered Lines | Ranges |\n");
         out.push_str("|---|---:|---:|---|\n");
         for h in hotspots {
+            let safe_path = sanitize_md_cell(&h.path);
             let ranges = if h.uncovered_ranges.len() > 8 {
                 format!("{}, ...", h.uncovered_ranges[..8].join(", "))
             } else {
                 h.uncovered_ranges.join(", ")
             };
             out.push_str(&format!(
-                "| `{}` | {:.1}% ({}/{}) | {} | {} |\n",
-                h.path,
+                "| `{safe_path}` | {:.1}% ({}/{}) | {} | {} |\n",
                 h.line_rate * 100.0,
                 h.lines_covered,
                 h.lines_total,

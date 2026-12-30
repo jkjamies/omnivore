@@ -44,7 +44,7 @@ RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin omni
 
 COPY --from=builder /app/target/release/omnivore-dashboard /usr/local/bin/
 COPY --from=builder /app/crates/omnivore-server/static /opt/omnivore/static
-COPY docker-entrypoint.sh /usr/local/bin/
+COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/
 
 RUN mkdir -p /data && chown omnivore:omnivore /data
 VOLUME ["/data"]

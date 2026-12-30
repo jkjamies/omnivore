@@ -75,11 +75,36 @@ fn cors_layer() -> CorsLayer {
         ])
 }
 
+/// Locate the static assets directory in priority order:
+/// 1. `OMNIVORE_STATIC_DIR` env var (when set and non-empty),
+/// 2. `<executable_dir>/static` (for extracted release tarballs),
+/// 3. `./static` in the working directory,
+/// 4. compile-time `CARGO_MANIFEST_DIR/static` (for `cargo run`).
+fn resolve_static_dir() -> std::path::PathBuf {
+    if let Ok(env_dir) = std::env::var("OMNIVORE_STATIC_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join("static");
+        if sibling.is_dir() {
+            return sibling;
+        }
+    }
+    let cwd_static = std::path::PathBuf::from("static");
+    if cwd_static.is_dir() {
+        return cwd_static;
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static")
+}
+
 /// Build the application router. Extracted so integration tests can reuse it.
 pub fn build_router(db: Database) -> Router {
-    let static_dir = std::env::var("OMNIVORE_STATIC_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static"));
+    let static_dir = resolve_static_dir();
 
     // -- Global settings (admin-only when OAuth is enabled) --
     let admin_routes = Router::new()
@@ -198,10 +223,6 @@ pub fn build_router(db: Database) -> Router {
             "/api/v1/projects",
             routing::get(routes::projects::list_projects),
         )
-        .route(
-            "/api/v1/projects/{project_id}/hotspots.md",
-            routing::get(routes::mcp::hotspots_markdown),
-        )
         // API: Coverage queries
         .route(
             "/api/v1/coverage/{project_id}/latest",
@@ -235,8 +256,8 @@ pub fn build_router(db: Database) -> Router {
     //
     // Health checks must answer for a load balancer regardless of auth, the
     // auth endpoints are how a user gets a session in the first place, and the
-    // machine endpoints (/mcp, ingest, webhooks API) authenticate with an API
-    // key rather than a browser session.
+    // machine endpoints (/mcp, hotspots.md, ingest, webhooks API) authenticate
+    // with an API key (or browser session for hotspots.md).
     let mut app = Router::new()
         .merge(admin_routes)
         .merge(project_settings_routes)
@@ -251,6 +272,10 @@ pub fn build_router(db: Database) -> Router {
         .route(
             "/mcp",
             routing::post(routes::mcp::mcp_post).get(routes::mcp::mcp_get),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/hotspots.md",
+            routing::get(routes::mcp::hotspots_markdown),
         )
         .route(
             "/api/v1/webhooks",

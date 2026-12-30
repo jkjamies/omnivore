@@ -7,23 +7,32 @@ on:
   workflow_dispatch:
     inputs:
       publish_latest:
-        description: 'Tag pushed GHCR image as :latest'
+        description: 'Tag pushed GHCR image as :latest (only applies on main branch)'
         type: boolean
-        default: true
+        default: false
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
-  docker:
-    name: Build & Push GHCR Image
-    runs-on: ubuntu-latest
+  docker-build:
+    name: Build GHCR Image (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            os: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -35,63 +44,144 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish_latest }}
+      - name: Compute lowercase image name
+        id: repo
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push multi-arch image
+      - name: Build and push architecture digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: ./dashboard
           file: ./dashboard/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-merge:
+    name: Merge Multi-Arch GHCR Manifest
+    needs: [docker-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase image name
+        id: repo
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Compute tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo.outputs.image }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_latest) }}
+
+      - name: Create and push multi-arch manifest
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ steps.repo.outputs.image }}@sha256:%s ' *)
 
   binaries:
     name: Build Release Binaries (${{ matrix.target }})
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: linux-x86_64
+            container_image: rust:1.94-bookworm
           - os: ubuntu-24.04-arm
             target: linux-arm64
+            container_image: rust:1.94-bookworm
           - os: macos-14
             target: macos-arm64
+            container_image: ''
     steps:
       - uses: actions/checkout@v7
 
+      - name: Build Linux release binary in Debian Bookworm container (glibc 2.36+)
+        if: matrix.container_image != ''
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          docker run --rm \
+            -v "$PWD:/src" \
+            -w /src/dashboard \
+            "${{ matrix.container_image }}" \
+            bash -euo pipefail -c '
+              apt-get update && apt-get install -y --no-install-recommends sqlite3
+              sqlite3 ci.db < crates/omnivore-core/schema.sql
+              DATABASE_URL="sqlite:ci.db?mode=rwc" cargo build --release --locked
+              rm -f ci.db ci.db-wal ci.db-shm
+            '
+          STAGE="omnivore-${TAG}-${TARGET}"
+          mkdir -p "$STAGE"
+          cp dashboard/target/release/omnivore-dashboard "$STAGE/"
+          cp -r dashboard/crates/omnivore-server/static "$STAGE/"
+          cp LICENSE NOTICE "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.container_image == ''
 
       - uses: Swatinem/rust-cache@v2
+        if: matrix.container_image == ''
         with:
           workspaces: dashboard
 
-      - name: Create build database
+      - name: Build macOS release binary
+        if: matrix.container_image == ''
         working-directory: dashboard
-        run: sqlite3 ci.db < crates/omnivore-core/schema.sql
+        run: |
+          sqlite3 ci.db < crates/omnivore-core/schema.sql
+          DATABASE_URL="sqlite:ci.db?mode=rwc" cargo build --release --locked
 
-      - name: Build release binary
-        working-directory: dashboard
-        env:
-          DATABASE_URL: sqlite:ci.db?mode=rwc
-        run: cargo build --release --locked
-
-      - name: Package tarball
+      - name: Package macOS tarball
+        if: matrix.container_image == ''
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ github.ref_name }}
@@ -111,8 +201,10 @@ jobs:
   github-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [docker, binaries]
+    needs: [docker-merge, binaries]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

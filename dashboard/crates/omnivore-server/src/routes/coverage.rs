@@ -175,18 +175,43 @@ pub async fn ingest_coverage(
         }
     }
 
-    // Capture previous line rate in the same series before inserting so we can
-    // detect coverage drops for outbound webhooks.
-    let previous_line_rate = db
-        .get_latest_snapshot_summary_by_series(
-            &snapshot.project_id,
-            &snapshot.target,
-            &snapshot.source,
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.line_rate);
+    // Validate optional PR number early so SQLite i64 casts never overflow or store 0.
+    if let Some(pr) = params.pr_number
+        && (pr == 0 || i64::try_from(pr).is_err())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid pr_number: must be a positive integer".to_string(),
+        ));
+    }
+
+    // Capture previous line rate on the same branch & series (falling back to
+    // branch-agnostic lookup only when branch is unset) so feature-branch
+    // uploads never trigger false coverage_drop alerts on main.
+    let previous_line_rate = match snapshot.branch.as_deref().filter(|b| !b.is_empty()) {
+        Some(branch) => db
+            .get_snapshot_summaries_by_series_and_branch(
+                &snapshot.project_id,
+                &snapshot.target,
+                &snapshot.source,
+                branch,
+                1,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .map(|s| s.line_rate),
+        None => db
+            .get_latest_snapshot_summary_by_series(
+                &snapshot.project_id,
+                &snapshot.target,
+                &snapshot.source,
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.line_rate),
+    };
 
     let project_name = report.project.name.clone();
     let ratchet = db.ingest_snapshot(&snapshot, Some(&project_name))
@@ -274,12 +299,14 @@ pub async fn ingest_coverage(
 
         if let Some(token) = github_token {
             let client = github::GitHubClient::new(token, None);
-            let dashboard_url = std::env::var("OMNIVORE_DASHBOARD_URL").ok();
+            let dashboard_url = omnivore_core::webhooks::public_dashboard_url();
 
             // Compute PR diff / patch coverage when a PR number is provided.
+            let mut pr_diff_fetched = false;
             let patch_coverage = if let Some(pr_number) = params.pr_number {
                 match client.get_pr_changed_lines(repo, pr_number).await {
                     Ok(changed_files) => {
+                        pr_diff_fetched = true;
                         let source_root = project_record
                             .as_ref()
                             .and_then(|p| p.source_root.as_deref());
@@ -323,6 +350,18 @@ pub async fn ingest_coverage(
                         min_patch * 100.0,
                     ));
                 }
+            } else if pr_diff_fetched
+                && let Some(pr_number) = params.pr_number
+                && let Err(e) = db
+                    .delete_pr_patch_coverage(
+                        &snapshot.project_id,
+                        pr_number,
+                        &snapshot.target,
+                        &snapshot.source,
+                    )
+                    .await
+            {
+                tracing::warn!(error = %e, "Failed to clear stale PR patch coverage");
             }
 
             // Post or update the series-scoped PR comment.
@@ -411,6 +450,7 @@ pub async fn ingest_coverage(
 
     // Fire outbound webhook alerts asynchronously so slow receivers never stall CI uploads.
     let mut alert_events = Vec::new();
+    let dashboard_url = omnivore_core::webhooks::public_dashboard_url();
     let make_event = |kind: &str| omnivore_core::webhooks::CoverageAlertEvent {
         event: kind.to_string(),
         project_id: snapshot.project_id.clone(),
@@ -425,7 +465,7 @@ pub async fn ingest_coverage(
         patch_line_rate,
         gate_passed,
         warnings: warnings.clone(),
-        dashboard_url: std::env::var("OMNIVORE_DASHBOARD_URL").ok(),
+        dashboard_url: dashboard_url.clone(),
     };
     if !gate_passed {
         alert_events.push(make_event("gate_failed"));

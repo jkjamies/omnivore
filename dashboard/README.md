@@ -5,10 +5,10 @@ REST API server and web frontend for coverage data storage, visualization, and P
 ## Quick Start
 
 ```sh
-# Build
-cargo build
+# Create the build-time schema database (sqlx checks queries at compile time)
+sqlite3 omnivore.db < crates/omnivore-core/schema.sql
 
-# Run (creates omnivore.db automatically)
+# Build and run
 DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo run
 
 # Dashboard available at http://localhost:3000
@@ -24,7 +24,7 @@ All configuration is via environment variables:
 | `BIND_ADDR` | `0.0.0.0:3000` | Server bind address |
 | `RUST_LOG` | `info` | Log level (tracing filter) |
 | `GITHUB_TOKEN` | — | GitHub token for PR comments and fallback source fetching |
-| `OMNIVORE_DASHBOARD_URL` | — | Public URL for "View report" links in PR comments |
+| `OMNIVORE_DASHBOARD_URL` | — | Public URL for "View report" links in PR comments & webhooks |
 | `OMNIVORE_RETENTION_FULL` | `30` | Full snapshots to keep per project+target |
 | `OMNIVORE_RETENTION_SUMMARY` | `60` | Summary-only snapshots to keep beyond full |
 | `GITHUB_CLIENT_ID` | — | GitHub OAuth App client ID (enables login) |
@@ -33,16 +33,17 @@ All configuration is via environment variables:
 | `OMNIVORE_ADMIN_USERS` | — | Comma-separated GitHub usernames who are dashboard admins |
 | `OMNIVORE_GITHUB_ORG` | — | GitHub org for admin resolution (org owners = dashboard admins) |
 | `OMNIVORE_COOKIE_SECURE` | *(auto)* | Force the `Secure` flag on auth cookies. Defaults to on when `OMNIVORE_DASHBOARD_URL` is `https://` |
-| `OMNIVORE_REQUIRE_API_KEY` | `false` | Require `X-API-Key` on all write endpoints, even before any key exists |
+| `OMNIVORE_REQUIRE_API_KEY` | `false` | Require `X-API-Key` or `Authorization: Bearer` on all write endpoints and `/mcp`, even before any key exists |
 | `OMNIVORE_CORS_ORIGINS` | *(same-origin)* | Comma-separated allowed origins, or `*` for any |
 | `OMNIVORE_MAX_UPLOAD_BYTES` | `33554432` | Maximum accepted ingest body (32 MiB) |
 | `OMNIVORE_RATCHET_BRANCHES` | `main,master` | Branches whose snapshots may raise a project's ratchet floor |
 | `OMNIVORE_RATCHET_REQUIRE_BRANCH` | `false` | When `true`, uploads with no branch never raise a project's ratchet floor |
-| `OMNIVORE_SECRET_KEY` | — | Encrypts session GitHub tokens at rest, and signs CSRF tokens so they survive a restart |
-| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require a login to browse coverage, not just to change it |
+| `OMNIVORE_SECRET_KEY` | — | Encrypts session GitHub tokens and webhook secrets at rest, and signs CSRF tokens so they survive a restart |
+| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require a login to browse coverage (and API key or session for `/mcp` and `hotspots.md`) |
 | `OMNIVORE_ALLOW_PROJECT_AUTOCREATE` | `true` | Let ingest create a project it has not seen before |
+| `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS` | `false` | Allow private/LAN HTTP webhook destinations (blocked by default as an SSRF guard) |
 | `OMNIVORE_INGEST_RATE_LIMIT` | `60` | Ingest requests per minute per client (0 disables) |
-| `OMNIVORE_STATIC_DIR` | *(compile-time)* | Path to static assets directory (set in Docker) |
+| `OMNIVORE_STATIC_DIR` | *(auto)* | Path to static assets directory (auto-detected beside binary, `./static`, or compile-time path) |
 
 ## Security model
 
@@ -55,35 +56,33 @@ open by design: anyone who can reach the port can browse every project.
 
 Once OAuth is on:
 
-- Project settings, deletion, and API-key management require **write access to
+- Project settings, deletion, webhooks, and API-key management require **write access to
   the project's linked GitHub repository** (admin/maintain/write), or dashboard
   admin. A project with no linked repository is admin-only.
-- Global settings and global API keys require **dashboard admin**, which comes
+- Global settings, global webhooks, and global API keys require **dashboard admin**, which comes
   from `OMNIVORE_ADMIN_USERS` or `OMNIVORE_GITHUB_ORG`. If neither is set, no
   one is an admin.
 - The on-demand source view requires a login, because it spends a GitHub token
   and caches the result.
-- Coverage *numbers* remain world-readable. If your coverage percentages are
-  themselves sensitive, put the dashboard behind a reverse proxy that
-  authenticates.
+- By default coverage *numbers* remain readable without logging in; set
+  `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` to require login for browsing coverage
+  pages and API key (or session) for `/mcp` and `hotspots.md`.
 
 **Write access (uploads) — API keys.** For backwards compatibility, ingest and
 the project write API are open while no API key exists in the database. Create
-a key on the Settings page and every write endpoint starts requiring it. Set
-`OMNIVORE_REQUIRE_API_KEY=true` to fail closed from the start — recommended for
-anything reachable from a network you do not control, and it also prevents
-deleting the last key from silently reopening the instance.
+a key on the Settings page and every write endpoint starts requiring `X-API-Key`
+or `Authorization: Bearer <key>`. Set `OMNIVORE_REQUIRE_API_KEY=true` to fail
+closed from the start — recommended for anything reachable from a network you do
+not control, and it also prevents deleting the last key from silently reopening
+the instance.
 
 **Serving over HTTPS.** Set `OMNIVORE_DASHBOARD_URL` to your `https://` URL so
 auth cookies are issued with the `Secure` flag, or set `OMNIVORE_COOKIE_SECURE`
 explicitly. Session cookies are `HttpOnly` and `SameSite=Lax`.
 
-**GitHub tokens.** Set `OMNIVORE_SECRET_KEY` to encrypt session tokens at rest
-(ChaCha20-Poly1305). Without it they are stored in plaintext and the database
-file is a credential store. Encryption is backwards compatible in both
-directions: rows written before you set a key keep working, and setting one does
-not log anyone out. Changing or losing the key invalidates existing sessions —
-users simply log in again.
+**GitHub tokens & webhook secrets.** Set `OMNIVORE_SECRET_KEY` to encrypt stored
+session tokens and webhook HMAC secrets at rest (ChaCha20-Poly1305). Without it
+they are stored in plaintext and the database file is a credential store.
 
 Keep `OMNIVORE_GITHUB_SCOPES` as narrow as your use requires; adding `repo`
 grants read *and write* on every private repository the user can reach.
@@ -98,7 +97,7 @@ configuration change.
 OMNIVORE_REQUIRE_API_KEY=true          # no anonymous uploads, ever
 OMNIVORE_ALLOW_PROJECT_AUTOCREATE=false # projects must be created deliberately
 OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true    # coverage is not world-readable
-OMNIVORE_SECRET_KEY=...                # encrypt session tokens
+OMNIVORE_SECRET_KEY=...                # encrypt session tokens & webhook secrets
 OMNIVORE_ADMIN_USERS=you               # someone must be able to administer it
 GITHUB_CLIENT_ID=... GITHUB_CLIENT_SECRET=...
 OMNIVORE_DASHBOARD_URL=https://...     # implies Secure cookies
@@ -112,11 +111,11 @@ OMNIVORE_DASHBOARD_URL=https://...     # implies Secure cookies
 POST /api/v1/ingest/coverage
 ```
 
-Universal ingestion endpoint. Accepts omnivore JSON, lcov, llvm-cov, Go coverprofile, Python coverage.py, and JaCoCo/Kover XML formats.
+Universal ingestion endpoint. Accepts omnivore JSON, lcov, llvm-cov, Go coverprofile, Python coverage.py, Cobertura XML, and JaCoCo/Kover XML formats.
 
-**Authentication**: API key via `X-API-Key` header. While no keys exist in the database, the endpoint is open; once a key is created (Settings page), all uploads require a valid key. Set `OMNIVORE_REQUIRE_API_KEY=true` to require one unconditionally. Keys can be global or project-scoped; a project-scoped key may only write to its own project.
+**Authentication**: API key via `X-API-Key` or `Authorization: Bearer <key>` header. While no keys exist in the database, the endpoint is open; once a key is created (Settings page), all uploads require a valid key. Set `OMNIVORE_REQUIRE_API_KEY=true` to require one unconditionally. Keys can be global or project-scoped; a project-scoped key may only write to its own project.
 
-**Auto-detection**: The format is detected from the content. Override with `?format=omnivore|lcov|llvm-cov|go|python|kover|jacoco`.
+**Auto-detection**: The format is detected from the content. Override with `?format=omnivore|lcov|llvm-cov|go|python|cobertura|kover|jacoco`.
 
 **Target & provenance**: Every snapshot records both a `target` (execution environment — `JVM_UNIT`, `ANDROID_INSTRUMENTED`, …) and a `source` (the tool that produced it — `kover`, `jacoco`, `llvm-cov`, `go`, `python-coverage`, `lcov`, …). Trends and retention are keyed on the `(target, source)` pair, so coverage from different tools for the same target keeps independent history and never mixes. JaCoCo/Kover XML doesn't encode its execution environment, so it defaults to `JVM_UNIT`; override with `?target=` (e.g. `?target=ANDROID_INSTRUMENTED`).
 
@@ -354,7 +353,7 @@ DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo test
 RUST_LOG=debug DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo run
 ```
 
-If building from a clean state, create the database first by running the server once (it auto-creates tables), or use the `sqlite3` CLI to create the schema manually.
+If building from a clean checkout, create the build-time schema database first (`sqlite3 omnivore.db < crates/omnivore-core/schema.sql`) so `sqlx` can verify queries at compile time.
 
 ## Read-Only MCP Server (`/mcp`)
 

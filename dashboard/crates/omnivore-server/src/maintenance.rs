@@ -49,6 +49,12 @@ async fn sweep(db: &Database) {
         Err(e) => tracing::warn!(error = %e, "Failed to prune source cache"),
     }
 
+    match db.prune_pr_patch_coverage(30).await {
+        Ok(0) => tracing::debug!("PR patch coverage table clean"),
+        Ok(n) => tracing::info!(removed = n, "Pruned stale PR patch coverage entries"),
+        Err(e) => tracing::warn!(error = %e, "Failed to prune PR patch coverage"),
+    }
+
     match db.reclaim_space().await {
         Ok(()) => tracing::debug!("Reclaimed SQLite free pages and checkpointed WAL"),
         Err(e) => tracing::warn!(error = %e, "Failed to reclaim SQLite space"),

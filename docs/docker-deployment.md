@@ -86,9 +86,10 @@ stored for logged-in users, so without it `omnivore.db` holds them in plaintext.
 Enabling it later is safe (existing sessions keep working, new ones are
 encrypted), but changing or losing it logs everyone out.
 
-Note that coverage numbers and file paths stay world-readable even with OAuth
-on — only mutations are gated. Put an authenticating reverse proxy in front if
-that is not acceptable. See `dashboard/README.md#security-model`.
+Note that by default coverage numbers and file paths stay readable even with
+OAuth on — set `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` (or put an authenticating
+reverse proxy in front) to require authentication for browsing and `/mcp`. See
+`dashboard/README.md#security-model`.
 
 The server runs as an unprivileged user (uid 10001) and writes only to
 `/data`. See [Data Persistence](#data-persistence) for how ownership of bind

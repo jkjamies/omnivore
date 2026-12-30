@@ -1,20 +1,24 @@
 //! Outbound webhook notifications for Slack, Discord, and generic JSON receivers.
 //!
 //! Dispatches fire-and-forget notifications on coverage gate failures, ratchet
-//! regressions, and coverage drops. Includes URL validation with SSRF guards
-//! and optional HMAC-SHA256 request signing (`X-Omnivore-Signature-256`).
+//! regressions, and coverage drops. Includes SSRF defense-in-depth (URL scheme
+//! and hostname checks, DNS resolution validation with IP pinning, and no
+//! HTTP redirect following) plus optional HMAC-SHA256 signing
+//! (`X-Omnivore-Signature-256`).
 
 use crate::model::webhook::{Webhook, WebhookFormat};
 use crate::storage::Database;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// Normalized webhook event payload built after snapshot ingestion.
 #[derive(Debug, Clone, Serialize)]
 pub struct CoverageAlertEvent {
-    /// Primary event kind: `"gate_failed"`, `"ratchet_violated"`, `"coverage_drop"`, or `"test"`.
+    /// Primary event kind: `"gate_failed"`, `"ratchet_violated"`, `"coverage_drop"`, `"ingest"`, or `"test"`.
     pub event: String,
     pub project_id: String,
     pub project_name: String,
@@ -36,6 +40,35 @@ pub struct CoverageAlertEvent {
     pub dashboard_url: Option<String>,
 }
 
+/// Normalize `OMNIVORE_DASHBOARD_URL` so blank or non-http(s) values are ignored.
+pub fn public_dashboard_url() -> Option<String> {
+    let raw = std::env::var("OMNIVORE_DASHBOARD_URL").ok()?;
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Mask a webhook URL for API listing responses so embedded Slack/Discord
+/// bearer tokens in URL paths are never leaked back over API endpoints.
+pub fn mask_webhook_url(raw: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return "[invalid-url]".to_string();
+    };
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or("");
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let path = parsed.path();
+    if path.is_empty() || path == "/" {
+        format!("{scheme}://{host}{port}/")
+    } else {
+        let first_seg = path.split('/').find(|s| !s.is_empty()).unwrap_or("");
+        format!("{scheme}://{host}{port}/{first_seg}/••••")
+    }
+}
+
 /// Whether private/loopback webhook destinations are permitted by configuration.
 ///
 /// Blocked by default to prevent SSRF against internal metadata or loopback
@@ -52,7 +85,7 @@ pub fn allow_private_webhooks() -> bool {
     )
 }
 
-/// Validate a webhook URL and enforce SSRF rules unless `allow_private` is true.
+/// Validate a webhook URL and enforce static SSRF rules unless `allow_private` is true.
 pub fn validate_webhook_url(raw: &str, allow_private: bool) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -60,6 +93,10 @@ pub fn validate_webhook_url(raw: &str, allow_private: bool) -> Result<String, St
     }
 
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid webhook URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Webhook URL must not embed credentials in userinfo".to_string());
+    }
+
     match parsed.scheme() {
         "https" => {}
         "http" if allow_private => {}
@@ -81,8 +118,10 @@ pub fn validate_webhook_url(raw: &str, allow_private: bool) -> Result<String, St
     };
 
     if !allow_private {
-        let lower = host.to_ascii_lowercase();
-        if lower == "localhost"
+        // Strip trailing FQDN dots (`localhost.`, `metadata.google.internal.`).
+        let lower = host.trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty()
+            || lower == "localhost"
             || lower.ends_with(".localhost")
             || lower.ends_with(".local")
             || lower.ends_with(".internal")
@@ -103,25 +142,45 @@ pub fn validate_webhook_url(raw: &str, allow_private: bool) -> Result<String, St
     Ok(parsed.to_string())
 }
 
-fn is_private_ip(ip: IpAddr) -> bool {
+/// Returns `true` for loopback, private, link-local, unspecified, CGNAT,
+/// documentation/benchmark/reserved, multicast, and IPv4-mapped private IPv6 ranges.
+pub fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
                 || v4.is_multicast()
-                // Carrier-grade NAT 100.64.0.0/10
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+                // 0.0.0.0/8 ("this host on this network")
+                || a == 0
+                // 100.64.0.0/10 (Carrier-grade NAT / Tailscale)
+                || (a == 100 && (b & 0b1100_0000) == 64)
+                // 192.0.0.0/24 (IETF protocol assignments)
+                || (a == 192 && b == 0 && c == 0)
+                // 198.18.0.0/15 (benchmarking)
+                || (a == 198 && (b == 18 || b == 19))
+                // 240.0.0.0/4 (reserved)
+                || a >= 240
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_private_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                // Unique local fc00::/7 or link-local fe80::/10
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // Unique local fc00::/7
+                || (seg[0] & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (seg[0] & 0xffc0) == 0xfe80
+                // NAT64 well-known prefix 64:ff9b::/96 (and local-use 64:ff9b:1::/48)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+                // Discard-only 100::/64
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
         }
     }
 }
@@ -178,6 +237,42 @@ pub fn sign_hmac_sha256(secret: &str, body: &[u8]) -> String {
     format!("sha256={}", hex::encode(outer.finalize()))
 }
 
+fn escape_slack_mrkdwn(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '`' => out.push('\''),
+            '\r' | '\n' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max.saturating_sub(3)).collect();
+        format!("{cut}...")
+    }
+}
+
+fn percent_encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Render a JSON body appropriate for the webhook's configured format.
 pub fn format_payload(format: WebhookFormat, event: &CoverageAlertEvent) -> serde_json::Value {
     let line_pct = format!("{:.1}%", event.line_rate * 100.0);
@@ -215,14 +310,24 @@ pub fn format_payload(format: WebhookFormat, event: &CoverageAlertEvent) -> serd
     let project_link = event
         .dashboard_url
         .as_deref()
-        .map(|u| format!("{}/projects/{}", u.trim_end_matches('/'), event.project_id));
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .map(|u| {
+            format!(
+                "{}/projects/{}",
+                u.trim_end_matches('/'),
+                percent_encode_path_segment(&event.project_id)
+            )
+        });
 
     match format {
         WebhookFormat::Generic => serde_json::to_value(event).unwrap_or_default(),
         WebhookFormat::Slack => {
+            let safe_name = escape_slack_mrkdwn(&event.project_name);
+            let safe_target = escape_slack_mrkdwn(&event.target);
+            let safe_source = escape_slack_mrkdwn(&event.source);
             let mut details = format!(
-                "*Project:* {}\n*Series:* `{}` / `{}`\n*Line:* {}  |  *Branch:* {}",
-                event.project_name, event.target, event.source, line_pct, branch_pct
+                "*Project:* {safe_name}\n*Series:* `{safe_target}` / `{safe_source}`\n*Line:* {line_pct}  |  *Branch:* {branch_pct}"
             );
             if let Some(ref d) = delta_str {
                 details.push_str(&format!("  |  *Delta:* {d}"));
@@ -230,15 +335,26 @@ pub fn format_payload(format: WebhookFormat, event: &CoverageAlertEvent) -> serd
             if let Some(patch) = event.patch_line_rate {
                 details.push_str(&format!("  |  *Patch:* {:.1}%", patch * 100.0));
             }
+            if let Some(ref branch) = event.branch {
+                details.push_str(&format!("\n*Branch:* `{}`", escape_slack_mrkdwn(branch)));
+            }
             if !event.warnings.is_empty() {
-                details.push_str(&format!("\n*Warnings:* {}", event.warnings.join("; ")));
+                let joined = event
+                    .warnings
+                    .iter()
+                    .map(|w| escape_slack_mrkdwn(w))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                details.push_str(&format!("\n*Warnings:* {}", truncate_chars(&joined, 1000)));
             }
             if let Some(ref url) = project_link {
-                details.push_str(&format!("\n<{url}|View in Omnivore>"));
+                let safe_url = escape_slack_mrkdwn(url);
+                details.push_str(&format!("\n<{safe_url}|View in Omnivore>"));
             }
 
+            let safe_summary = truncate_chars(&escape_slack_mrkdwn(&summary), 1800);
             serde_json::json!({
-                "text": summary,
+                "text": safe_summary,
                 "blocks": [
                     {
                         "type": "header",
@@ -251,7 +367,7 @@ pub fn format_payload(format: WebhookFormat, event: &CoverageAlertEvent) -> serd
                         "type": "section",
                         "text": {
                             "type": "mrkdwn",
-                            "text": details
+                            "text": truncate_chars(&details, 2800)
                         }
                     }
                 ]
@@ -268,7 +384,7 @@ pub fn format_payload(format: WebhookFormat, event: &CoverageAlertEvent) -> serd
             let mut fields = vec![
                 serde_json::json!({"name": "Line Coverage", "value": line_pct, "inline": true}),
                 serde_json::json!({"name": "Branch Coverage", "value": branch_pct, "inline": true}),
-                serde_json::json!({"name": "Series", "value": format!("{}/{}", event.target, event.source), "inline": true}),
+                serde_json::json!({"name": "Series", "value": truncate_chars(&format!("{}/{}", event.target, event.source), 256), "inline": true}),
             ];
             if let Some(ref d) = delta_str {
                 fields.push(serde_json::json!({"name": "Delta", "value": d, "inline": true}));
@@ -283,13 +399,13 @@ pub fn format_payload(format: WebhookFormat, event: &CoverageAlertEvent) -> serd
             if !event.warnings.is_empty() {
                 fields.push(serde_json::json!({
                     "name": "Warnings",
-                    "value": event.warnings.join("\n"),
+                    "value": truncate_chars(&event.warnings.join("\n"), 950),
                     "inline": false
                 }));
             }
 
             let mut embed = serde_json::json!({
-                "title": format!("{status_label} — {}", event.project_name),
+                "title": truncate_chars(&format!("{status_label} — {}", event.project_name), 250),
                 "color": color,
                 "fields": fields,
             });
@@ -298,26 +414,88 @@ pub fn format_payload(format: WebhookFormat, event: &CoverageAlertEvent) -> serd
             }
 
             serde_json::json!({
-                "content": summary,
+                "content": truncate_chars(&summary, 1800),
+                "allowed_mentions": { "parse": [] },
                 "embeds": [embed]
             })
         }
     }
 }
 
-/// Deliver a single webhook HTTP POST with a short timeout.
+/// Resolve and verify every IP returned for a webhook host, returning the
+/// validated socket addresses so the HTTP client pins them directly (blocking
+/// DNS rebinding TOCTOU).
+async fn resolve_and_validate_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(format!("DNS resolution returned no addresses for '{host}'"));
+    }
+
+    for addr in &addrs {
+        if is_private_ip(addr.ip()) {
+            return Err(format!(
+                "Webhook host '{host}' resolved to private/reserved IP address"
+            ));
+        }
+    }
+
+    Ok(addrs)
+}
+
+/// Deliver a single webhook HTTP POST with a short timeout, no redirects, and
+/// DNS-pinned SSRF protection when `allow_private` is false.
 pub async fn send_webhook(
     webhook: &Webhook,
     event: &CoverageAlertEvent,
     allow_private: bool,
 ) -> Result<u16, String> {
+    // Fail closed if a signing secret is configured but unreadable (e.g., rotated/missing OMNIVORE_SECRET_KEY).
+    if webhook.has_secret && webhook.secret.is_none() {
+        return Err(
+            "Webhook signing secret could not be decrypted; check OMNIVORE_SECRET_KEY".to_string(),
+        );
+    }
+
     let url = validate_webhook_url(&webhook.url, allow_private)?;
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "Invalid webhook URL".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Webhook URL missing host".to_string())?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    let mut client_builder = reqwest::Client::builder()
+        .user_agent(concat!("omnivore-dashboard/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(5));
+
+    if !allow_private {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<IpAddr>() {
+            if is_private_ip(ip) {
+                return Err(
+                    "Webhook URL cannot target a private or loopback IP address".to_string()
+                );
+            }
+        } else {
+            let pinned = resolve_and_validate_host(host, port).await?;
+            client_builder = client_builder.resolve_to_addrs(host, &pinned);
+        }
+    }
+
+    let client = client_builder
+        .build()
+        .map_err(|e| format!("Failed to build webhook HTTP client: {e}"))?;
+
     let payload = format_payload(webhook.parsed_format(), event);
     let body = serde_json::to_vec(&payload).map_err(|e| format!("Serialization error: {e}"))?;
 
-    let mut req = crate::http_client()
+    let mut req = client
         .post(&url)
-        .timeout(Duration::from_secs(5))
         .header("Content-Type", "application/json")
         .header("X-Omnivore-Event", &event.event);
 
@@ -342,7 +520,12 @@ pub async fn send_webhook(
     }
 }
 
-/// Find matching global + project-scoped webhooks and deliver all matching events.
+/// Process-wide cap on concurrent outbound webhook deliveries across all ingests.
+static WEBHOOK_CONCURRENCY: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(16)));
+
+/// Find matching global + project-scoped webhooks and deliver all matching
+/// events concurrently under the process-wide concurrency cap.
 pub async fn dispatch_for_events(db: &Database, project_id: &str, events: &[CoverageAlertEvent]) {
     if events.is_empty() {
         return;
@@ -358,25 +541,32 @@ pub async fn dispatch_for_events(db: &Database, project_id: &str, events: &[Cove
     };
 
     let allow_private = allow_private_webhooks();
+    let sem = WEBHOOK_CONCURRENCY.clone();
+    let mut set = tokio::task::JoinSet::new();
 
     for webhook in webhooks {
-        // Send the highest-priority matching event once per webhook per ingest so a
-        // single ingest that triggers both `ratchet_violated` and `gate_failed`
-        // doesn't double-ping the same Slack channel.
         let Some(matched_event) = events.iter().find(|ev| webhook.subscribes_to(&ev.event)) else {
             continue;
         };
-
-        if let Err(e) = send_webhook(&webhook, matched_event, allow_private).await {
-            tracing::warn!(
-                webhook_id = %webhook.id,
-                webhook_name = %webhook.name,
-                event = %matched_event.event,
-                error = %e,
-                "Webhook delivery failed"
-            );
-        }
+        let ev = matched_event.clone();
+        let permit_sem = sem.clone();
+        set.spawn(async move {
+            let Ok(_permit) = permit_sem.acquire().await else {
+                return;
+            };
+            if let Err(e) = send_webhook(&webhook, &ev, allow_private).await {
+                tracing::warn!(
+                    webhook_id = %webhook.id,
+                    webhook_name = %webhook.name,
+                    event = %ev.event,
+                    error = %e,
+                    "Webhook delivery failed"
+                );
+            }
+        });
     }
+
+    while set.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
@@ -385,7 +575,6 @@ mod tests {
 
     #[test]
     fn hmac_sha256_matches_rfc_4231_case_2() {
-        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
         let sig = sign_hmac_sha256("Jefe", b"what do ya want for nothing?");
         assert_eq!(
             sig,
@@ -394,12 +583,19 @@ mod tests {
     }
 
     #[test]
-    fn ssrf_guard_blocks_loopback_and_private_ips() {
+    fn ssrf_guard_blocks_loopback_private_mapped_v6_and_trailing_dot() {
         assert!(validate_webhook_url("http://127.0.0.1:8080/hook", false).is_err());
         assert!(validate_webhook_url("https://127.0.0.1/hook", false).is_err());
         assert!(validate_webhook_url("https://169.254.169.254/latest", false).is_err());
         assert!(validate_webhook_url("https://10.0.0.5/hook", false).is_err());
+        assert!(validate_webhook_url("https://0.1.2.3/hook", false).is_err());
         assert!(validate_webhook_url("https://localhost/hook", false).is_err());
+        assert!(validate_webhook_url("https://localhost./hook", false).is_err());
+        assert!(validate_webhook_url("https://metadata.google.internal./hook", false).is_err());
+        assert!(validate_webhook_url("https://[::ffff:127.0.0.1]/hook", false).is_err());
+        assert!(validate_webhook_url("https://[::ffff:169.254.169.254]/latest", false).is_err());
+        assert!(validate_webhook_url("https://[64:ff9b::127.0.0.1]/hook", false).is_err());
+        assert!(validate_webhook_url("https://user:pass@hooks.slack.com/hook", false).is_err());
         assert!(
             validate_webhook_url("https://hooks.slack.com/services/T00/B00/XXX", false).is_ok()
         );
@@ -407,34 +603,50 @@ mod tests {
     }
 
     #[test]
-    fn formats_slack_discord_and_generic_payloads() {
+    fn masks_secret_paths_in_webhook_urls() {
+        assert_eq!(
+            mask_webhook_url("https://hooks.slack.com/services/T000/B000/SECRETTOKEN"),
+            "https://hooks.slack.com/services/••••"
+        );
+    }
+
+    #[test]
+    fn formats_slack_discord_and_generic_payloads_safely() {
         let ev = CoverageAlertEvent {
             event: "gate_failed".into(),
-            project_id: "demo".into(),
-            project_name: "Demo".into(),
+            project_id: "demo app".into(),
+            project_name: "Demo <!channel> @everyone".into(),
             target: "JVM_UNIT".into(),
             source: "kover".into(),
-            branch: Some("feat/x".into()),
+            branch: Some("feat/<evil>".into()),
             commit_sha: Some("abc1234".into()),
             line_rate: 0.72,
             branch_rate: 0.65,
             previous_line_rate: Some(0.80),
             patch_line_rate: Some(0.50),
             gate_passed: false,
-            warnings: vec!["Patch coverage 50.0% is below minimum threshold 80.0%".into()],
+            warnings: vec!["Patch coverage 50.0% < 80.0%".into()],
             dashboard_url: Some("https://cov.example.com".into()),
         };
 
         let slack = format_payload(WebhookFormat::Slack, &ev);
         assert!(slack["blocks"].is_array());
-        assert!(slack["text"].as_str().unwrap().contains("72.0%"));
+        let slack_text = slack["text"].as_str().unwrap();
+        assert!(!slack_text.contains("<!channel>"));
+        assert!(slack_text.contains("&lt;!channel&gt;"));
 
         let discord = format_payload(WebhookFormat::Discord, &ev);
-        assert!(discord["embeds"].is_array());
+        assert_eq!(
+            discord["allowed_mentions"],
+            serde_json::json!({ "parse": [] })
+        );
         assert_eq!(discord["embeds"][0]["color"], 0xef4444);
+        assert_eq!(
+            discord["embeds"][0]["url"],
+            "https://cov.example.com/projects/demo%20app"
+        );
 
         let generic = format_payload(WebhookFormat::Generic, &ev);
         assert_eq!(generic["event"], "gate_failed");
-        assert_eq!(generic["project_id"], "demo");
     }
 }

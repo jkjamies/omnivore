@@ -7,8 +7,10 @@
 //! - `omnivore-dashboard healthcheck [url]`: probe `/api/v1/health` (used by Docker HEALTHCHECK)
 
 use anyhow::{Context, Result, bail};
+use omnivore_core::model::coverage::target as coverage_target;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,24 +80,43 @@ where
     }
 
     match raw[0].as_str() {
-        "serve" => Ok(Command::Serve),
+        "serve" => match raw.get(1).map(String::as_str) {
+            None => Ok(Command::Serve),
+            Some("-h" | "--help") if raw.len() == 2 => Ok(Command::Help),
+            Some(other) => bail!("Unexpected argument '{other}' for 'serve'. Run with --help."),
+        },
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
-        "healthcheck" => Ok(Command::Healthcheck {
-            url: raw.get(1).cloned(),
-        }),
-        "upload" => parse_upload_args(&raw[1..]).map(|a| Command::Upload(Box::new(a))),
+        "healthcheck" => match raw.get(1).map(String::as_str) {
+            None => Ok(Command::Healthcheck { url: None }),
+            Some("-h" | "--help") if raw.len() == 2 => Ok(Command::Help),
+            Some(url) if raw.len() == 2 && !url.starts_with('-') => Ok(Command::Healthcheck {
+                url: Some(url.to_string()),
+            }),
+            Some(other) => {
+                bail!("Unexpected argument '{other}' for 'healthcheck'. Run with --help.")
+            }
+        },
+        "upload" => parse_upload_args(&raw[1..]),
         other => bail!("Unknown subcommand '{other}'. Run with --help for usage."),
     }
 }
 
-fn parse_upload_args(args: &[String]) -> Result<UploadArgs> {
+fn parse_upload_args(args: &[String]) -> Result<Command> {
     let mut out = UploadArgs::default();
     let mut i = 0;
 
     while i < args.len() {
-        let flag = args[i].as_str();
-        let next = |idx: &mut usize, name: &str| -> Result<String> {
+        let token = args[i].as_str();
+        let (flag, inline_val) = match token.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_string())),
+            _ => (token, None),
+        };
+
+        let next = |idx: &mut usize, inline: Option<String>, name: &str| -> Result<String> {
+            if let Some(v) = inline {
+                return Ok(v);
+            }
             *idx += 1;
             args.get(*idx)
                 .cloned()
@@ -103,38 +124,58 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs> {
         };
 
         match flag {
-            "-h" | "--help" => {
-                println!("{HELP_TEXT}");
-                std::process::exit(0);
+            "-h" | "--help" => return Ok(Command::Help),
+            "--server" | "-s" => out.server = next(&mut i, inline_val, "--server")?,
+            "--project" | "--project-id" | "-p" => {
+                out.project_id = next(&mut i, inline_val, "--project")?;
             }
-            "--server" | "-s" => out.server = next(&mut i, "--server")?,
-            "--project" | "--project-id" | "-p" => out.project_id = next(&mut i, "--project")?,
-            "--project-name" => out.project_name = Some(next(&mut i, "--project-name")?),
+            "--project-name" => {
+                out.project_name = Some(next(&mut i, inline_val, "--project-name")?);
+            }
             "--file" | "-f" => {
-                let val = next(&mut i, "--file")?;
+                let val = next(&mut i, inline_val, "--file")?;
                 out.files.push(split_file_and_target(&val));
             }
-            "--format" => out.format = Some(next(&mut i, "--format")?),
-            "--api-key" => out.api_key = Some(next(&mut i, "--api-key")?),
-            "--github-token" => out.github_token = Some(next(&mut i, "--github-token")?),
-            "--branch" => out.branch = Some(next(&mut i, "--branch")?),
-            "--commit" | "--commit-sha" => out.commit_sha = Some(next(&mut i, "--commit")?),
-            "--github-repo" => out.github_repo = Some(next(&mut i, "--github-repo")?),
-            "--pr" | "--pr-number" => {
-                let v = next(&mut i, "--pr")?;
-                out.pr_number = Some(
-                    v.parse::<u64>()
-                        .with_context(|| format!("Invalid --pr value '{v}'"))?,
-                );
+            "--format" => out.format = Some(next(&mut i, inline_val, "--format")?),
+            "--api-key" => out.api_key = Some(next(&mut i, inline_val, "--api-key")?),
+            "--github-token" => {
+                out.github_token = Some(next(&mut i, inline_val, "--github-token")?);
             }
-            "--base-branch" => out.base_branch = Some(next(&mut i, "--base-branch")?),
-            "--fail-on-gate" => out.fail_on_gate = true,
+            "--branch" => out.branch = Some(next(&mut i, inline_val, "--branch")?),
+            "--commit" | "--commit-sha" => {
+                out.commit_sha = Some(next(&mut i, inline_val, "--commit")?);
+            }
+            "--github-repo" => {
+                out.github_repo = Some(next(&mut i, inline_val, "--github-repo")?);
+            }
+            "--pr" | "--pr-number" => {
+                let v = next(&mut i, inline_val, "--pr")?;
+                let parsed = v
+                    .parse::<u64>()
+                    .with_context(|| format!("Invalid --pr value '{v}'"))?;
+                if parsed == 0 || i64::try_from(parsed).is_err() {
+                    bail!("--pr must be a positive integer");
+                }
+                out.pr_number = Some(parsed);
+            }
+            "--base-branch" => {
+                out.base_branch = Some(next(&mut i, inline_val, "--base-branch")?);
+            }
+            "--fail-on-gate" => {
+                if inline_val.is_some() {
+                    bail!("--fail-on-gate does not accept a value");
+                }
+                out.fail_on_gate = true;
+            }
             other => bail!("Unknown upload flag '{other}'. Run with --help for usage."),
         }
         i += 1;
     }
 
-    if out.server.trim().is_empty() {
+    out.server = out.server.trim().to_string();
+    out.project_id = out.project_id.trim().to_string();
+
+    if out.server.is_empty() {
         out.server = env_non_empty("OMNIVORE_SERVER")
             .or_else(|| env_non_empty("OMNIVORE_DASHBOARD_URL"))
             .unwrap_or_default();
@@ -160,17 +201,17 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs> {
         out.github_repo = env_non_empty("GITHUB_REPOSITORY");
     }
 
-    if out.server.trim().is_empty() {
+    if out.server.is_empty() {
         bail!("--server (or OMNIVORE_SERVER) is required");
     }
-    if out.project_id.trim().is_empty() {
+    if out.project_id.is_empty() {
         bail!("--project is required");
     }
     if out.files.is_empty() {
         bail!("At least one --file <PATH[:TARGET]> is required");
     }
 
-    Ok(out)
+    Ok(Command::Upload(Box::new(out)))
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -180,15 +221,21 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Split `path/to/report.xml:ANDROID_INSTRUMENTED` into `(path, Some(target))`,
-/// preserving Windows drive letters like `C:\foo\report.xml` when no target is appended.
+/// Split `path/to/report.xml:ANDROID_INSTRUMENTED` into `(path, Some(target))`.
+///
+/// Preserves existing files whose names literally contain colons (e.g., ISO
+/// timestamps) and Windows drive letters like `C:\foo\report.xml`.
 pub fn split_file_and_target(spec: &str) -> (PathBuf, Option<String>) {
+    if Path::new(spec).exists() {
+        return (PathBuf::from(spec), None);
+    }
     if let Some((left, right)) = spec.rsplit_once(':')
         && !left.is_empty()
         && !right.is_empty()
         && !right.contains('/')
         && !right.contains('\\')
         && !(left.len() == 1 && left.chars().all(|c| c.is_ascii_alphabetic()))
+        && coverage_target::normalize(right).is_some()
     {
         return (PathBuf::from(left), Some(right.to_string()));
     }
@@ -235,19 +282,20 @@ fn default_true() -> bool {
 
 /// Execute `omnivore-dashboard upload`.
 pub async fn run_upload(args: UploadArgs) -> Result<()> {
+    let server = args.server.trim();
     let has_creds = args.api_key.is_some() || args.github_token.is_some();
-    validate_upload_transport(&args.server, has_creds)?;
+    validate_upload_transport(server, has_creds)?;
 
+    // Disable redirect following so custom auth headers (X-API-Key, X-GitHub-Token)
+    // can never be forwarded across origins or downgraded to plaintext HTTP.
     let client = reqwest::Client::builder()
         .user_agent(concat!("omnivore-cli/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .build()?;
 
-    let base_url = format!(
-        "{}/api/v1/ingest/coverage",
-        args.server.trim_end_matches('/')
-    );
+    let base_url = format!("{}/api/v1/ingest/coverage", server.trim_end_matches('/'));
     let project_name = args.project_name.as_deref().unwrap_or(&args.project_id);
 
     let mut failed = false;
@@ -296,7 +344,24 @@ pub async fn run_upload(args: UploadArgs) -> Result<()> {
             .await
             .with_context(|| format!("Failed to upload '{}'", path.display()))?;
         let status = resp.status();
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
         let text = resp.text().await.unwrap_or_default();
+
+        if status.is_redirection() {
+            let dest = location.unwrap_or_else(|| "<unknown>".to_string());
+            eprintln!(
+                "ERROR: server returned HTTP {} redirect to {} for {} (redirects are not followed to protect credentials; update --server)",
+                status.as_u16(),
+                dest,
+                path.display()
+            );
+            failed = true;
+            continue;
+        }
 
         if !status.is_success() {
             eprintln!(
@@ -309,29 +374,37 @@ pub async fn run_upload(args: UploadArgs) -> Result<()> {
             continue;
         }
 
-        if let Ok(parsed) = serde_json::from_str::<UploadResponse>(&text) {
-            let mut summary = format!(
-                "OK: {} [{}] id={} line={:.1}% branch={:.1}%",
-                path.display(),
-                parsed.format,
-                parsed.id,
-                parsed.line_rate * 100.0,
-                parsed.branch_rate * 100.0
-            );
-            if let Some(patch) = parsed.patch_line_rate {
-                summary.push_str(&format!(" patch={:.1}%", patch * 100.0));
-            }
-            println!("{summary}");
+        match serde_json::from_str::<UploadResponse>(&text) {
+            Ok(parsed) => {
+                let mut summary = format!(
+                    "OK: {} [{}] id={} line={:.1}% branch={:.1}%",
+                    path.display(),
+                    parsed.format,
+                    parsed.id,
+                    parsed.line_rate * 100.0,
+                    parsed.branch_rate * 100.0
+                );
+                if let Some(patch) = parsed.patch_line_rate {
+                    summary.push_str(&format!(" patch={:.1}%", patch * 100.0));
+                }
+                println!("{summary}");
 
-            for w in &parsed.warnings {
-                eprintln!("WARNING: {w}");
+                for w in &parsed.warnings {
+                    eprintln!("WARNING: {w}");
+                }
+                if args.fail_on_gate && !parsed.gate_passed {
+                    eprintln!("ERROR: coverage gate failed for {}", path.display());
+                    failed = true;
+                }
             }
-            if args.fail_on_gate && !parsed.gate_passed {
-                eprintln!("ERROR: coverage gate failed for {}", path.display());
+            Err(_) => {
+                eprintln!(
+                    "ERROR: unexpected non-JSON response (HTTP {}) from {} — check --server URL or reverse proxy auth",
+                    status.as_u16(),
+                    base_url
+                );
                 failed = true;
             }
-        } else {
-            println!("OK: {} (HTTP {})", path.display(), status.as_u16());
         }
     }
 
@@ -341,15 +414,35 @@ pub async fn run_upload(args: UploadArgs) -> Result<()> {
     Ok(())
 }
 
+/// Derive a local healthcheck URL from `BIND_ADDR` (handling IPv4, IPv6, and
+/// interface-specific addresses).
+pub fn healthcheck_url_from_bind(bind_addr: &str) -> String {
+    if let Ok(sock) = bind_addr.trim().parse::<SocketAddr>() {
+        let probe_ip = match sock.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            other => other,
+        };
+        let target = SocketAddr::new(probe_ip, sock.port());
+        return format!("http://{target}/api/v1/health");
+    }
+    let port = bind_addr
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .filter(|p| p.parse::<u16>().is_ok())
+        .unwrap_or("3000");
+    format!("http://127.0.0.1:{port}/api/v1/health")
+}
+
 /// Execute `omnivore-dashboard healthcheck [url]` for Docker/container probes.
 pub async fn run_healthcheck(explicit_url: Option<String>) -> Result<()> {
     let url = explicit_url.unwrap_or_else(|| {
         let bind = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
-        let port = bind.rsplit_once(':').map(|(_, p)| p).unwrap_or("3000");
-        format!("http://127.0.0.1:{port}/api/v1/health")
+        healthcheck_url_from_bind(&bind)
     });
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(4))
         .build()?;
@@ -367,10 +460,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_default_serve_and_help() {
+    fn parses_default_serve_help_and_rejects_extra_args() {
         assert_eq!(parse_args::<[&str; 0], &str>([]).unwrap(), Command::Serve);
         assert_eq!(parse_args(["serve"]).unwrap(), Command::Serve);
+        assert_eq!(parse_args(["serve", "--help"]).unwrap(), Command::Help);
+        assert!(parse_args(["serve", "--unknown"]).is_err());
         assert_eq!(parse_args(["--help"]).unwrap(), Command::Help);
+        assert_eq!(parse_args(["upload", "--help"]).unwrap(), Command::Help);
+        assert_eq!(
+            parse_args(["healthcheck", "--help"]).unwrap(),
+            Command::Help
+        );
+        assert!(parse_args(["healthcheck", "--unknown"]).is_err());
         assert_eq!(parse_args(["--version"]).unwrap(), Command::Version);
         assert_eq!(
             parse_args(["healthcheck"]).unwrap(),
@@ -379,21 +480,16 @@ mod tests {
     }
 
     #[test]
-    fn parses_upload_with_multiple_files_and_targets() {
+    fn parses_upload_with_equals_syntax_and_multiple_files() {
         let cmd = parse_args([
             "upload",
-            "--server",
-            "https://cov.example.com",
-            "--project",
-            "my-app",
+            "--server=https://cov.example.com",
+            "--project=my-app",
             "--file",
             "unit.xml:JVM_UNIT",
-            "--file",
-            "android.xml:ANDROID_INSTRUMENTED",
-            "--format",
-            "jacoco",
-            "--pr",
-            "42",
+            "--file=android.xml:ANDROID_INSTRUMENTED",
+            "--format=jacoco",
+            "--pr=42",
             "--fail-on-gate",
         ])
         .unwrap();
@@ -429,5 +525,25 @@ mod tests {
         assert!(validate_upload_transport("http://127.0.0.1:3000", true).is_ok());
         assert!(validate_upload_transport("http://cov.example.com", true).is_err());
         assert!(validate_upload_transport("http://cov.example.com", false).is_ok());
+    }
+
+    #[test]
+    fn healthcheck_handles_ipv4_ipv6_and_interface_bind_addrs() {
+        assert_eq!(
+            healthcheck_url_from_bind("0.0.0.0:3000"),
+            "http://127.0.0.1:3000/api/v1/health"
+        );
+        assert_eq!(
+            healthcheck_url_from_bind("[::]:4000"),
+            "http://[::1]:4000/api/v1/health"
+        );
+        assert_eq!(
+            healthcheck_url_from_bind("[::1]:3000"),
+            "http://[::1]:3000/api/v1/health"
+        );
+        assert_eq!(
+            healthcheck_url_from_bind("10.0.0.5:8080"),
+            "http://10.0.0.5:8080/api/v1/health"
+        );
     }
 }
