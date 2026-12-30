@@ -14,7 +14,7 @@ edition = "2024"
 # following packages" naming the culprit, instead of an obscure compile error —
 # and so the Dockerfile's base image pin has something to track.
 rust-version = "1.94"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 # Async runtime

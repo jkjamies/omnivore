@@ -1,21 +1,19 @@
 # Omnivore Roadmap
 
-See [features.md](features.md) for built features by tier and [future-ideas.md](future-ideas.md) for the full ideas backlog.
+See [features.md](features.md) for the complete list of implemented features.
 
-## Next Up (Free Tier)
+## Recently Completed
 
-- [ ] **Color-coded tags** — user-selectable colors per tag (requires structured tag format)
-- [x] **Coverage trend embeds** — `/embed/{project_id}/trend` for wikis/Notion/Obsidian
-- [x] **Coverage ratchet** — auto-advancing coverage floor per project, warns on regression
+- [x] **Cobertura XML parser** — 8th supported coverage format
+- [x] **PR diff / patch coverage & commit status merge gates** — intersects PR diffs with executable lines and enforces patch thresholds & ratchets
+- [x] **Read-only MCP server (`/mcp`)** — Streamable HTTP JSON-RPC endpoint exposing hotspots, uncovered line ranges, and PR patch gaps to coding agents
+- [x] **Slack / Discord / generic webhooks** — signed outbound notifications on gate failures, ratchet violations, and coverage drops
+- [x] **Unified single-binary CLI** — `omnivore-dashboard serve | upload | healthcheck`
+- [x] **Multi-arch GHCR Docker packaging & release workflow** — `ghcr.io/jkjamies/omnivore` + `docker-compose.yml` + release tarballs
 
-## Next Up (Pro Tier)
+## Up Next
 
-- [x] **API keys for upload auth** — token-based auth for CI uploads
-- [x] **GitHub OAuth login** — admin vs viewer roles, per-user source fetching
-- [ ] **Diff coverage** — coverage for only changed lines in a PR (server-side, can't be done client-side)
-
-## Next Up (Enterprise Tier)
-
-- [ ] **SSO / SAML authentication**
-- [ ] **Audit logs** — settings changes, uploads, timestamps
-- [ ] **Inline AI suggestions** — dashboard calls AI API, renders inline
+- [ ] **Color-coded tags** — user-selectable colors per tag
+- [ ] **GitHub Checks API inline annotations** — mark uncovered lines directly in PR "Files changed"
+- [ ] **GitLab MR & Bitbucket PR support** — expand PR comments/diff coverage beyond GitHub
+- [ ] **Per-project retention policies** — override global snapshot retention per project

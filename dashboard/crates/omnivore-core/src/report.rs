@@ -108,11 +108,15 @@ pub fn build_export_report(
         branch: first.and_then(|s| s.branch.clone()),
     };
 
-    let baseline_info = baseline_snapshots.iter().flatten().next().map(|s| SnapshotInfo {
-        date: s.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
-        commit_sha: s.commit_sha.clone(),
-        branch: s.branch.clone(),
-    });
+    let baseline_info = baseline_snapshots
+        .iter()
+        .flatten()
+        .next()
+        .map(|s| SnapshotInfo {
+            date: s.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+            commit_sha: s.commit_sha.clone(),
+            branch: s.branch.clone(),
+        });
 
     let mut targets = Vec::new();
     let mut total_lines: i64 = 0;
@@ -164,23 +168,35 @@ pub fn build_export_report(
     };
 
     // Compute overall deltas from baseline
-    let (overall_line_delta, overall_branch_delta) = if baseline_snapshots.iter().any(|b| b.is_some()) {
-        let mut bl_lines: i64 = 0;
-        let mut bl_covered: i64 = 0;
-        let mut bl_branches: i64 = 0;
-        let mut bl_br_covered: i64 = 0;
-        for b in baseline_snapshots.iter().flatten() {
-            bl_lines += b.lines_total;
-            bl_covered += b.lines_covered;
-            bl_branches += b.branches_total;
-            bl_br_covered += b.branches_covered;
-        }
-        let bl_line_rate = if bl_lines > 0 { bl_covered as f64 / bl_lines as f64 } else { 0.0 };
-        let bl_branch_rate = if bl_branches > 0 { bl_br_covered as f64 / bl_branches as f64 } else { 0.0 };
-        (Some(overall_line_rate - bl_line_rate), Some(overall_branch_rate - bl_branch_rate))
-    } else {
-        (None, None)
-    };
+    let (overall_line_delta, overall_branch_delta) =
+        if baseline_snapshots.iter().any(|b| b.is_some()) {
+            let mut bl_lines: i64 = 0;
+            let mut bl_covered: i64 = 0;
+            let mut bl_branches: i64 = 0;
+            let mut bl_br_covered: i64 = 0;
+            for b in baseline_snapshots.iter().flatten() {
+                bl_lines += b.lines_total;
+                bl_covered += b.lines_covered;
+                bl_branches += b.branches_total;
+                bl_br_covered += b.branches_covered;
+            }
+            let bl_line_rate = if bl_lines > 0 {
+                bl_covered as f64 / bl_lines as f64
+            } else {
+                0.0
+            };
+            let bl_branch_rate = if bl_branches > 0 {
+                bl_br_covered as f64 / bl_branches as f64
+            } else {
+                0.0
+            };
+            (
+                Some(overall_line_rate - bl_line_rate),
+                Some(overall_branch_rate - bl_branch_rate),
+            )
+        } else {
+            (None, None)
+        };
 
     // File distribution counts
     let files_with_zero_coverage = all_files.iter().filter(|f| f.line_rate < 0.005).count();
@@ -240,7 +256,10 @@ pub fn render_markdown(report: &ExportReport) -> String {
     // Snapshot info
     md.push_str(&format!("**Date:** {}\n", report.current.date));
     if let Some(sha) = &report.current.commit_sha {
-        md.push_str(&format!("**Commit:** `{}`\n", if sha.len() > 7 { &sha[..7] } else { sha }));
+        md.push_str(&format!(
+            "**Commit:** `{}`\n",
+            if sha.len() > 7 { &sha[..7] } else { sha }
+        ));
     }
     if let Some(branch) = &report.current.branch {
         md.push_str(&format!("**Branch:** {}\n", branch));
@@ -250,7 +269,10 @@ pub fn render_markdown(report: &ExportReport) -> String {
     if let Some(baseline) = &report.baseline {
         md.push_str(&format!("\n**Compared against:** {}", baseline.date));
         if let Some(sha) = &baseline.commit_sha {
-            md.push_str(&format!(" (`{}`)", if sha.len() > 7 { &sha[..7] } else { sha }));
+            md.push_str(&format!(
+                " (`{}`)",
+                if sha.len() > 7 { &sha[..7] } else { sha }
+            ));
         }
         md.push('\n');
     }
@@ -258,20 +280,33 @@ pub fn render_markdown(report: &ExportReport) -> String {
     // Overall summary
     let o = &report.overview;
     md.push_str("\n## Overview\n\n");
-    md.push_str(&format!("- **Line Coverage:** {}{}\n", fmt_pct(o.overall_line_rate), fmt_delta(o.overall_line_delta)));
-    md.push_str(&format!("- **Branch Coverage:** {}{}\n", fmt_pct(o.overall_branch_rate), fmt_delta(o.overall_branch_delta)));
-    md.push_str(&format!("- **Lines:** {} / {} covered\n", o.total_lines_covered, o.total_lines));
-    md.push_str(&format!("- **Branches:** {} / {} covered\n", o.total_branches_covered, o.total_branches));
+    md.push_str(&format!(
+        "- **Line Coverage:** {}{}\n",
+        fmt_pct(o.overall_line_rate),
+        fmt_delta(o.overall_line_delta)
+    ));
+    md.push_str(&format!(
+        "- **Branch Coverage:** {}{}\n",
+        fmt_pct(o.overall_branch_rate),
+        fmt_delta(o.overall_branch_delta)
+    ));
+    md.push_str(&format!(
+        "- **Lines:** {} / {} covered\n",
+        o.total_lines_covered, o.total_lines
+    ));
+    md.push_str(&format!(
+        "- **Branches:** {} / {} covered\n",
+        o.total_branches_covered, o.total_branches
+    ));
     md.push_str(&format!("- **Files:** {} total\n", o.total_files));
 
     // File distribution
     md.push_str("\n## File Distribution\n\n");
-    md.push_str(&format!("| >= 80% (Passing) | < 50% (Failing) | 0% (No coverage) |\n"));
+    md.push_str("| >= 80% (Passing) | < 50% (Failing) | 0% (No coverage) |\n");
     md.push_str("|---|---|---|\n");
-    md.push_str(&format!("| {} files | {} files | {} files |\n",
-        o.files_above_80_pct,
-        o.files_below_50_pct,
-        o.files_with_zero_coverage,
+    md.push_str(&format!(
+        "| {} files | {} files | {} files |\n",
+        o.files_above_80_pct, o.files_below_50_pct, o.files_with_zero_coverage,
     ));
 
     // Per-target breakdown

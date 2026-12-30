@@ -65,7 +65,8 @@ fn derive_key(raw: &str) -> Option<Key> {
     let mut hasher = Sha256::new();
     hasher.update(b"omnivore-secret-key-v1");
     hasher.update(raw.as_bytes());
-    Some(*Key::from_slice(&hasher.finalize()))
+    let digest: [u8; 32] = hasher.finalize().into();
+    Some(Key::from(digest))
 }
 
 /// Encrypt a secret for storage. Returns the value unchanged when encryption is
@@ -83,9 +84,9 @@ fn encrypt_with(key: Option<&Key>, plaintext: &str) -> String {
     let cipher = ChaCha20Poly1305::new(key);
     let mut nonce_bytes = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce_bytes).expect("system RNG unavailable");
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
 
-    match cipher.encrypt(nonce, plaintext.as_bytes()) {
+    match cipher.encrypt(&nonce, plaintext.as_bytes()) {
         Ok(ciphertext) => {
             let mut payload = Vec::with_capacity(NONCE_LEN + ciphertext.len());
             payload.extend_from_slice(&nonce_bytes);
@@ -125,9 +126,11 @@ fn decrypt_with(key: Option<&Key>, stored: &str) -> Result<String, CryptoError> 
     }
 
     let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN);
+    let nonce_arr: [u8; NONCE_LEN] = nonce_bytes.try_into().map_err(|_| CryptoError::Malformed)?;
+    let nonce = Nonce::from(nonce_arr);
     let cipher = ChaCha20Poly1305::new(key);
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+        .decrypt(&nonce, ciphertext)
         .map_err(|_| CryptoError::Undecryptable)?;
 
     String::from_utf8(plaintext).map_err(|_| CryptoError::Malformed)
@@ -157,7 +160,10 @@ mod tests {
     fn is_a_no_op_without_a_key() {
         assert_eq!(encrypt_with(None, "ghp_secret"), "ghp_secret");
         assert_eq!(decrypt_with(None, "ghp_secret").unwrap(), "ghp_secret");
-        assert!(key("   ").is_none(), "a blank passphrase means no encryption");
+        assert!(
+            key("   ").is_none(),
+            "a blank passphrase means no encryption"
+        );
     }
 
     #[test]
@@ -173,7 +179,10 @@ mod tests {
     #[test]
     fn encrypted_rows_fail_loudly_if_the_key_goes_away() {
         let stored = encrypt_with(key("k").as_ref(), "ghp_secret");
-        assert!(matches!(decrypt_with(None, &stored), Err(CryptoError::MissingKey)));
+        assert!(matches!(
+            decrypt_with(None, &stored),
+            Err(CryptoError::MissingKey)
+        ));
     }
 
     #[test]

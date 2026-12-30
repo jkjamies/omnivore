@@ -33,9 +33,7 @@ pub async fn fetch_source(
         github_repo, git_ref, file_path
     );
 
-    let mut req = client
-        .get(&url)
-        .header("User-Agent", "omnivore-dashboard");
+    let mut req = client.get(&url).header("User-Agent", "omnivore-dashboard");
 
     if let Some(token) = github_token {
         req = req.header("Authorization", format!("Bearer {}", token));
@@ -246,7 +244,8 @@ async fn get_or_fetch_tree(
     for entry in &tree_resp.tree {
         if entry.entry_type == "blob" {
             let filename = entry.path.rsplit('/').next().unwrap_or(&entry.path);
-            index.entry(filename.to_string())
+            index
+                .entry(filename.to_string())
                 .or_default()
                 .push(entry.path.clone());
         }

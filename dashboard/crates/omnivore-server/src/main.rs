@@ -1,4 +1,5 @@
 use omnivore_core::storage::Database;
+use omnivore_server::cli::{self, Command};
 use omnivore_server::{build_router, init_uptime, log_security_posture, maintenance};
 use tracing_subscriber::EnvFilter;
 
@@ -6,6 +7,24 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> anyhow::Result<()> {
     // Load .env file if present (not required)
     let _ = dotenvy::dotenv();
+
+    match cli::parse_args(std::env::args().skip(1))? {
+        Command::Help => {
+            print!("{}", cli::HELP_TEXT);
+            return Ok(());
+        }
+        Command::Version => {
+            println!("omnivore {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Command::Healthcheck { url } => {
+            return cli::run_healthcheck(url).await;
+        }
+        Command::Upload(args) => {
+            return cli::run_upload(*args).await;
+        }
+        Command::Serve => {}
+    }
 
     // Track server start time
     init_uptime();
@@ -16,8 +35,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     // Database
-    let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "sqlite:omnivore.db?mode=rwc".to_string());
+    let db_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:omnivore.db?mode=rwc".to_string());
     let db = Database::new(&db_url).await?;
     tracing::info!("Database initialized at {db_url}");
 

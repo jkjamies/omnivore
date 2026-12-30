@@ -1,15 +1,13 @@
 use crate::routes::api_auth::{authenticate_write, enforce_project_scope};
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::Json;
 use omnivore_core::model::project::{CreateProject, Project};
 use omnivore_core::storage::Database;
 use omnivore_core::validation::is_valid_repo_slug;
 use serde::Deserialize;
 
-pub async fn list_projects(
-    State(db): State<Database>,
-) -> Result<Json<Vec<Project>>, StatusCode> {
+pub async fn list_projects(State(db): State<Database>) -> Result<Json<Vec<Project>>, StatusCode> {
     db.list_projects()
         .await
         .map(Json)

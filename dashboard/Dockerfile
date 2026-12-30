@@ -30,6 +30,11 @@ RUN cargo build --release --locked
 
 # ---- Runtime stage ----
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.title="Omnivore" \
+      org.opencontainers.image.description="Self-hosted, single-binary polyglot code coverage dashboard and read-only MCP server" \
+      org.opencontainers.image.source="https://github.com/jkjamies/omnivore" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
+
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -39,7 +44,7 @@ RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin omni
 
 COPY --from=builder /app/target/release/omnivore-dashboard /usr/local/bin/
 COPY --from=builder /app/crates/omnivore-server/static /opt/omnivore/static
-COPY docker-entrypoint.sh /usr/local/bin/
+COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/
 
 RUN mkdir -p /data && chown omnivore:omnivore /data
 VOLUME ["/data"]
@@ -50,6 +55,9 @@ ENV DATABASE_URL="sqlite:/data/omnivore.db?mode=rwc"
 ENV BIND_ADDR="0.0.0.0:3000"
 ENV RUST_LOG="info"
 ENV OMNIVORE_STATIC_DIR="/opt/omnivore/static"
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["omnivore-dashboard", "healthcheck"]
 
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["omnivore-dashboard"]

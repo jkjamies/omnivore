@@ -18,9 +18,7 @@ struct HealthPage {
     last_ingest: String,
 }
 
-pub async fn health_page(
-    State(db): State<Database>,
-) -> Result<Html<String>, StatusCode> {
+pub async fn health_page(State(db): State<Database>) -> Result<Html<String>, StatusCode> {
     let uptime_secs = start_time().map(|t| t.elapsed().as_secs()).unwrap_or(0);
 
     let stats = db.get_health_stats().await.ok();
@@ -53,7 +51,9 @@ pub async fn health_page(
         last_ingest,
     };
 
-    let html = page.render().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let html = page
+        .render()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Html(html))
 }
 

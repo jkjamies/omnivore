@@ -4,6 +4,24 @@ The Omnivore Dashboard is a single Rust binary with an embedded SQLite database 
 
 ## Quick Start
 
+Pull the pre-built multi-arch image (`linux/amd64`, `linux/arm64`) from GitHub Container Registry:
+
+```sh
+docker run -d \
+  --name omnivore \
+  -p 3000:3000 \
+  -v omnivore-data:/data \
+  ghcr.io/jkjamies/omnivore:latest
+```
+
+Or run via the root [docker-compose.yml](../docker-compose.yml):
+
+```sh
+docker compose up -d
+```
+
+To build from source instead:
+
 ```sh
 cd dashboard
 docker build -t omnivore-dashboard .
@@ -14,7 +32,7 @@ docker run -d \
   omnivore-dashboard
 ```
 
-The dashboard is now running at `http://localhost:3000`.
+The dashboard is now running at `http://localhost:3000` (and the read-only MCP endpoint at `http://localhost:3000/mcp`). The image includes a built-in `HEALTHCHECK` powered by `omnivore-dashboard healthcheck`.
 
 ## Configuration
 
@@ -26,7 +44,7 @@ All configuration is via environment variables:
 | `BIND_ADDR` | `0.0.0.0:3000` | Listen address and port |
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `GITHUB_TOKEN` | *(none)* | GitHub token for PR comments and source fetching |
-| `OMNIVORE_DASHBOARD_URL` | *(none)* | Public URL for PR comment links (e.g., `https://omnivore.example.com`) |
+| `OMNIVORE_DASHBOARD_URL` | *(none)* | Public URL for PR comment & webhook links (e.g., `https://omnivore.example.com`) |
 | `OMNIVORE_RETENTION_FULL` | `30` | Number of full snapshots to retain per project+target |
 | `OMNIVORE_RETENTION_SUMMARY` | `60` | Number of summary-only snapshots to retain for trend charts |
 | `GITHUB_CLIENT_ID` | *(none)* | GitHub OAuth App client ID (enables login) |
@@ -36,14 +54,15 @@ All configuration is via environment variables:
 | `OMNIVORE_GITHUB_ORG` | *(none)* | GitHub org for admin resolution (org owners = dashboard admins) |
 | `OMNIVORE_GITHUB_SCOPES` | `read:user,read:org` | OAuth scopes. Add `repo` only for private-repo source viewing |
 | `OMNIVORE_COOKIE_SECURE` | *(auto)* | Force `Secure` on auth cookies; defaults to on when `OMNIVORE_DASHBOARD_URL` is `https://` |
-| `OMNIVORE_REQUIRE_API_KEY` | `false` | Require `X-API-Key` on all writes, even before any key exists |
+| `OMNIVORE_REQUIRE_API_KEY` | `false` | Require `X-API-Key` on all writes and `/mcp`, even before any key exists |
 | `OMNIVORE_CORS_ORIGINS` | *(same-origin)* | Comma-separated allowed origins, or `*` |
 | `OMNIVORE_MAX_UPLOAD_BYTES` | `33554432` | Maximum ingest body size (32 MiB) |
 | `OMNIVORE_RATCHET_BRANCHES` | `main,master` | Branches whose snapshots may raise a ratchet floor |
 | `OMNIVORE_RATCHET_REQUIRE_BRANCH` | `false` | When `true`, uploads with no branch never raise a ratchet floor |
-| `OMNIVORE_SECRET_KEY` | *(none)* | Encrypts stored GitHub session tokens (any passphrase; hashed to a key). Without it they are stored in plaintext |
-| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require a login to browse coverage, not just to change it |
+| `OMNIVORE_SECRET_KEY` | *(none)* | Encrypts stored GitHub session tokens and webhook secrets (any passphrase; hashed to a key) |
+| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require a login to browse coverage (and API key for `/mcp`) |
 | `OMNIVORE_ALLOW_PROJECT_AUTOCREATE` | `true` | Let ingest create a project it has not seen before |
+| `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS` | `false` | Allow private/LAN HTTP webhook URLs (blocked by default as an SSRF guard) |
 | `OMNIVORE_INGEST_RATE_LIMIT` | `60` | Ingest requests per minute per client (`0` disables) |
 
 ### Before exposing this beyond localhost
@@ -67,9 +86,10 @@ stored for logged-in users, so without it `omnivore.db` holds them in plaintext.
 Enabling it later is safe (existing sessions keep working, new ones are
 encrypted), but changing or losing it logs everyone out.
 
-Note that coverage numbers and file paths stay world-readable even with OAuth
-on — only mutations are gated. Put an authenticating reverse proxy in front if
-that is not acceptable. See `dashboard/README.md#security-model`.
+Note that by default coverage numbers and file paths stay readable even with
+OAuth on — set `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` (or put an authenticating
+reverse proxy in front) to require authentication for browsing and `/mcp`. See
+`dashboard/README.md#security-model`.
 
 The server runs as an unprivileged user (uid 10001) and writes only to
 `/data`. See [Data Persistence](#data-persistence) for how ownership of bind

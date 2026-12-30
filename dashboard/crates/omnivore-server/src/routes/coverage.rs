@@ -1,13 +1,15 @@
 use axum::{
+    Json,
     extract::{Path, Query, State},
     http::StatusCode,
-    Json,
 };
 use omnivore_core::github;
-use omnivore_core::model::coverage::{target as coverage_target, CoverageSnapshot, DependencyGraph};
+use omnivore_core::model::coverage::{
+    CoverageSnapshot, DependencyGraph, target as coverage_target,
+};
 use omnivore_core::parsers::{
-    cobertura_xml, go_coverprofile, jacoco_xml, lcov, llvm_cov, omnivore_json, python_coverage,
-    CoverageFormat, IngestMeta,
+    CoverageFormat, IngestMeta, cobertura_xml, go_coverprofile, jacoco_xml, lcov, llvm_cov,
+    omnivore_json, python_coverage,
 };
 use omnivore_core::storage::Database;
 use serde::{Deserialize, Serialize};
@@ -62,9 +64,7 @@ pub async fn ingest_coverage(
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(addr)| addr.ip());
-    crate::routes::rate_limit::check(&crate::routes::rate_limit::client_key(
-        &headers, peer_ip,
-    ))?;
+    crate::routes::rate_limit::check(&crate::routes::rate_limit::client_key(&headers, peer_ip))?;
 
     let validated_key = crate::routes::api_auth::authenticate_write(&db, &headers).await?;
 
@@ -100,25 +100,33 @@ pub async fn ingest_coverage(
 
     let (report, snapshot) = match format {
         CoverageFormat::Omnivore => {
-            omnivore_json::parse_with_target(&body, target_override.as_deref())
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid omnivore JSON: {e}")))?
+            omnivore_json::parse_with_target(&body, target_override.as_deref()).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid omnivore JSON: {e}"),
+                )
+            })?
         }
-        CoverageFormat::Lcov => {
-            lcov::parse(&body, &meta)
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid lcov: {e}")))?
-        }
-        CoverageFormat::LlvmCov => {
-            llvm_cov::parse(&body, &meta)
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid llvm-cov export: {e}")))?
-        }
-        CoverageFormat::GoCoverprofile => {
-            go_coverprofile::parse(&body, &meta)
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid Go coverprofile: {e}")))?
-        }
-        CoverageFormat::PythonCoverage => {
-            python_coverage::parse(&body, &meta)
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid Python coverage.py JSON: {e}")))?
-        }
+        CoverageFormat::Lcov => lcov::parse(&body, &meta)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid lcov: {e}")))?,
+        CoverageFormat::LlvmCov => llvm_cov::parse(&body, &meta).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid llvm-cov export: {e}"),
+            )
+        })?,
+        CoverageFormat::GoCoverprofile => go_coverprofile::parse(&body, &meta).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid Go coverprofile: {e}"),
+            )
+        })?,
+        CoverageFormat::PythonCoverage => python_coverage::parse(&body, &meta).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid Python coverage.py JSON: {e}"),
+            )
+        })?,
         CoverageFormat::Jacoco | CoverageFormat::Kover => {
             // JaCoCo XML doesn't encode its execution environment; default to
             // JVM unit coverage, overridable via ?target=. Provenance comes from
@@ -126,20 +134,23 @@ pub async fn ingest_coverage(
             let target = target_override
                 .as_deref()
                 .unwrap_or(coverage_target::JVM_UNIT);
-            jacoco_xml::parse(&body, &meta, target, format.source())
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JaCoCo/Kover XML: {e}")))?
+            jacoco_xml::parse(&body, &meta, target, format.source()).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid JaCoCo/Kover XML: {e}"),
+                )
+            })?
         }
-        CoverageFormat::Cobertura => {
-            cobertura_xml::parse(&body, &meta)
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid Cobertura XML: {e}")))?
-        }
+        CoverageFormat::Cobertura => cobertura_xml::parse(&body, &meta).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid Cobertura XML: {e}"),
+            )
+        })?,
     };
 
     // Project-scoped key: verify it matches the project being uploaded to
-    crate::routes::api_auth::enforce_project_scope(
-        validated_key.as_ref(),
-        &snapshot.project_id,
-    )?;
+    crate::routes::api_auth::enforce_project_scope(validated_key.as_ref(), &snapshot.project_id)?;
 
     // Closed mode: say plainly that the project is unknown, rather than let
     // ingest_snapshot refuse it and surface as a 500. A mistyped project_id in
@@ -147,7 +158,10 @@ pub async fn ingest_coverage(
     if !db.allows_project_autocreate() {
         let exists = db.get_project(&snapshot.project_id).await.map_err(|e| {
             tracing::error!(error = %e, "Project lookup failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to look up project".to_string())
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to look up project".to_string(),
+            )
         })?;
         if exists.is_none() {
             return Err((
@@ -160,6 +174,44 @@ pub async fn ingest_coverage(
             ));
         }
     }
+
+    // Validate optional PR number early so SQLite i64 casts never overflow or store 0.
+    if let Some(pr) = params.pr_number
+        && (pr == 0 || i64::try_from(pr).is_err())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid pr_number: must be a positive integer".to_string(),
+        ));
+    }
+
+    // Capture previous line rate on the same branch & series (falling back to
+    // branch-agnostic lookup only when branch is unset) so feature-branch
+    // uploads never trigger false coverage_drop alerts on main.
+    let previous_line_rate = match snapshot.branch.as_deref().filter(|b| !b.is_empty()) {
+        Some(branch) => db
+            .get_snapshot_summaries_by_series_and_branch(
+                &snapshot.project_id,
+                &snapshot.target,
+                &snapshot.source,
+                branch,
+                1,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .map(|s| s.line_rate),
+        None => db
+            .get_latest_snapshot_summary_by_series(
+                &snapshot.project_id,
+                &snapshot.target,
+                &snapshot.source,
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.line_rate),
+    };
 
     let project_name = report.project.name.clone();
     let ratchet = db.ingest_snapshot(&snapshot, Some(&project_name))
@@ -181,7 +233,8 @@ pub async fn ingest_coverage(
         if let Some(floor) = ratchet.line_floor {
             warnings.push(format!(
                 "Line coverage {:.1}% is below ratchet floor {:.1}%",
-                snapshot.line_rate * 100.0, floor * 100.0
+                snapshot.line_rate * 100.0,
+                floor * 100.0
             ));
         }
     }
@@ -190,7 +243,8 @@ pub async fn ingest_coverage(
         if let Some(floor) = ratchet.branch_floor {
             warnings.push(format!(
                 "Branch coverage {:.1}% is below ratchet floor {:.1}%",
-                snapshot.branch_rate * 100.0, floor * 100.0
+                snapshot.branch_rate * 100.0,
+                floor * 100.0
             ));
         }
     }
@@ -198,7 +252,12 @@ pub async fn ingest_coverage(
     let mut patch_line_rate: Option<f64> = None;
 
     // GitHub integration: PR diff/patch coverage, PR comment, and commit status check.
-    if let Some(repo) = params.github_repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(repo) = params
+        .github_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         // The caller names the repo, and the server may hold a GITHUB_TOKEN with
         // write access to many repositories. Without a check, anyone able to reach
         // ingest could make the dashboard post arbitrary comments/statuses anywhere
@@ -240,12 +299,14 @@ pub async fn ingest_coverage(
 
         if let Some(token) = github_token {
             let client = github::GitHubClient::new(token, None);
-            let dashboard_url = std::env::var("OMNIVORE_DASHBOARD_URL").ok();
+            let dashboard_url = omnivore_core::webhooks::public_dashboard_url();
 
             // Compute PR diff / patch coverage when a PR number is provided.
+            let mut pr_diff_fetched = false;
             let patch_coverage = if let Some(pr_number) = params.pr_number {
                 match client.get_pr_changed_lines(repo, pr_number).await {
                     Ok(changed_files) => {
+                        pr_diff_fetched = true;
                         let source_root = project_record
                             .as_ref()
                             .and_then(|p| p.source_root.as_deref());
@@ -262,18 +323,45 @@ pub async fn ingest_coverage(
 
             if let Some(ref patch) = patch_coverage {
                 patch_line_rate = Some(patch.line_rate);
-                if let Some(min_patch) = project_record.as_ref().and_then(|p| p.patch_threshold) {
-                    if patch.line_rate < min_patch {
-                        gate_passed = false;
-                        warnings.push(format!(
-                            "Patch coverage {:.1}% ({}/{}) is below minimum threshold {:.1}%",
-                            patch.line_rate * 100.0,
-                            patch.lines_covered,
-                            patch.lines_total,
-                            min_patch * 100.0,
-                        ));
-                    }
+                if let Some(pr_number) = params.pr_number
+                    && let Err(e) = db
+                        .upsert_pr_patch_coverage(
+                            &snapshot.project_id,
+                            pr_number,
+                            &snapshot.target,
+                            &snapshot.source,
+                            snapshot.commit_sha.as_deref(),
+                            snapshot.branch.as_deref(),
+                            patch,
+                        )
+                        .await
+                {
+                    tracing::warn!(error = %e, "Failed to persist PR patch coverage");
                 }
+                if let Some(min_patch) = project_record.as_ref().and_then(|p| p.patch_threshold)
+                    && patch.line_rate < min_patch
+                {
+                    gate_passed = false;
+                    warnings.push(format!(
+                        "Patch coverage {:.1}% ({}/{}) is below minimum threshold {:.1}%",
+                        patch.line_rate * 100.0,
+                        patch.lines_covered,
+                        patch.lines_total,
+                        min_patch * 100.0,
+                    ));
+                }
+            } else if pr_diff_fetched
+                && let Some(pr_number) = params.pr_number
+                && let Err(e) = db
+                    .delete_pr_patch_coverage(
+                        &snapshot.project_id,
+                        pr_number,
+                        &snapshot.target,
+                        &snapshot.source,
+                    )
+                    .await
+            {
+                tracing::warn!(error = %e, "Failed to clear stale PR patch coverage");
             }
 
             // Post or update the series-scoped PR comment.
@@ -335,13 +423,15 @@ pub async fn ingest_coverage(
                         patch.lines_total,
                     ));
                 }
-                if !gate_passed {
-                    if let Some(first_warn) = warnings.first() {
-                        desc.push_str(&format!(" — {first_warn}"));
-                    }
+                if !gate_passed && let Some(first_warn) = warnings.first() {
+                    desc.push_str(&format!(" — {first_warn}"));
                 }
                 let target_url = dashboard_url.as_deref().map(|u| {
-                    format!("{}/projects/{}", u.trim_end_matches('/'), snapshot.project_id)
+                    format!(
+                        "{}/projects/{}",
+                        u.trim_end_matches('/'),
+                        snapshot.project_id
+                    )
                 });
                 if let Err(e) = client
                     .post_commit_status(repo, sha, state, &desc, target_url.as_deref(), &context)
@@ -357,6 +447,51 @@ pub async fn ingest_coverage(
             );
         }
     }
+
+    // Fire outbound webhook alerts asynchronously so slow receivers never stall CI uploads.
+    let mut alert_events = Vec::new();
+    let dashboard_url = omnivore_core::webhooks::public_dashboard_url();
+    let make_event = |kind: &str| omnivore_core::webhooks::CoverageAlertEvent {
+        event: kind.to_string(),
+        project_id: snapshot.project_id.clone(),
+        project_name: project_name.clone(),
+        target: snapshot.target.clone(),
+        source: snapshot.source.clone(),
+        branch: snapshot.branch.clone(),
+        commit_sha: snapshot.commit_sha.clone(),
+        line_rate: snapshot.line_rate,
+        branch_rate: snapshot.branch_rate,
+        previous_line_rate,
+        patch_line_rate,
+        gate_passed,
+        warnings: warnings.clone(),
+        dashboard_url: dashboard_url.clone(),
+    };
+    if !gate_passed {
+        alert_events.push(make_event("gate_failed"));
+    }
+    if ratchet.line_floor_violated || ratchet.branch_floor_violated {
+        alert_events.push(make_event("ratchet_violated"));
+    }
+    if let Some(prev) = previous_line_rate
+        && snapshot.line_rate + 0.0005 < prev
+    {
+        alert_events.push(make_event("coverage_drop"));
+    }
+    if alert_events.is_empty() {
+        // Still allow webhooks subscribed to `all` to receive routine ingest updates.
+        alert_events.push(make_event("ingest"));
+    }
+    let db_for_hooks = db.clone();
+    let project_id_for_hooks = snapshot.project_id.clone();
+    tokio::spawn(async move {
+        omnivore_core::webhooks::dispatch_for_events(
+            &db_for_hooks,
+            &project_id_for_hooks,
+            &alert_events,
+        )
+        .await;
+    });
 
     Ok((
         StatusCode::CREATED,
@@ -435,8 +570,12 @@ async fn resolve_series(
     let matches: Vec<&(String, String)> = series
         .iter()
         .filter(|(t, s)| {
-            params.target().is_none_or(|want| want.eq_ignore_ascii_case(t))
-                && params.source().is_none_or(|want| want.eq_ignore_ascii_case(s))
+            params
+                .target()
+                .is_none_or(|want| want.eq_ignore_ascii_case(t))
+                && params
+                    .source()
+                    .is_none_or(|want| want.eq_ignore_ascii_case(s))
         })
         .collect();
 
@@ -464,8 +603,12 @@ pub(crate) async fn resolve_series_or_newest(
             let series = db.get_series_for_project(project_id).await.ok()?;
             let mut newest: Option<((String, String), chrono::DateTime<chrono::Utc>)> = None;
             for (t, s) in series.into_iter().filter(|(t, s)| {
-                params.target().is_none_or(|want| want.eq_ignore_ascii_case(t))
-                    && params.source().is_none_or(|want| want.eq_ignore_ascii_case(s))
+                params
+                    .target()
+                    .is_none_or(|want| want.eq_ignore_ascii_case(t))
+                    && params
+                        .source()
+                        .is_none_or(|want| want.eq_ignore_ascii_case(s))
             }) {
                 let Ok(Some(latest)) = db
                     .get_latest_snapshot_summary_by_series(project_id, &t, &s)
@@ -473,7 +616,10 @@ pub(crate) async fn resolve_series_or_newest(
                 else {
                     continue;
                 };
-                if newest.as_ref().is_none_or(|(_, at)| latest.created_at > *at) {
+                if newest
+                    .as_ref()
+                    .is_none_or(|(_, at)| latest.created_at > *at)
+                {
                     newest = Some(((t, s), latest.created_at));
                 }
             }
@@ -508,7 +654,10 @@ pub async fn get_trend(
     Query(params): Query<TrendParams>,
 ) -> Result<Json<Vec<TrendPoint>>, StatusCode> {
     let limit = params.limit.unwrap_or(30).clamp(1, 1000);
-    let series = SeriesParams { target: params.target, source: params.source };
+    let series = SeriesParams {
+        target: params.target,
+        source: params.source,
+    };
     let (target, source) = resolve_series(&db, &project_id, &series).await?;
 
     let snapshots = db
@@ -598,7 +747,9 @@ pub async fn get_dependencies(
         .dependencies_json
         .as_deref()
         .ok_or(StatusCode::NOT_FOUND)
-        .and_then(|json| serde_json::from_str(json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR))?;
+        .and_then(|json| {
+            serde_json::from_str(json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        })?;
 
     Ok(Json(graph))
 }

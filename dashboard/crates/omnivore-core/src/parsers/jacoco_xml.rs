@@ -247,15 +247,15 @@ fn ratio(covered: i64, total: i64) -> f64 {
 /// so the first `>` terminates it).
 fn strip_prolog(xml: &str) -> &str {
     let mut s = xml.trim_start();
-    if s.starts_with("<?xml") {
-        if let Some(end) = s.find("?>") {
-            s = s[end + 2..].trim_start();
-        }
+    if s.starts_with("<?xml")
+        && let Some(end) = s.find("?>")
+    {
+        s = s[end + 2..].trim_start();
     }
-    if s.starts_with("<!DOCTYPE") {
-        if let Some(end) = s.find('>') {
-            s = s[end + 1..].trim_start();
-        }
+    if s.starts_with("<!DOCTYPE")
+        && let Some(end) = s.find('>')
+    {
+        s = s[end + 1..].trim_start();
     }
     s
 }
@@ -317,8 +317,18 @@ mod tests {
         assert_eq!(report.files[0].path, "com/example/app/Calculator.kt");
         // Three <line> entries; line 7 is missed (ci=0).
         assert_eq!(report.files[0].lines.len(), 3);
-        assert!(report.files[0].lines.iter().any(|l| l.line_number == 7 && l.hit_count == 0));
-        assert!(report.files[0].lines.iter().any(|l| l.line_number == 5 && l.hit_count == 4));
+        assert!(
+            report.files[0]
+                .lines
+                .iter()
+                .any(|l| l.line_number == 7 && l.hit_count == 0)
+        );
+        assert!(
+            report.files[0]
+                .lines
+                .iter()
+                .any(|l| l.line_number == 5 && l.hit_count == 4)
+        );
 
         // Report-level counters: 2/3 lines, 1/2 branches.
         assert_eq!(snapshot.lines_covered, 2);
@@ -343,8 +353,7 @@ mod tests {
           </package>
         </report>"#;
         let meta = IngestMeta::default();
-        let (report, snapshot) =
-            parse(xml, &meta, target::JVM_UNIT, source::JACOCO).unwrap();
+        let (report, snapshot) = parse(xml, &meta, target::JVM_UNIT, source::JACOCO).unwrap();
         assert_eq!(report.files[0].path, "Main.kt");
         assert_eq!(report.project.id, "jacoco-project");
         assert_eq!(snapshot.source, source::JACOCO);
@@ -380,8 +389,7 @@ mod tests {
           </package>
         </report>"#;
         let meta = IngestMeta::default();
-        let (report, snapshot) =
-            parse(xml, &meta, target::JVM_UNIT, source::JACOCO).unwrap();
+        let (report, snapshot) = parse(xml, &meta, target::JVM_UNIT, source::JACOCO).unwrap();
         // covered = 1 + 2 = 3; total = (1+1) + (0+2) = 4.
         assert_eq!(snapshot.branches_covered, 3);
         assert_eq!(snapshot.branches_total, 4);

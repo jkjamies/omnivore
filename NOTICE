@@ -1,0 +1,15 @@
+Omnivore
+Copyright (c) 2026 jkjamies
+
+This software is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0-only). See the LICENSE file in the repository root for full terms.
+
+Summary of key obligations:
+- You may self-host, inspect, and modify this software freely under AGPL-3.0.
+- Any modified version that you distribute or make accessible to users over a
+  network MUST preserve this copyright notice and make the complete
+  corresponding source code available under AGPL-3.0.
+- You may not relicense, close-source, or strip attribution from this work.
+
+All rights not expressly granted under AGPL-3.0-only are reserved by the
+copyright holder.

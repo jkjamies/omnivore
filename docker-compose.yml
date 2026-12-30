@@ -1,0 +1,41 @@
+# Omnivore — Self-hosted polyglot code coverage dashboard + read-only MCP server
+#
+# Quick start:
+#   docker compose up -d
+#
+# Dashboard: http://localhost:3000
+# MCP endpoint: http://localhost:3000/mcp
+#
+# To build from source instead of pulling the pre-built image, comment out `image:`
+# and uncomment `build:`.
+
+services:
+  omnivore:
+    image: ghcr.io/jkjamies/omnivore:latest
+    # build:
+    #   context: ./dashboard
+    #   dockerfile: Dockerfile
+    container_name: omnivore
+    ports:
+      - "${OMNIVORE_PORT:-3000}:3000"
+    volumes:
+      - omnivore-data:/data
+    environment:
+      DATABASE_URL: sqlite:/data/omnivore.db?mode=rwc
+      BIND_ADDR: 0.0.0.0:3000
+      RUST_LOG: ${RUST_LOG:-info}
+      # Public URL for PR comment links and HTTPS Secure cookies:
+      # OMNIVORE_DASHBOARD_URL: https://coverage.example.com
+      # Hardening (recommended when exposed beyond localhost):
+      # OMNIVORE_REQUIRE_API_KEY: "true"
+      # OMNIVORE_REQUIRE_LOGIN_TO_VIEW: "true"
+      # OMNIVORE_ALLOW_PROJECT_AUTOCREATE: "false"
+      # OMNIVORE_SECRET_KEY: "" # Generate with: openssl rand -base64 32
+      # GitHub OAuth (optional):
+      # GITHUB_CLIENT_ID: ""
+      # GITHUB_CLIENT_SECRET: ""
+      # OMNIVORE_ADMIN_USERS: "your-github-username"
+    restart: unless-stopped
+
+volumes:
+  omnivore-data:

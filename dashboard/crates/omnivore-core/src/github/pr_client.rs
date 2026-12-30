@@ -127,12 +127,7 @@ impl GitHubClient {
         Ok(None)
     }
 
-    async fn create_comment(
-        &self,
-        repo: &str,
-        pr_number: u64,
-        body: &str,
-    ) -> Result<(), String> {
+    async fn create_comment(&self, repo: &str, pr_number: u64, body: &str) -> Result<(), String> {
         let url = format!(
             "{}/repos/{}/issues/{}/comments",
             self.api_base, repo, pr_number
@@ -161,12 +156,7 @@ impl GitHubClient {
         Ok(())
     }
 
-    async fn update_comment(
-        &self,
-        repo: &str,
-        comment_id: i64,
-        body: &str,
-    ) -> Result<(), String> {
+    async fn update_comment(&self, repo: &str, comment_id: i64, body: &str) -> Result<(), String> {
         let url = format!(
             "{}/repos/{}/issues/comments/{}",
             self.api_base, repo, comment_id

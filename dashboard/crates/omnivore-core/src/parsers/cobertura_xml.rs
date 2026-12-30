@@ -19,8 +19,8 @@
 //! declaration and DOCTYPE prolog before deserializing.
 
 use crate::model::coverage::{
-    source, target, CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport,
-    ProjectInfo,
+    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport, ProjectInfo,
+    source, target,
 };
 use crate::parsers::{IngestMeta, ParseError};
 use serde::Deserialize;
@@ -122,16 +122,15 @@ pub fn parse(
                                 .branch
                                 .as_deref()
                                 .is_some_and(|b| b.eq_ignore_ascii_case("true"));
-                            if is_branch {
-                                if let Some((covered, total)) = line
+                            if is_branch
+                                && let Some((covered, total)) = line
                                     .condition_coverage
                                     .as_deref()
                                     .and_then(parse_condition_coverage)
-                                {
-                                    let b_entry = accum.branches.entry(line.number).or_insert((0, 0));
-                                    b_entry.0 = b_entry.0.max(covered);
-                                    b_entry.1 = b_entry.1.max(total);
-                                }
+                            {
+                                let b_entry = accum.branches.entry(line.number).or_insert((0, 0));
+                                b_entry.0 = b_entry.0.max(covered);
+                                b_entry.1 = b_entry.1.max(total);
                             }
                         }
                     }
@@ -188,20 +187,22 @@ pub fn parse(
 
     // Fall back to top-level Cobertura branch attributes if per-line
     // condition-coverage attributes were omitted by the producer.
-    if total_branches == 0 {
-        if let (Some(bc), Some(bv)) = (cov.branches_covered, cov.branches_valid) {
-            if bv > 0 {
-                total_branches_covered = bc;
-                total_branches = bv;
-            }
-        }
+    if total_branches == 0
+        && let (Some(bc), Some(bv)) = (cov.branches_covered, cov.branches_valid)
+        && bv > 0
+    {
+        total_branches_covered = bc;
+        total_branches = bv;
     }
 
     let project_id = meta
         .project_id
         .clone()
         .unwrap_or_else(|| "unknown".to_string());
-    let project_name = meta.project_name.clone().unwrap_or_else(|| project_id.clone());
+    let project_name = meta
+        .project_name
+        .clone()
+        .unwrap_or_else(|| project_id.clone());
     let report_target = meta
         .target
         .clone()
@@ -369,7 +370,11 @@ mod tests {
         assert_eq!(report.files[0].path, "src/User.cs");
         assert_eq!(snap.lines_total, 3);
         assert_eq!(snap.lines_covered, 2);
-        let l11 = report.files[0].lines.iter().find(|l| l.line_number == 11).unwrap();
+        let l11 = report.files[0]
+            .lines
+            .iter()
+            .find(|l| l.line_number == 11)
+            .unwrap();
         assert_eq!(l11.hit_count, 4);
     }
 

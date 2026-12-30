@@ -257,6 +257,78 @@
   </form>
 </div>
 
+<div class="card">
+  <div class="card-header">
+    <h2>Webhook Notifications</h2>
+  </div>
+  <p class="settings-hint">Project-scoped Slack, Discord, or generic HTTPS webhooks fire only for this project.</p>
+
+  {% if webhooks.is_empty() %}
+    <p class="settings-hint" style="font-style:italic;">No project webhooks configured. Global webhooks (from Settings) also apply.</p>
+  {% else %}
+    <table class="api-keys-table">
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Format</th>
+          <th>Events</th>
+          <th>Signing</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for hook in &webhooks %}
+        <tr>
+          <td>{{ hook.name }}<br><span class="mono" style="font-size:0.8em;opacity:0.75;">{{ hook.url }}</span></td>
+          <td>{{ hook.format }}</td>
+          <td class="mono">{{ hook.events }}</td>
+          <td>{% if hook.has_secret %}HMAC-SHA256{% else %}None{% endif %}</td>
+          <td style="white-space:nowrap;">
+            <form method="post" action="/projects/{{ project.id }}/webhooks/{{ hook.id }}/test" style="display:inline;">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-secondary btn-sm">Test</button>
+            </form>
+            <form method="post" action="/projects/{{ project.id }}/webhooks/{{ hook.id }}/delete" style="display:inline;" data-confirm="Delete webhook &quot;{{ hook.name }}&quot;?">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+
+  <form method="post" action="/projects/{{ project.id }}/webhooks" class="settings-form" style="margin-top:16px;">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="settings-field">
+      <label for="pwh_name">Name</label>
+      <input type="text" id="pwh_name" name="name" placeholder="e.g., Team Discord" required>
+    </div>
+    <div class="settings-field">
+      <label for="pwh_url">Endpoint URL</label>
+      <input type="url" id="pwh_url" name="url" placeholder="https://discord.com/api/webhooks/..." required>
+    </div>
+    <div class="settings-field">
+      <label for="pwh_format">Format</label>
+      <select id="pwh_format" name="format">
+        <option value="slack">Slack</option>
+        <option value="discord">Discord</option>
+        <option value="generic">Generic JSON</option>
+      </select>
+    </div>
+    <div class="settings-field">
+      <label for="pwh_events">Events (comma-separated)</label>
+      <input type="text" id="pwh_events" name="events" value="gate_failed,ratchet_violated" placeholder="gate_failed,ratchet_violated,coverage_drop,all">
+    </div>
+    <div class="settings-field">
+      <label for="pwh_secret">HMAC Secret (optional)</label>
+      <input type="password" id="pwh_secret" name="secret" placeholder="Optional X-Omnivore-Signature-256 secret">
+    </div>
+    <button type="submit" class="btn">Add Webhook</button>
+  </form>
+</div>
+
 <div class="card card-danger">
   <div class="card-header">
     <h2>Danger Zone</h2>

@@ -4,8 +4,8 @@ mod pr_client;
 pub mod source;
 
 pub use comment::{
-    comment_marker, generate_comment, generate_comment_full, generate_comment_with_thresholds,
-    CommentThresholds,
+    CommentThresholds, comment_marker, generate_comment, generate_comment_full,
+    generate_comment_with_thresholds,
 };
-pub use diff::{compute_patch_coverage, PatchCoverage, PatchFileUncovered};
+pub use diff::{PatchCoverage, PatchFileUncovered, compute_patch_coverage};
 pub use pr_client::GitHubClient;

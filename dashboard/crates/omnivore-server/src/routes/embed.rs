@@ -3,7 +3,7 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use omnivore_core::storage::Database;
 
-use super::coverage::{resolve_series_or_newest, SeriesParams};
+use super::coverage::{SeriesParams, resolve_series_or_newest};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -40,7 +40,10 @@ pub async fn trend_embed(
 
     // One series only: mixing them interleaves unrelated measurements (unit
     // vs instrumented, agent vs Kover) into a meaningless zig-zag.
-    let selection = SeriesParams { target: params.target.clone(), source: params.source.clone() };
+    let selection = SeriesParams {
+        target: params.target.clone(),
+        source: params.source.clone(),
+    };
     let snapshots = match resolve_series_or_newest(&db, &project_id, &selection).await {
         Some((target, source)) => db
             .get_snapshot_summaries_by_series(&project_id, &target, &source, limit)
@@ -63,12 +66,24 @@ pub async fn trend_embed(
     let global = db.get_global_settings().await.unwrap_or_default();
     let (threshold, warn_threshold) = match metric {
         "branch" => (
-            project.as_ref().and_then(|p| p.branch_threshold).unwrap_or(global.default_branch_threshold),
-            project.as_ref().and_then(|p| p.branch_warn_threshold).unwrap_or(global.default_branch_warn_threshold),
+            project
+                .as_ref()
+                .and_then(|p| p.branch_threshold)
+                .unwrap_or(global.default_branch_threshold),
+            project
+                .as_ref()
+                .and_then(|p| p.branch_warn_threshold)
+                .unwrap_or(global.default_branch_warn_threshold),
         ),
         _ => (
-            project.as_ref().and_then(|p| p.line_threshold).unwrap_or(global.default_line_threshold),
-            project.as_ref().and_then(|p| p.line_warn_threshold).unwrap_or(global.default_line_warn_threshold),
+            project
+                .as_ref()
+                .and_then(|p| p.line_threshold)
+                .unwrap_or(global.default_line_threshold),
+            project
+                .as_ref()
+                .and_then(|p| p.line_warn_threshold)
+                .unwrap_or(global.default_line_warn_threshold),
         ),
     };
 
@@ -136,6 +151,7 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_trend_svg(
     rates: &[f64],
     project_name: &str,
@@ -155,9 +171,21 @@ fn render_trend_svg(
 
     // Colors
     let (bg, text_color, grid_color, line_color, fill_color) = if dark {
-        ("#1a1d27", "#e4e6eb", "#2d3041", "#4361ee", "rgba(67,97,238,0.15)")
+        (
+            "#1a1d27",
+            "#e4e6eb",
+            "#2d3041",
+            "#4361ee",
+            "rgba(67,97,238,0.15)",
+        )
     } else {
-        ("#ffffff", "#1a1a2e", "#dee2e6", "#4361ee", "rgba(67,97,238,0.1)")
+        (
+            "#ffffff",
+            "#1a1a2e",
+            "#dee2e6",
+            "#4361ee",
+            "rgba(67,97,238,0.1)",
+        )
     };
     let green = "#2ecc71";
     let yellow = "#f39c12";
@@ -185,9 +213,7 @@ fn render_trend_svg(
             padding_left + (i as f64 / (rates.len() - 1) as f64) * chart_w
         }
     };
-    let to_y = |v: f64| -> f64 {
-        padding_top + (1.0 - (v - y_min) / (y_max - y_min)) * chart_h
-    };
+    let to_y = |v: f64| -> f64 { padding_top + (1.0 - (v - y_min) / (y_max - y_min)) * chart_h };
 
     // Build polyline points
     let line_points: String = rates

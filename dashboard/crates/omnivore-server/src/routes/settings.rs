@@ -1,13 +1,16 @@
+#![allow(clippy::result_large_err)]
+
 use crate::routes::csrf;
 use askama::Template;
+use axum::Form;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::Form;
 use axum_extra::extract::cookie::CookieJar;
 use omnivore_core::model::api_key::{ApiKey, ApiKeyCreated};
 use omnivore_core::model::project::Project;
 use omnivore_core::model::settings::GlobalSettings;
+use omnivore_core::model::webhook::Webhook;
 use omnivore_core::storage::Database;
 use serde::Deserialize;
 
@@ -26,6 +29,7 @@ pub struct CsrfOnlyForm {
 struct SettingsPage {
     settings: GlobalSettings,
     api_keys: Vec<ApiKey>,
+    webhooks: Vec<Webhook>,
     /// Anti-CSRF token echoed into every form on the page.
     csrf_token: String,
 }
@@ -64,18 +68,20 @@ pub async fn settings_page(
     jar: CookieJar,
 ) -> Result<(CookieJar, Html<String>), StatusCode> {
     let (jar, csrf_token) = csrf::issue(jar);
-    let settings = db
-        .get_global_settings()
-        .await
-        .unwrap_or_default();
+    let settings = db.get_global_settings().await.unwrap_or_default();
 
-    let api_keys = db
-        .list_api_keys(None)
-        .await
-        .unwrap_or_default();
+    let api_keys = db.list_api_keys(None).await.unwrap_or_default();
+    let webhooks = db.list_webhooks(None).await.unwrap_or_default();
 
-    let page = SettingsPage { settings, api_keys, csrf_token };
-    let html = page.render().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let page = SettingsPage {
+        settings,
+        api_keys,
+        webhooks,
+        csrf_token,
+    };
+    let html = page
+        .render()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((jar, Html(html)))
 }
 
@@ -170,6 +176,7 @@ struct ProjectSettingsPage {
     project: Project,
     global_settings: GlobalSettings,
     api_keys: Vec<ApiKey>,
+    webhooks: Vec<Webhook>,
     /// Anti-CSRF token echoed into every form on the page.
     csrf_token: String,
 }
@@ -179,41 +186,67 @@ impl ProjectSettingsPage {
         self.project.ratchet_enabled
     }
     fn ratchet_line_floor_pct(&self) -> String {
-        self.project.ratchet_line_floor
+        self.project
+            .ratchet_line_floor
             .map(|v| format!("{:.1}", v * 100.0))
             .unwrap_or_default()
     }
     fn ratchet_branch_floor_pct(&self) -> String {
-        self.project.ratchet_branch_floor
+        self.project
+            .ratchet_branch_floor
             .map(|v| format!("{:.1}", v * 100.0))
             .unwrap_or_default()
     }
     fn project_line_pct(&self) -> String {
-        self.project.line_threshold.map(|v| format!("{:.0}", v * 100.0)).unwrap_or_default()
+        self.project
+            .line_threshold
+            .map(|v| format!("{:.0}", v * 100.0))
+            .unwrap_or_default()
     }
     fn project_branch_pct(&self) -> String {
-        self.project.branch_threshold.map(|v| format!("{:.0}", v * 100.0)).unwrap_or_default()
+        self.project
+            .branch_threshold
+            .map(|v| format!("{:.0}", v * 100.0))
+            .unwrap_or_default()
     }
     fn project_line_warn_pct(&self) -> String {
-        self.project.line_warn_threshold.map(|v| format!("{:.0}", v * 100.0)).unwrap_or_default()
+        self.project
+            .line_warn_threshold
+            .map(|v| format!("{:.0}", v * 100.0))
+            .unwrap_or_default()
     }
     fn project_branch_warn_pct(&self) -> String {
-        self.project.branch_warn_threshold.map(|v| format!("{:.0}", v * 100.0)).unwrap_or_default()
+        self.project
+            .branch_warn_threshold
+            .map(|v| format!("{:.0}", v * 100.0))
+            .unwrap_or_default()
     }
     fn project_patch_pct(&self) -> String {
-        self.project.patch_threshold.map(|v| format!("{:.0}", v * 100.0)).unwrap_or_default()
+        self.project
+            .patch_threshold
+            .map(|v| format!("{:.0}", v * 100.0))
+            .unwrap_or_default()
     }
     fn global_line_pct(&self) -> String {
         format!("{:.0}", self.global_settings.default_line_threshold * 100.0)
     }
     fn global_branch_pct(&self) -> String {
-        format!("{:.0}", self.global_settings.default_branch_threshold * 100.0)
+        format!(
+            "{:.0}",
+            self.global_settings.default_branch_threshold * 100.0
+        )
     }
     fn global_line_warn_pct(&self) -> String {
-        format!("{:.0}", self.global_settings.default_line_warn_threshold * 100.0)
+        format!(
+            "{:.0}",
+            self.global_settings.default_line_warn_threshold * 100.0
+        )
     }
     fn global_branch_warn_pct(&self) -> String {
-        format!("{:.0}", self.global_settings.default_branch_warn_threshold * 100.0)
+        format!(
+            "{:.0}",
+            self.global_settings.default_branch_warn_threshold * 100.0
+        )
     }
     fn project_tags(&self) -> String {
         self.project.tags.clone().unwrap_or_default()
@@ -233,8 +266,7 @@ impl ProjectSettingsPage {
             .unwrap_or_else(|| "Never".to_string())
     }
     fn badge_url(&self) -> String {
-        let base = std::env::var("OMNIVORE_DASHBOARD_URL")
-            .unwrap_or_else(|_| String::new());
+        let base = std::env::var("OMNIVORE_DASHBOARD_URL").unwrap_or_else(|_| String::new());
         format!("{}/badge/{}", base, self.project.id)
     }
 }
@@ -257,9 +289,21 @@ pub async fn project_settings_page(
         .list_api_keys(Some(&project_id))
         .await
         .unwrap_or_default();
+    let webhooks = db
+        .list_webhooks(Some(&project_id))
+        .await
+        .unwrap_or_default();
 
-    let page = ProjectSettingsPage { project, global_settings, api_keys, csrf_token };
-    let html = page.render().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let page = ProjectSettingsPage {
+        project,
+        global_settings,
+        api_keys,
+        webhooks,
+        csrf_token,
+    };
+    let html = page
+        .render()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((jar, Html(html)))
 }
 
@@ -382,13 +426,15 @@ pub async fn save_project_ratchet(
     csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
     let enabled = form.ratchet_enabled.as_deref() == Some("on");
 
-    let line_floor = form.ratchet_line_floor
+    let line_floor = form
+        .ratchet_line_floor
         .as_deref()
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<f64>().ok())
         .map(|v| (v / 100.0).clamp(0.0, 1.0));
 
-    let branch_floor = form.ratchet_branch_floor
+    let branch_floor = form
+        .ratchet_branch_floor
         .as_deref()
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<f64>().ok())
@@ -426,14 +472,14 @@ pub async fn save_project_repository(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if let Some(repo) = github_repo {
-        if !omnivore_core::validation::is_valid_repo_slug(repo) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "Invalid GitHub repository slug. Expected 'owner/repo'.",
-            )
-                .into_response());
-        }
+    if let Some(repo) = github_repo
+        && !omnivore_core::validation::is_valid_repo_slug(repo)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid GitHub repository slug. Expected 'owner/repo'.",
+        )
+            .into_response());
     }
 
     let source_root = form
@@ -500,7 +546,9 @@ pub async fn create_global_api_key(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
     let page = ApiKeyCreatedPage { key };
-    let html = page.render().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    let html = page
+        .render()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     Ok(Html(html))
 }
 
@@ -538,7 +586,9 @@ pub async fn create_project_api_key(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
     let page = ApiKeyCreatedPage { key };
-    let html = page.render().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    let html = page
+        .render()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     Ok(Html(html))
 }
 

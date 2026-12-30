@@ -66,8 +66,12 @@ impl CoverageFormat {
             "omnivore" => Some(Self::Omnivore),
             "lcov" => Some(Self::Lcov),
             "llvm-cov" | "llvm_cov" | "llvmcov" => Some(Self::LlvmCov),
-            "go" | "go-coverprofile" | "go_coverprofile" | "coverprofile" => Some(Self::GoCoverprofile),
-            "python" | "python-coverage" | "python_coverage" | "coveragepy" | "coverage.py" => Some(Self::PythonCoverage),
+            "go" | "go-coverprofile" | "go_coverprofile" | "coverprofile" => {
+                Some(Self::GoCoverprofile)
+            }
+            "python" | "python-coverage" | "python_coverage" | "coveragepy" | "coverage.py" => {
+                Some(Self::PythonCoverage)
+            }
             "kover" => Some(Self::Kover),
             "jacoco" | "jacoco-xml" | "jacoco_xml" => Some(Self::Jacoco),
             "cobertura" | "cobertura-xml" | "cobertura_xml" => Some(Self::Cobertura),
@@ -99,7 +103,9 @@ impl CoverageFormat {
                 Some(Self::Omnivore)
             } else if trimmed.contains("\"type\"") && trimmed.contains("llvm.coverage") {
                 Some(Self::LlvmCov)
-            } else if trimmed.contains("\"executed_lines\"") && trimmed.contains("\"num_statements\"") {
+            } else if trimmed.contains("\"executed_lines\"")
+                && trimmed.contains("\"num_statements\"")
+            {
                 Some(Self::PythonCoverage)
             } else if trimmed.contains("\"coverage\"") && trimmed.contains("\"files\"") {
                 // Shaped like an omnivore report even without the format marker
@@ -151,6 +157,5 @@ fn is_jacoco_xml(trimmed: &str) -> bool {
 
 /// Recognize a Cobertura XML report (`<coverage ...>` root or Cobertura DTD).
 fn is_cobertura_xml(trimmed: &str) -> bool {
-    xml_head(trimmed)
-        .is_some_and(|head| head.contains("cobertura") || head.contains("<coverage"))
+    xml_head(trimmed).is_some_and(|head| head.contains("cobertura") || head.contains("<coverage"))
 }

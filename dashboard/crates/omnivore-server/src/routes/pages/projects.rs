@@ -6,7 +6,7 @@ use omnivore_core::model::coverage::SnapshotSummary;
 use omnivore_core::model::project::Project;
 use omnivore_core::storage::{ActivityEntry, Database};
 
-use super::{fmt_delta_html, fmt_pct_val, rate_color_with_threshold, TargetSnapshot};
+use super::{TargetSnapshot, fmt_delta_html, fmt_pct_val, rate_color_with_threshold};
 
 pub struct ProjectWithLatest {
     pub project: Project,
@@ -55,9 +55,7 @@ impl ProjectsPage {
     }
 }
 
-pub async fn projects_page(
-    State(db): State<Database>,
-) -> Result<Html<String>, StatusCode> {
+pub async fn projects_page(State(db): State<Database>) -> Result<Html<String>, StatusCode> {
     let projects = db
         .list_projects()
         .await
@@ -104,7 +102,14 @@ pub async fn projects_page(
         let effective_line_warn_threshold = project
             .line_warn_threshold
             .unwrap_or(global_settings.default_line_warn_threshold);
-        items.push(ProjectWithLatest { project, latest, targets, effective_line_threshold, effective_line_warn_threshold, sparkline });
+        items.push(ProjectWithLatest {
+            project,
+            latest,
+            targets,
+            effective_line_threshold,
+            effective_line_warn_threshold,
+            sparkline,
+        });
     }
 
     let summary = if items.is_empty() {
@@ -148,7 +153,13 @@ pub async fn projects_page(
 
     let activity = db.get_recent_activity(15).await.unwrap_or_default();
 
-    let page = ProjectsPage { projects: items, summary, activity };
-    let html = page.render().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let page = ProjectsPage {
+        projects: items,
+        summary,
+        activity,
+    };
+    let html = page
+        .render()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Html(html))
 }

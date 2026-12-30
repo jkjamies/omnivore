@@ -12,10 +12,7 @@ async fn test_db() -> Database {
 }
 
 /// Helper: make a request and return (status, body bytes).
-async fn send(
-    db: Database,
-    mut req: Request<Body>,
-) -> (hyper::StatusCode, Vec<u8>) {
+async fn send(db: Database, mut req: Request<Body>) -> (hyper::StatusCode, Vec<u8>) {
     // Ingest is rate-limited per client, and a request with no peer address and
     // no `X-Forwarded-For` is keyed as "unknown" — so every test in this file
     // would share a single bucket. The suite already makes tens of ingest calls
@@ -26,14 +23,22 @@ async fn send(
     if !req.headers().contains_key("x-forwarded-for") {
         static NEXT_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT_CLIENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        req.headers_mut()
-            .insert("x-forwarded-for", format!("test-client-{n}").parse().unwrap());
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            format!("test-client-{n}").parse().unwrap(),
+        );
     }
 
     let app = build_router(db);
     let resp = app.oneshot(req).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
     (status, bytes)
 }
 
@@ -46,9 +51,7 @@ fn json_body(bytes: &[u8]) -> Value {
 #[tokio::test]
 async fn health_returns_ok() {
     let db = test_db().await;
-    let req = Request::get("/api/v1/health")
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::get("/api/v1/health").body(Body::empty()).unwrap();
 
     let (status, body) = send(db, req).await;
     assert_eq!(status, 200);
@@ -212,9 +215,11 @@ end_of_record
 #[tokio::test]
 async fn ingest_lcov_with_explicit_format() {
     let db = test_db().await;
-    let req = Request::post("/api/v1/ingest/coverage?format=lcov&project_id=go-svc&project_name=Go+Service")
-        .body(Body::from(sample_lcov()))
-        .unwrap();
+    let req = Request::post(
+        "/api/v1/ingest/coverage?format=lcov&project_id=go-svc&project_name=Go+Service",
+    )
+    .body(Body::from(sample_lcov()))
+    .unwrap();
 
     let (status, body) = send(db, req).await;
     assert_eq!(status, 201);
@@ -274,10 +279,12 @@ fn sample_llvm_cov() -> String {
 #[tokio::test]
 async fn ingest_llvm_cov() {
     let db = test_db().await;
-    let req = Request::post("/api/v1/ingest/coverage?format=llvm-cov&project_id=rust-app&project_name=Rust+App")
-        .header("Content-Type", "application/json")
-        .body(Body::from(sample_llvm_cov()))
-        .unwrap();
+    let req = Request::post(
+        "/api/v1/ingest/coverage?format=llvm-cov&project_id=rust-app&project_name=Rust+App",
+    )
+    .header("Content-Type", "application/json")
+    .body(Body::from(sample_llvm_cov()))
+    .unwrap();
 
     let (status, body) = send(db, req).await;
     assert_eq!(status, 201);
@@ -326,9 +333,11 @@ fn sample_jacoco() -> String {
 #[tokio::test]
 async fn ingest_kover_explicit_format() {
     let db = test_db().await;
-    let req = Request::post("/api/v1/ingest/coverage?format=kover&project_id=kmp-app&project_name=KMP+App")
-        .body(Body::from(sample_jacoco()))
-        .unwrap();
+    let req = Request::post(
+        "/api/v1/ingest/coverage?format=kover&project_id=kmp-app&project_name=KMP+App",
+    )
+    .body(Body::from(sample_jacoco()))
+    .unwrap();
 
     let (status, body) = send(db, req).await;
     assert_eq!(status, 201);
@@ -360,9 +369,11 @@ async fn ingest_jacoco_auto_detected_sets_target_and_source() {
 #[tokio::test]
 async fn ingest_kover_target_override() {
     let db = test_db().await;
-    let req = Request::post("/api/v1/ingest/coverage?format=kover&project_id=kmp-app&target=ANDROID_INSTRUMENTED")
-        .body(Body::from(sample_jacoco()))
-        .unwrap();
+    let req = Request::post(
+        "/api/v1/ingest/coverage?format=kover&project_id=kmp-app&target=ANDROID_INSTRUMENTED",
+    )
+    .body(Body::from(sample_jacoco()))
+    .unwrap();
 
     let (status, _) = send(db.clone(), req).await;
     assert_eq!(status, 201);
@@ -399,7 +410,11 @@ async fn ingest_kover_and_agent_form_separate_series() {
 
     // Same target, two sources → two distinct series.
     let series = db.get_series_for_project("dual").await.unwrap();
-    assert_eq!(series.len(), 2, "expected two (target, source) series, got {series:?}");
+    assert_eq!(
+        series.len(),
+        2,
+        "expected two (target, source) series, got {series:?}"
+    );
     assert!(series.contains(&("JVM_UNIT".to_string(), "kover".to_string())));
     assert!(series.contains(&("JVM_UNIT".to_string(), "omnivore-agent".to_string())));
 }
@@ -661,8 +676,8 @@ async fn end_to_end_test_rig_report() {
 
 #[tokio::test]
 async fn retention_prunes_old_snapshots() {
-    use omnivore_core::model::coverage::CoverageSnapshot;
     use chrono::Utc;
+    use omnivore_core::model::coverage::CoverageSnapshot;
 
     let db = test_db().await;
 
@@ -683,7 +698,9 @@ async fn retention_prunes_old_snapshots() {
         branch_threshold: None,
         line_warn_threshold: None,
         branch_warn_threshold: None,
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 
     // Insert 7 snapshots (exceeds full=3, summary=2, total=5)
     for i in 0..7 {
@@ -706,24 +723,44 @@ async fn retention_prunes_old_snapshots() {
             dependencies_json: None,
         };
         db.insert_snapshot(&snap).await.unwrap();
-        db.prune_snapshots("retention-test", "JVM_UNIT", "omnivore-agent").await.unwrap();
+        db.prune_snapshots("retention-test", "JVM_UNIT", "omnivore-agent")
+            .await
+            .unwrap();
         // Small delay to ensure ordering by created_at
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
     // Query all remaining snapshots
-    let all = db.get_snapshots_for_project("retention-test", 100).await.unwrap();
+    let all = db
+        .get_snapshots_for_project("retention-test", 100)
+        .await
+        .unwrap();
 
     // Should have 5 total (3 full + 2 summary), 2 deleted
-    assert_eq!(all.len(), 5, "Expected 5 snapshots after pruning, got {}", all.len());
+    assert_eq!(
+        all.len(),
+        5,
+        "Expected 5 snapshots after pruning, got {}",
+        all.len()
+    );
 
     // The 3 newest should have files_json
     let with_files: Vec<_> = all.iter().filter(|s| s.files_json.is_some()).collect();
-    assert_eq!(with_files.len(), 3, "Expected 3 snapshots with full file data, got {}", with_files.len());
+    assert_eq!(
+        with_files.len(),
+        3,
+        "Expected 3 snapshots with full file data, got {}",
+        with_files.len()
+    );
 
     // The 2 oldest remaining should have files_json = None (summary-only)
     let without_files: Vec<_> = all.iter().filter(|s| s.files_json.is_none()).collect();
-    assert_eq!(without_files.len(), 2, "Expected 2 summary-only snapshots, got {}", without_files.len());
+    assert_eq!(
+        without_files.len(),
+        2,
+        "Expected 2 summary-only snapshots, got {}",
+        without_files.len()
+    );
 }
 
 // ── Security regressions ────────────────────────────────────────────────
@@ -784,7 +821,10 @@ async fn get_text(db: &Database, uri: &str) -> (hyper::StatusCode, String) {
 async fn embed_svg_escapes_project_name() {
     let db = test_db().await;
     let hostile = r#"</text><script>alert(1)</script>"#;
-    assert_eq!(ingest(&db, report_with("xss-embed", hostile, "a/B.kt")).await, 201);
+    assert_eq!(
+        ingest(&db, report_with("xss-embed", hostile, "a/B.kt")).await,
+        201
+    );
 
     let (status, svg) = get_text(&db, "/embed/xss-embed/trend").await;
     assert_eq!(status, 200);
@@ -792,14 +832,20 @@ async fn embed_svg_escapes_project_name() {
         !svg.contains("<script>"),
         "project name was not escaped into the SVG: {svg}"
     );
-    assert!(svg.contains("&lt;script&gt;"), "expected escaped markup: {svg}");
+    assert!(
+        svg.contains("&lt;script&gt;"),
+        "expected escaped markup: {svg}"
+    );
 }
 
 /// Dimensions come straight off the query string and feed the SVG geometry.
 #[tokio::test]
 async fn embed_svg_clamps_dimensions() {
     let db = test_db().await;
-    assert_eq!(ingest(&db, report_with("dims", "Dims", "a/B.kt")).await, 201);
+    assert_eq!(
+        ingest(&db, report_with("dims", "Dims", "a/B.kt")).await,
+        201
+    );
 
     let (status, svg) = get_text(&db, "/embed/dims/trend?width=99999999&height=-5").await;
     assert_eq!(status, 200);
@@ -859,7 +905,11 @@ async fn file_tree_escapes_single_quotes_in_paths() {
     let db = test_db().await;
     let hostile_dir = r#"ev'il"#;
     assert_eq!(
-        ingest(&db, report_with("quote-xss", "Quote", &format!("{hostile_dir}/pkg/B.kt"))).await,
+        ingest(
+            &db,
+            report_with("quote-xss", "Quote", &format!("{hostile_dir}/pkg/B.kt"))
+        )
+        .await,
         201
     );
 
@@ -877,7 +927,10 @@ async fn file_tree_escapes_single_quotes_in_paths() {
 #[tokio::test]
 async fn update_project_rejects_malformed_repo_slug() {
     let db = test_db().await;
-    assert_eq!(ingest(&db, report_with("slug-proj", "Slug", "a/B.kt")).await, 201);
+    assert_eq!(
+        ingest(&db, report_with("slug-proj", "Slug", "a/B.kt")).await,
+        201
+    );
 
     let req = Request::patch("/api/v1/projects/slug-proj")
         .header("Content-Type", "application/json")
@@ -915,7 +968,10 @@ async fn write_endpoints_require_api_key_once_one_exists() {
         .unwrap();
     assert_eq!(send(db.clone(), req).await.0, 401);
 
-    assert_eq!(ingest(&db, report_with("guarded-ingest", "G", "a/B.kt")).await, 401);
+    assert_eq!(
+        ingest(&db, report_with("guarded-ingest", "G", "a/B.kt")).await,
+        401
+    );
 
     // Valid key → accepted.
     let req = Request::post("/api/v1/projects")
@@ -967,7 +1023,10 @@ async fn project_scoped_key_cannot_write_other_projects() {
 #[tokio::test]
 async fn deleting_a_project_revokes_its_scoped_keys() {
     let db = test_db().await;
-    assert_eq!(ingest(&db, report_with("doomed", "Doomed", "a/B.kt")).await, 201);
+    assert_eq!(
+        ingest(&db, report_with("doomed", "Doomed", "a/B.kt")).await,
+        201
+    );
     let key = db.create_api_key("scoped", Some("doomed")).await.unwrap();
 
     db.delete_project("doomed").await.unwrap();
@@ -983,7 +1042,10 @@ async fn deleting_a_project_revokes_its_scoped_keys() {
 #[tokio::test]
 async fn ratchet_floor_only_advances_on_main_line_branches() {
     let db = test_db().await;
-    assert_eq!(ingest(&db, report_with("ratchet", "Ratchet", "a/B.kt")).await, 201);
+    assert_eq!(
+        ingest(&db, report_with("ratchet", "Ratchet", "a/B.kt")).await,
+        201
+    );
     db.update_project_ratchet("ratchet", true, Some(0.40), Some(0.40))
         .await
         .unwrap();
@@ -1090,7 +1152,10 @@ async fn migrates_a_database_created_by_an_older_version() {
 
     // Existing data survives, and `source` backfills to the native agent.
     let project = db.get_project("legacy").await.unwrap();
-    assert!(project.is_some(), "the legacy project should still be present");
+    assert!(
+        project.is_some(),
+        "the legacy project should still be present"
+    );
     assert!(
         !project.unwrap().ratchet_enabled,
         "columns added by the ALTER phase should be readable"
@@ -1113,12 +1178,10 @@ async fn migrates_a_database_created_by_an_older_version() {
 
 // ── Aggregation and series correctness ──────────────────────────────────
 
+type FileBranchSpec<'a> = (&'a str, i64, i64, &'a [(i32, i64)]);
+
 /// Build a report with explicit per-file branch counts.
-fn report_with_branches(
-    project_id: &str,
-    target: &str,
-    files: &[(&str, i64, i64, &[(i32, i64)])],
-) -> String {
+fn report_with_branches(project_id: &str, target: &str, files: &[FileBranchSpec<'_>]) -> String {
     let file_json: Vec<Value> = files
         .iter()
         .map(|(path, br_cov, br_tot, lines)| {
@@ -1194,10 +1257,15 @@ async fn composite_unions_files_shared_between_targets() {
 #[tokio::test]
 async fn latest_requires_a_series_when_several_exist() {
     let db = test_db().await;
-    assert_eq!(ingest(&db, report_with("multi", "Multi", "a/B.kt")).await, 201);
+    assert_eq!(
+        ingest(&db, report_with("multi", "Multi", "a/B.kt")).await,
+        201
+    );
 
     // One series: the parameters are optional.
-    let req = Request::get("/api/v1/coverage/multi/latest").body(Body::empty()).unwrap();
+    let req = Request::get("/api/v1/coverage/multi/latest")
+        .body(Body::empty())
+        .unwrap();
     assert_eq!(send(db.clone(), req).await.0, 200);
 
     // Add a second series.
@@ -1218,7 +1286,9 @@ async fn latest_requires_a_series_when_several_exist() {
     assert_eq!(ingest(&db, other).await, 201);
 
     // Ambiguous now — the caller must choose rather than get a coin flip.
-    let req = Request::get("/api/v1/coverage/multi/latest").body(Body::empty()).unwrap();
+    let req = Request::get("/api/v1/coverage/multi/latest")
+        .body(Body::empty())
+        .unwrap();
     assert_eq!(send(db.clone(), req).await.0, 300);
 
     // Naming the target resolves it.
@@ -1230,7 +1300,9 @@ async fn latest_requires_a_series_when_several_exist() {
     assert_eq!(json_body(&body)["target"], "ANDROID_INSTRUMENTED");
 
     // And the series list tells them what is available.
-    let req = Request::get("/api/v1/coverage/multi/series").body(Body::empty()).unwrap();
+    let req = Request::get("/api/v1/coverage/multi/series")
+        .body(Body::empty())
+        .unwrap();
     let (status, body) = send(db, req).await;
     assert_eq!(status, 200);
     assert_eq!(json_body(&body).as_array().unwrap().len(), 2);
@@ -1252,7 +1324,9 @@ async fn trend_returns_a_single_series() {
     let points = points.as_array().unwrap();
     assert_eq!(points.len(), 2);
     assert!(
-        points.iter().all(|p| p["target"] == "JVM_UNIT" && p["source"] == "omnivore-agent"),
+        points
+            .iter()
+            .all(|p| p["target"] == "JVM_UNIT" && p["source"] == "omnivore-agent"),
         "trend mixed series"
     );
 }
@@ -1266,9 +1340,14 @@ async fn project_autocreate_can_be_disabled() {
     let db = test_db().await.with_project_autocreate(false);
 
     let status = ingest(&db, report_with("unknown-project", "X", "a/B.kt")).await;
-    assert_eq!(status, 404, "an unknown project is a client error, not a server fault");
+    assert_eq!(
+        status, 404,
+        "an unknown project is a client error, not a server fault"
+    );
 
-    let req = Request::get("/api/v1/projects").body(Body::empty()).unwrap();
+    let req = Request::get("/api/v1/projects")
+        .body(Body::empty())
+        .unwrap();
     let (_, body) = send(db, req).await;
     assert_eq!(
         json_body(&body).as_array().unwrap().len(),
@@ -1372,7 +1451,10 @@ async fn implausible_line_numbers_are_dropped_at_ingest() {
         "an implausible line number reached the rendered page"
     );
     // Line 7 is real, so the page still goes up to it.
-    assert!(page.contains(">7<"), "the plausible line should still render");
+    assert!(
+        page.contains(">7<"),
+        "the plausible line should still render"
+    );
 
     // Stored totals describe the records that were kept, not the raw upload.
     let snapshot = db.get_latest_snapshot("line-bomb").await.unwrap().unwrap();
@@ -1386,8 +1468,14 @@ async fn implausible_line_numbers_are_dropped_at_ingest() {
 async fn embed_charts_one_series_when_several_exist() {
     let db = test_db().await;
     // Two JVM_UNIT uploads, then one ANDROID_INSTRUMENTED upload (the newest).
-    assert_eq!(ingest(&db, report_with("embed-multi", "E", "a/B.kt")).await, 201);
-    assert_eq!(ingest(&db, report_with("embed-multi", "E", "a/B.kt")).await, 201);
+    assert_eq!(
+        ingest(&db, report_with("embed-multi", "E", "a/B.kt")).await,
+        201
+    );
+    assert_eq!(
+        ingest(&db, report_with("embed-multi", "E", "a/B.kt")).await,
+        201
+    );
     let instrumented = serde_json::json!({
         "version": "0.1.0", "format": "omnivore",
         "project": {
@@ -1430,7 +1518,11 @@ async fn file_tree_never_interpolates_paths_into_onclick() {
     let db = test_db().await;
     let hostile = "a');alert(1);//";
     assert_eq!(
-        ingest(&db, report_with("onclick-xss", "Onclick", &format!("{hostile}/Foo.kt"))).await,
+        ingest(
+            &db,
+            report_with("onclick-xss", "Onclick", &format!("{hostile}/Foo.kt"))
+        )
+        .await,
         201
     );
 
@@ -1472,7 +1564,12 @@ async fn project_api_key_delete_cannot_revoke_other_projects_or_global_keys() {
     }
 
     // Both victim keys must still exist and validate.
-    assert!(db.validate_api_key(&global_key.key).await.unwrap().is_some());
+    assert!(
+        db.validate_api_key(&global_key.key)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(db.validate_api_key(&key_b.key).await.unwrap().is_some());
 
     // Deleting Project A's own key through Project A's route succeeds.
@@ -1494,18 +1591,29 @@ async fn project_api_key_delete_cannot_revoke_other_projects_or_global_keys() {
 async fn settings_forms_avoid_inline_onsubmit_js_interpolation() {
     let db = test_db().await;
     let hostile_name = "');alert(1);//";
-    assert_eq!(ingest(&db, report_with("confirm-xss", hostile_name, "A.kt")).await, 201);
-    db.create_api_key(hostile_name, Some("confirm-xss")).await.unwrap();
+    assert_eq!(
+        ingest(&db, report_with("confirm-xss", hostile_name, "A.kt")).await,
+        201
+    );
+    db.create_api_key(hostile_name, Some("confirm-xss"))
+        .await
+        .unwrap();
     db.create_api_key(hostile_name, None).await.unwrap();
 
     let (status, proj_html) = get_text(&db, "/projects/confirm-xss/settings").await;
     assert_eq!(status, 200);
-    assert!(!proj_html.contains("onsubmit="), "inline onsubmit must not be used");
+    assert!(
+        !proj_html.contains("onsubmit="),
+        "inline onsubmit must not be used"
+    );
     assert!(proj_html.contains("data-confirm="));
 
     let (status, global_html) = get_text(&db, "/settings").await;
     assert_eq!(status, 200);
-    assert!(!global_html.contains("onsubmit="), "inline onsubmit must not be used");
+    assert!(
+        !global_html.contains("onsubmit="),
+        "inline onsubmit must not be used"
+    );
     assert!(global_html.contains("data-confirm="));
 }
 
@@ -1604,12 +1712,20 @@ async fn per_series_ratchet_isolates_unit_and_instrumented_floors() {
     // Dropping ANDROID_INSTRUMENTED below its own 35% floor triggers a warning.
     let res3 = post_report(db.clone(), make_report("ANDROID_INSTRUMENTED", 0.20)).await;
     let warnings3 = res3["warnings"].as_array().expect("expected warning");
-    assert!(warnings3.iter().any(|w| w.as_str().unwrap_or("").contains("35.0%")));
+    assert!(
+        warnings3
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("35.0%"))
+    );
 
     // Dropping JVM_UNIT below its own 90% floor triggers a warning.
     let res4 = post_report(db.clone(), make_report("JVM_UNIT", 0.80)).await;
     let warnings4 = res4["warnings"].as_array().expect("expected warning");
-    assert!(warnings4.iter().any(|w| w.as_str().unwrap_or("").contains("90.0%")));
+    assert!(
+        warnings4
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("90.0%"))
+    );
 }
 
 /// File coverage pages honor `?target=&source=` so clicking a file under a
@@ -1640,7 +1756,10 @@ async fn file_coverage_selects_requested_series() {
         .to_string()
     };
 
-    assert_eq!(ingest(&db, report_for("ANDROID_INSTRUMENTED", 0, 0.0)).await, 201);
+    assert_eq!(
+        ingest(&db, report_for("ANDROID_INSTRUMENTED", 0, 0.0)).await,
+        201
+    );
     assert_eq!(ingest(&db, report_for("JVM_UNIT", 1, 1.0)).await, 201);
 
     let (status, html_unit) = get_text(
@@ -1662,7 +1781,10 @@ async fn file_coverage_selects_requested_series() {
     )
     .await;
     assert_eq!(status, 200);
-    assert!(html_inst.contains("0.0%"), "expected 0.0% for ANDROID_INSTRUMENTED");
+    assert!(
+        html_inst.contains("0.0%"),
+        "expected 0.0% for ANDROID_INSTRUMENTED"
+    );
 }
 
 /// Project settings UI form can configure, validate, and clear `github_repo`
@@ -1670,14 +1792,19 @@ async fn file_coverage_selects_requested_series() {
 #[tokio::test]
 async fn project_repository_settings_form_updates_and_clears_fields() {
     let db = test_db().await;
-    assert_eq!(ingest(&db, report_with("repo-ui", "Repo UI", "A.kt")).await, 201);
+    assert_eq!(
+        ingest(&db, report_with("repo-ui", "Repo UI", "A.kt")).await,
+        201
+    );
 
     // Valid update
     let req = Request::builder()
         .method("POST")
         .uri("/projects/repo-ui/repository")
         .header("content-type", "application/x-www-form-urlencoded")
-        .body(Body::from("github_repo=acme%2Fservice&source_root=%2Fpackages%2Fapi%2F"))
+        .body(Body::from(
+            "github_repo=acme%2Fservice&source_root=%2Fpackages%2Fapi%2F",
+        ))
         .unwrap();
     let (status, _) = send(db.clone(), req).await;
     assert!(status.is_redirection());
@@ -1737,7 +1864,9 @@ async fn ingest_cobertura_auto_detected_and_custom_target() {
     // Auto-detect without ?format=
     let req = Request::builder()
         .method("POST")
-        .uri("/api/v1/ingest/coverage?project_id=py-cobertura&project_name=Py+Cobertura&branch=main")
+        .uri(
+            "/api/v1/ingest/coverage?project_id=py-cobertura&project_name=Py+Cobertura&branch=main",
+        )
         .body(Body::from(xml))
         .unwrap();
     let (status, bytes) = send(db.clone(), req).await;
@@ -1771,7 +1900,10 @@ async fn ingest_cobertura_auto_detected_and_custom_target() {
 #[tokio::test]
 async fn pages_use_self_hosted_vendor_assets_without_external_cdns() {
     let db = test_db().await;
-    assert_eq!(ingest(&db, report_with("offline-app", "Offline", "A.kt")).await, 201);
+    assert_eq!(
+        ingest(&db, report_with("offline-app", "Offline", "A.kt")).await,
+        201
+    );
 
     let (status, home_html) = get_text(&db, "/").await;
     assert_eq!(status, 200);
@@ -1801,8 +1933,14 @@ async fn pages_use_self_hosted_vendor_assets_without_external_cdns() {
         .get("content-security-policy")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    assert!(!csp.contains("unpkg.com"), "CSP should not allow external CDNs: {csp}");
-    assert!(!csp.contains("jsdelivr.net"), "CSP should not allow external CDNs: {csp}");
+    assert!(
+        !csp.contains("unpkg.com"),
+        "CSP should not allow external CDNs: {csp}"
+    );
+    assert!(
+        !csp.contains("jsdelivr.net"),
+        "CSP should not allow external CDNs: {csp}"
+    );
 
     // Periodic space reclamation runs cleanly on the SQLite pool.
     db.reclaim_space().await.unwrap();
@@ -1860,7 +1998,10 @@ async fn ingest_returns_gate_passed_false_on_ratchet_violation() {
 #[tokio::test]
 async fn project_thresholds_form_persists_patch_threshold() {
     let db = test_db().await;
-    assert_eq!(ingest(&db, report_with("patch-cfg", "Patch Cfg", "A.kt")).await, 201);
+    assert_eq!(
+        ingest(&db, report_with("patch-cfg", "Patch Cfg", "A.kt")).await,
+        201
+    );
 
     let req = Request::builder()
         .method("POST")
@@ -1887,7 +2028,14 @@ async fn project_thresholds_form_persists_patch_threshold() {
         .unwrap();
     let (status, _) = send(db.clone(), clear).await;
     assert!(status.is_redirection());
-    assert_eq!(db.get_project("patch-cfg").await.unwrap().unwrap().patch_threshold, None);
+    assert_eq!(
+        db.get_project("patch-cfg")
+            .await
+            .unwrap()
+            .unwrap()
+            .patch_threshold,
+        None
+    );
 }
 
 /// Project detail page renders a branch switcher when multiple branches exist
@@ -1924,14 +2072,23 @@ async fn project_detail_branch_filter_isolates_selected_branch() {
 
     let (status, main_html) = get_text(&db, "/projects/branch-app?branch=main").await;
     assert_eq!(status, 200);
-    assert!(main_html.contains("91.0%"), "expected main branch coverage 91.0%");
-    assert!(!main_html.contains("27.0%"), "feature branch coverage should be filtered out");
+    assert!(
+        main_html.contains("91.0%"),
+        "expected main branch coverage 91.0%"
+    );
+    assert!(
+        !main_html.contains("27.0%"),
+        "feature branch coverage should be filtered out"
+    );
 
     let (status, feat_html) = get_text(&db, "/projects/branch-app?branch=feature/exp").await;
     assert_eq!(status, 200);
-    assert!(feat_html.contains("27.0%"), "expected feature branch coverage 27.0%");
-    assert!(!feat_html.contains("91.0%"), "main branch coverage should be filtered out");
+    assert!(
+        feat_html.contains("27.0%"),
+        "expected feature branch coverage 27.0%"
+    );
+    assert!(
+        !feat_html.contains("91.0%"),
+        "main branch coverage should be filtered out"
+    );
 }
-
-
-

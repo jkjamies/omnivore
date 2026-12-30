@@ -160,7 +160,11 @@ impl FileCoverage {
     pub fn branch_totals(files: &[FileCoverage]) -> Option<(i64, i64)> {
         let covered: i64 = files.iter().map(|f| f.branches_covered).sum();
         let total: i64 = files.iter().map(|f| f.branches_total).sum();
-        if total > 0 { Some((covered, total)) } else { None }
+        if total > 0 {
+            Some((covered, total))
+        } else {
+            None
+        }
     }
 }
 

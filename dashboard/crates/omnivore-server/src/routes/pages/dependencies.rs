@@ -21,7 +21,11 @@ impl DependencyGraphPage {
     }
     fn internal_count(&self) -> usize {
         use omnivore_core::model::coverage::ModuleType;
-        self.graph.modules.iter().filter(|m| m.module_type == ModuleType::Internal).count()
+        self.graph
+            .modules
+            .iter()
+            .filter(|m| m.module_type == ModuleType::Internal)
+            .count()
     }
 }
 
@@ -45,9 +49,13 @@ pub async fn dependency_graph_page(
         .dependencies_json
         .as_deref()
         .ok_or(StatusCode::NOT_FOUND)
-        .and_then(|json| serde_json::from_str(json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR))?;
+        .and_then(|json| {
+            serde_json::from_str(json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        })?;
 
     let page = DependencyGraphPage { project, graph };
-    let html = page.render().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let html = page
+        .render()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Html(html))
 }
