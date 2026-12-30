@@ -135,21 +135,6 @@ impl Database {
         // earlier versions, which predate columns the schema file now declares.
         // They are no-ops on a fresh database.
 
-        // Migration: add dependencies_json column if it doesn't exist
-        // SQLite doesn't support IF NOT EXISTS for ALTER TABLE, so we check the schema.
-        let has_deps_col: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('coverage_snapshots') WHERE name = 'dependencies_json'"
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0) > 0;
-
-        if !has_deps_col {
-            sqlx::query("ALTER TABLE coverage_snapshots ADD COLUMN dependencies_json TEXT")
-                .execute(&self.pool)
-                .await?;
-        }
-
         // Migration: add source (provenance) column to coverage_snapshots if missing.
         // Existing rows predate multi-source ingestion and came from the native
         // agent, so they backfill to 'omnivore-agent' via the column default.
@@ -1023,8 +1008,8 @@ impl Database {
             "INSERT INTO coverage_snapshots
              (id, project_id, commit_sha, branch, target, source, line_rate, branch_rate,
               lines_covered, lines_total, branches_covered, branches_total,
-              file_count, created_at, files_json, dependencies_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              file_count, created_at, files_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&snapshot.id)
         .bind(&snapshot.project_id)
@@ -1041,7 +1026,6 @@ impl Database {
         .bind(snapshot.file_count)
         .bind(&created_at)
         .bind(&snapshot.files_json)
-        .bind(&snapshot.dependencies_json)
         .execute(&self.pool)
         .await?;
 
@@ -1061,8 +1045,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ?
                ORDER BY created_at DESC
@@ -1087,8 +1070,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ?
                ORDER BY created_at DESC
@@ -1115,8 +1097,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ? AND branch = ?
                ORDER BY created_at DESC
@@ -1145,8 +1126,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ? AND branch = ? AND target = ? AND source = ?
                ORDER BY created_at DESC
@@ -1175,8 +1155,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ? AND target = ?
                ORDER BY created_at DESC
@@ -1204,8 +1183,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ? AND target = ?
                ORDER BY created_at DESC
@@ -1232,8 +1210,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE id = ?"#,
             id
@@ -1258,8 +1235,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ? AND target = ?
                ORDER BY ABS(JULIANDAY(created_at) - JULIANDAY(?))
@@ -1289,8 +1265,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ? AND target = ? AND source = ?
                ORDER BY ABS(JULIANDAY(created_at) - JULIANDAY(?))
@@ -1354,8 +1329,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ? AND target = ? AND source = ?
                ORDER BY created_at DESC
@@ -1385,8 +1359,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ? AND target = ? AND source = ?
                ORDER BY created_at DESC
@@ -1400,7 +1373,7 @@ impl Database {
         .await
     }
 
-    // -- Lightweight summary-only snapshot queries (omit files_json / dependencies_json) --
+    // -- Lightweight summary-only snapshot queries (omit files_json) --
 
     /// Latest snapshot metadata for a project without loading JSON blobs.
     pub async fn get_latest_snapshot_summary(
@@ -1424,25 +1397,6 @@ impl Database {
         )
         .fetch_optional(&self.pool)
         .await
-    }
-
-    /// Check whether the project's latest snapshot carries a dependency graph
-    /// without transferring the blob.
-    pub async fn has_dependencies_on_latest_snapshot(
-        &self,
-        project_id: &str,
-    ) -> Result<bool, sqlx::Error> {
-        let has: Option<i32> = sqlx::query_scalar(
-            "SELECT CASE WHEN dependencies_json IS NOT NULL THEN 1 ELSE 0 END
-             FROM coverage_snapshots
-             WHERE project_id = ?
-             ORDER BY created_at DESC
-             LIMIT 1",
-        )
-        .bind(project_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(has.unwrap_or(0) != 0)
     }
 
     /// Recent snapshot summaries for a project (most-recent first) without JSON blobs.
@@ -1607,8 +1561,7 @@ impl Database {
                       lines_covered, lines_total,
                       branches_covered, branches_total, file_count,
                       created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String",
-                      dependencies_json as "dependencies_json: String"
+                      files_json as "files_json: String"
                FROM coverage_snapshots
                WHERE project_id = ? AND target = ? AND source = ? AND branch = ?
                ORDER BY created_at DESC

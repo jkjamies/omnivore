@@ -15,6 +15,7 @@ edition = "2024"
 # and so the Dockerfile's base image pin has something to track.
 rust-version = "1.94"
 license = "AGPL-3.0-only"
+repository = "https://github.com/jkjamies/omnivore"
 
 [workspace.dependencies]
 # Async runtime

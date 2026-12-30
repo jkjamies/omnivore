@@ -45,25 +45,25 @@ All configuration is via environment variables:
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `GITHUB_TOKEN` | *(none)* | GitHub token for PR comments and source fetching |
 | `OMNIVORE_DASHBOARD_URL` | *(none)* | Public URL for PR comment & webhook links (e.g., `https://omnivore.example.com`) |
-| `OMNIVORE_RETENTION_FULL` | `30` | Number of full snapshots to retain per project+target |
-| `OMNIVORE_RETENTION_SUMMARY` | `60` | Number of summary-only snapshots to retain for trend charts |
 | `GITHUB_CLIENT_ID` | *(none)* | GitHub OAuth App client ID (enables login) |
 | `GITHUB_CLIENT_SECRET` | *(none)* | GitHub OAuth App client secret |
-| `OMNIVORE_STATIC_DIR` | *(compile-time)* | Path to static assets directory (set automatically in Docker) |
+| `OMNIVORE_STATIC_DIR` | *(auto)* | Path to static assets directory (auto-detected; set explicitly in Docker) |
 | `OMNIVORE_ADMIN_USERS` | *(none)* | Comma-separated GitHub usernames granted dashboard admin |
 | `OMNIVORE_GITHUB_ORG` | *(none)* | GitHub org for admin resolution (org owners = dashboard admins) |
 | `OMNIVORE_GITHUB_SCOPES` | `read:user,read:org` | OAuth scopes. Add `repo` only for private-repo source viewing |
 | `OMNIVORE_COOKIE_SECURE` | *(auto)* | Force `Secure` on auth cookies; defaults to on when `OMNIVORE_DASHBOARD_URL` is `https://` |
-| `OMNIVORE_REQUIRE_API_KEY` | `false` | Require `X-API-Key` on all writes and `/mcp`, even before any key exists |
+| `OMNIVORE_REQUIRE_API_KEY` | `false` | Require `X-API-Key` or `Authorization: Bearer` on all writes and `/mcp`, even before any key exists |
 | `OMNIVORE_CORS_ORIGINS` | *(same-origin)* | Comma-separated allowed origins, or `*` |
 | `OMNIVORE_MAX_UPLOAD_BYTES` | `33554432` | Maximum ingest body size (32 MiB) |
 | `OMNIVORE_RATCHET_BRANCHES` | `main,master` | Branches whose snapshots may raise a ratchet floor |
 | `OMNIVORE_RATCHET_REQUIRE_BRANCH` | `false` | When `true`, uploads with no branch never raise a ratchet floor |
 | `OMNIVORE_SECRET_KEY` | *(none)* | Encrypts stored GitHub session tokens and webhook secrets (any passphrase; hashed to a key) |
-| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require a login to browse coverage (and API key for `/mcp`) |
+| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require login to browse coverage, an API key for `/mcp`, and an API key or session for `hotspots.md` |
 | `OMNIVORE_ALLOW_PROJECT_AUTOCREATE` | `true` | Let ingest create a project it has not seen before |
 | `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS` | `false` | Allow private/LAN HTTP webhook URLs (blocked by default as an SSRF guard) |
 | `OMNIVORE_INGEST_RATE_LIMIT` | `60` | Ingest requests per minute per client (`0` disables) |
+
+Snapshot retention limits (default: 30 full / 60 summary per `(project, target, source)` series) are configured via the `/settings` UI and persisted in SQLite.
 
 ### Before exposing this beyond localhost
 

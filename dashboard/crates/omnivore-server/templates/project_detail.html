@@ -222,14 +222,11 @@
 </div>
 {% endif %}
 
+{% if !export_snapshots.is_empty() %}
 <div style="margin-bottom:16px;display:flex;gap:8px;">
-  {% if has_dependencies %}
-  <a href="/projects/{{ project.id }}/dependencies" class="btn">View Dependency Graph</a>
-  {% endif %}
-  {% if !export_snapshots.is_empty() %}
   <button type="button" class="btn" onclick="document.getElementById('exportModal').style.display='flex'">Export Report</button>
-  {% endif %}
 </div>
+{% endif %}
 
 {# -- Export modal -- #}
 {% if !export_snapshots.is_empty() %}

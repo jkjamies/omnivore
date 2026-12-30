@@ -16,7 +16,7 @@ Tracks implemented and planned capabilities in Omnivore. All built features are 
 | AI / Agents | Read-only Streamable HTTP MCP server (`POST /mcp`) with 5 tools (`list_projects`, `get_project_summary`, `get_uncovered_hotspots`, `get_file_uncovered_lines`, `get_pr_patch_gaps`) |
 | AI / Agents | Plain-Markdown hotspots endpoint (`GET /api/v1/projects/{id}/hotspots.md`) |
 | Notifications | Outbound Slack, Discord, and generic JSON webhooks (`gate_failed`, `ratchet_violated`, `coverage_drop`, `all`) with SSRF guard and optional HMAC-SHA256 signing |
-| Dashboard | Self-hosted HTMX + Chart.js + D3.js UI (zero CDN assets), dark/light theme, keyboard shortcuts, search/filter, tags, sparklines |
+| Dashboard | Self-hosted HTMX + Chart.js UI (zero CDN assets), dark/light theme, keyboard shortcuts, search/filter, tags, sparklines |
 | Dashboard | Nested file tree, uncovered hotspots, branch filter, historical deltas, on-demand GitHub source viewer |
 | Dashboard | Configurable global and per-project thresholds, retention limits, and Markdown/JSON report & comparison exports |
 | Embeds & Health | SVG coverage badges (`/badge/{project_id}`), SVG trend embeds (`/embed/{project_id}/trend`), `/health` & container `healthcheck` subcommand |

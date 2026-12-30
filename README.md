@@ -127,20 +127,18 @@ Non-MCP scripts can also fetch Markdown hotspots directly at `GET /api/v1/projec
 
 | Environment Variable | Required | Description |
 |---|---|---|
-| `DATABASE_URL` | Yes | SQLite connection string |
+| `DATABASE_URL` | No | SQLite connection string (default: `sqlite:omnivore.db?mode=rwc`; required at compile time) |
 | `BIND_ADDR` | No | Listen address (default: `0.0.0.0:3000`) |
 | `GITHUB_TOKEN` | No | GitHub PAT for source code viewing and PR comments |
 | `OMNIVORE_DASHBOARD_URL` | No | Public URL for "View report" links in PR comments & webhooks |
-| `OMNIVORE_RETENTION_FULL` | No | Full snapshots to keep per project+target+source series (default: 30) |
-| `OMNIVORE_RETENTION_SUMMARY` | No | Summary-only snapshots to keep beyond full (default: 60) |
 | `GITHUB_CLIENT_ID` | No | GitHub OAuth App client ID (enables login) |
 | `GITHUB_CLIENT_SECRET` | No | GitHub OAuth App client secret |
 | `OMNIVORE_ADMIN_USERS` | No | Comma-separated GitHub usernames granted dashboard admin |
 | `OMNIVORE_GITHUB_ORG` | No | GitHub org for admin resolution (org owners = dashboard admins) |
 | `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS` | No | Set `true` to permit private/LAN HTTP webhook destinations (default: `false`) |
-| `OMNIVORE_STATIC_DIR` | No | Path to static assets (set automatically in Docker) |
+| `OMNIVORE_STATIC_DIR` | No | Path to static assets (auto-detected; set explicitly in Docker) |
 
-See [dashboard/README.md](dashboard/README.md) for the complete list of security and runtime environment variables.
+Snapshot retention limits (default: 30 full / 60 summary per `(project, target, source)` series) are configured in the `/settings` UI and persisted in SQLite. See [dashboard/README.md](dashboard/README.md) for the complete list of security and runtime environment variables.
 
 ### API Key Authentication
 
@@ -194,7 +192,7 @@ The dashboard is a single binary + SQLite file. Deployment options:
 - **Read-only MCP server (`/mcp`)** — Streamable HTTP JSON-RPC endpoint exposing uncovered hotspots, exact uncovered line ranges, project summaries, and PR patch gaps to coding agents
 - **Webhook alerts** — Slack, Discord, and generic JSON webhooks on gate failures, ratchet violations, or coverage drops with SSRF guards and optional HMAC-SHA256 signatures
 - **Unified single-binary CLI** — `serve`, `upload`, and `healthcheck` subcommands in one binary
-- **Dashboard** — self-hosted HTMX + Chart.js + D3.js frontend (zero CDN dependencies), nested file tree, uncovered hotspots, branch filter, dark/light theme toggle
+- **Dashboard** — self-hosted HTMX + Chart.js frontend (zero CDN dependencies), nested file tree, uncovered hotspots, branch filter, dark/light theme toggle
 - **Source code viewing** — on-demand GitHub source fetching with coverage annotations
 - **Configurable thresholds & ratchets** — global defaults with per-project override, gradient coverage bars, and auto-advancing ratchet floors
 - **Coverage badges & trend embeds** — shields.io-style SVG badges (`/badge/{project_id}`) and SVG trend charts (`/embed/{project_id}/trend`)
@@ -208,7 +206,8 @@ The dashboard is a single binary + SQLite file. Deployment options:
 
 - [Dashboard Architecture & Security Model](dashboard/README.md)
 - [Dashboard Developer Guide](dashboard/CLAUDE.md)
-- [CI/CD Integration (GitHub Actions)](.github/workflows/coverage.yml)
+- [Security Policy](SECURITY.md)
+- [Contributing Guide](CONTRIBUTING.md)
 - [GitHub Actions Integration Guide](docs/github-actions.md)
 - [Docker Deployment](docs/docker-deployment.md)
 - [GitHub OAuth Design](docs/github-oauth-design.md)

@@ -47,7 +47,7 @@ struct LlvmCovMetric {
 
 /// Parse an llvm-cov export JSON report.
 ///
-/// Expected format: `llvm-cov export --format=json` output, which has
+/// Expected format: `llvm-cov export -format=text` JSON output, which has
 /// `{ "type": "llvm.coverage.json.export", "version": "...", "data": [...] }`.
 ///
 /// Merges files across all `export.data` entries (multi-binary exports) and
@@ -196,7 +196,6 @@ pub fn parse(
     let mut report = OmnivoreReport {
         version: "0.1.0".into(),
         format: "llvm-cov".into(),
-        dependencies: None,
         project: ProjectInfo {
             id: project_id,
             name: project_name,

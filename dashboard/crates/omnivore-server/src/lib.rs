@@ -203,10 +203,6 @@ pub fn build_router(db: Database) -> Router {
             routing::get(routes::pages::project_detail_page),
         )
         .route(
-            "/projects/{project_id}/dependencies",
-            routing::get(routes::pages::dependency_graph_page),
-        )
-        .route(
             "/projects/{project_id}/export/report",
             routing::get(routes::export::export_report),
         )
@@ -235,10 +231,6 @@ pub fn build_router(db: Database) -> Router {
         .route(
             "/api/v1/coverage/{project_id}/series",
             routing::get(routes::coverage::list_series),
-        )
-        .route(
-            "/api/v1/coverage/{project_id}/dependencies",
-            routing::get(routes::coverage::get_dependencies),
         )
         // Embeds
         .route(

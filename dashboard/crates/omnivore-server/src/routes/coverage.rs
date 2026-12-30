@@ -4,9 +4,7 @@ use axum::{
     http::StatusCode,
 };
 use omnivore_core::github;
-use omnivore_core::model::coverage::{
-    CoverageSnapshot, DependencyGraph, target as coverage_target,
-};
+use omnivore_core::model::coverage::{CoverageSnapshot, target as coverage_target};
 use omnivore_core::parsers::{
     CoverageFormat, IngestMeta, cobertura_xml, go_coverprofile, jacoco_xml, lcov, llvm_cov,
     omnivore_json, python_coverage,
@@ -730,26 +728,4 @@ pub struct TrendPoint {
     pub lines_covered: i64,
     pub lines_total: i64,
     pub created_at: String,
-}
-
-/// Get the dependency graph from the latest snapshot for a project.
-pub async fn get_dependencies(
-    State(db): State<Database>,
-    Path(project_id): Path<String>,
-) -> Result<Json<DependencyGraph>, StatusCode> {
-    let snapshot = db
-        .get_latest_snapshot(&project_id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    let graph: DependencyGraph = snapshot
-        .dependencies_json
-        .as_deref()
-        .ok_or(StatusCode::NOT_FOUND)
-        .and_then(|json| {
-            serde_json::from_str(json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
-
-    Ok(Json(graph))
 }

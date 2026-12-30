@@ -31,7 +31,6 @@ pub struct ProjectDetailPage {
     latest: Option<SnapshotSummary>,
     targets: Vec<TargetSnapshot>,
     composite: Option<CompositeSnapshot>,
-    has_dependencies: bool,
     export_snapshots: Vec<ExportSnapshotOption>,
     branches: Vec<String>,
     selected_branch: Option<String>,
@@ -363,11 +362,6 @@ pub async fn project_detail_page(
 
     let composite = compute_composite(&targets);
 
-    let has_dependencies = db
-        .has_dependencies_on_latest_snapshot(&project_id)
-        .await
-        .unwrap_or(false);
-
     // Build deduplicated snapshot list for export modal without reading files_json
     let all_snaps = db
         .get_snapshot_summaries_for_project(&project_id, 50)
@@ -494,7 +488,6 @@ pub async fn project_detail_page(
         latest,
         targets,
         composite,
-        has_dependencies,
         export_snapshots,
         branches,
         selected_branch,

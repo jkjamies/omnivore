@@ -109,7 +109,7 @@ impl CoverageFormat {
                 Some(Self::PythonCoverage)
             } else if trimmed.contains("\"coverage\"") && trimmed.contains("\"files\"") {
                 // Shaped like an omnivore report even without the format marker
-                // (older plugin output).
+                // (older JSON payloads).
                 Some(Self::Omnivore)
             } else {
                 // Previously *any* unrecognised JSON was assumed to be an

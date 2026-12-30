@@ -1,11 +1,9 @@
-mod dependencies;
 mod file_coverage;
 mod health_page;
 mod project_detail;
 mod projects;
 
 // Re-export all public handlers
-pub use dependencies::dependency_graph_page;
 pub use file_coverage::{file_coverage_page, file_source_fragment};
 pub use health_page::health_page;
 pub use project_detail::project_detail_page;
@@ -242,7 +240,7 @@ pub fn html_escape(s: &str) -> String {
 /// `<script>` block.
 ///
 /// `serde_json` escapes quotes and backslashes but leaves `<`, `>` and `&`
-/// alone, so a coverage report containing a module named `</script><script>…`
+/// alone, so a coverage report containing a series label with `</script><script>…`
 /// would break out of the script element. HTML tokenizes `</script` before the
 /// JS parser ever sees the string, so this has to be fixed at serialization
 /// time. `<` and friends are valid JSON escapes that decode back to the

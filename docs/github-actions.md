@@ -65,7 +65,7 @@ jobs:
 
 ## Using the Reusable GitHub Action
 
-You can also use the included composite action (`.github/actions/upload-coverage`) to upload one or more reports (including separate unit and instrumented targets):
+You can use the included composite action (`.github/actions/upload-coverage`) to upload one or more reports (including separate unit and instrumented targets) and optionally fail CI when coverage gates fail:
 
 ```yaml
 - uses: jkjamies/omnivore/.github/actions/upload-coverage@main
@@ -75,10 +75,13 @@ You can also use the included composite action (`.github/actions/upload-coverage
     format: jacoco
     api_key: ${{ secrets.OMNIVORE_API_KEY }}
     github_token: ${{ secrets.GITHUB_TOKEN }}
+    fail_on_gate: true
     files: |
       app/build/reports/coverage/test/debug/report.xml:JVM_UNIT
       app/build/reports/coverage/androidTest/debug/connected/report.xml:ANDROID_INSTRUMENTED
 ```
+
+For non-GitHub CI providers (GitLab CI, Buildkite, CircleCI, Jenkins), use the built-in `omnivore-dashboard upload` CLI subcommand from the release binary or Docker image (`omnivore-dashboard upload --help`).
 
 ## Setup
 
@@ -118,14 +121,13 @@ Set these in **Settings > Secrets and variables > Actions > Secrets**:
 
 ### Permissions
 
-The `GITHUB_TOKEN` is automatically provided by GitHub Actions. The workflow needs `pull-requests: write` permission for PR comments.
-
-If your repository uses restricted permissions, add this to the job:
+The `GITHUB_TOKEN` is automatically provided by GitHub Actions. Grant `pull-requests: write` for PR comments and `statuses: write` for commit status merge gates:
 
 ```yaml
 permissions:
   contents: read
   pull-requests: write
+  statuses: write
 ```
 
 ## Other Languages

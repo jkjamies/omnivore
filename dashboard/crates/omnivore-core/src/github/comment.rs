@@ -332,7 +332,6 @@ mod tests {
             file_count: 5,
             created_at: Utc::now(),
             files_json: files_json.map(|s| s.to_string()),
-            dependencies_json: None,
         }
     }
 
