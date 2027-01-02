@@ -700,7 +700,7 @@ impl Database {
     /// Advance ratchet floors for a single `(project_id, target, source)` series.
     #[allow(clippy::too_many_arguments)]
     async fn advance_series_ratchet_floor(
-        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         project_id: &str,
         target: &str,
         source: &str,
@@ -726,14 +726,14 @@ impl Database {
         .bind(line_val)
         .bind(branch_val)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }
 
     /// Advance project-level ratchet floors if new rates are higher. Uses MAX in SQL for atomicity.
     async fn advance_ratchet_floor(
-        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         project_id: &str,
         new_line_rate: f64,
         new_branch_rate: f64,
@@ -750,7 +750,7 @@ impl Database {
         .bind(new_branch_rate)
         .bind(&now)
         .bind(project_id)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }
@@ -1219,6 +1219,13 @@ impl Database {
         .await
     }
 
+    /// Validate that a date string can be parsed by SQLite `JULIANDAY(...)`.
+    fn is_valid_date_param(date: &str) -> bool {
+        DateTime::parse_from_rfc3339(date).is_ok()
+            || chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+            || chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S").is_ok()
+    }
+
     /// Get the snapshot for a target closest to a given date.
     pub async fn get_snapshot_closest_to_date(
         &self,
@@ -1226,6 +1233,9 @@ impl Database {
         target: &str,
         date: &str,
     ) -> Result<Option<CoverageSnapshot>, sqlx::Error> {
+        if !Self::is_valid_date_param(date) {
+            return Ok(None);
+        }
         sqlx::query_as!(
             CoverageSnapshot,
             r#"SELECT id as "id!: String", project_id,
@@ -1256,6 +1266,9 @@ impl Database {
         source: &str,
         date: &str,
     ) -> Result<Option<CoverageSnapshot>, sqlx::Error> {
+        if !Self::is_valid_date_param(date) {
+            return Ok(None);
+        }
         sqlx::query_as!(
             CoverageSnapshot,
             r#"SELECT id as "id!: String", project_id,
@@ -1311,6 +1324,31 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    /// Return the single most recently uploaded `(target, source)` series
+    /// matching optional case-insensitive `target` / `source` filters in one query.
+    pub async fn get_newest_series_for_project(
+        &self,
+        project_id: &str,
+        target: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<Option<(String, String)>, sqlx::Error> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT target, source FROM coverage_snapshots
+             WHERE project_id = ?
+               AND (? IS NULL OR LOWER(target) = LOWER(?))
+               AND (? IS NULL OR LOWER(source) = LOWER(?))
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(target)
+        .bind(target)
+        .bind(source)
+        .bind(source)
+        .fetch_optional(&self.pool)
+        .await
     }
 
     /// Get the latest snapshot for a specific `(target, source)` series.
@@ -1620,6 +1658,9 @@ impl Database {
     /// life of the database.
     const FLOATING_SOURCE_TTL_SECONDS: i64 = 60 * 60;
 
+    /// Maximum age for pinned-commit cached source blobs before housekeeping evicts them.
+    const PINNED_SOURCE_TTL_DAYS: i64 = 30;
+
     /// Look up cached source content.
     ///
     /// Entries fetched against a floating ref are ignored once older than
@@ -1632,19 +1673,13 @@ impl Database {
         path: &str,
         commit_ref: &str,
     ) -> Result<Option<String>, sqlx::Error> {
-        let ref_key = if commit_ref.is_empty() {
-            ""
-        } else {
-            commit_ref
-        };
-
         let row = sqlx::query_as::<_, (String, String)>(
             "SELECT content, fetched_at FROM source_cache
              WHERE repo = ? AND path = ? AND commit_ref = ?",
         )
         .bind(repo)
         .bind(path)
-        .bind(ref_key)
+        .bind(commit_ref)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -1652,7 +1687,7 @@ impl Database {
             return Ok(None);
         };
 
-        if !ref_key.is_empty() {
+        if !commit_ref.is_empty() {
             // Pinned to an immutable commit — always fresh.
             return Ok(Some(content));
         }
@@ -1669,22 +1704,32 @@ impl Database {
         Ok(if is_fresh { Some(content) } else { None })
     }
 
-    /// Delete cached source that can no longer be served.
+    /// Delete cached source that can no longer be served (expired floating refs
+    /// and pinned blobs older than [`Self::PINNED_SOURCE_TTL_DAYS`]).
     ///
     /// Source blobs are by far the largest thing in the database, and nothing
     /// used to remove them — a dashboard accumulated every file anyone had ever
     /// viewed, forever.
     pub async fn prune_source_cache(&self) -> Result<u64, sqlx::Error> {
-        let cutoff = (Utc::now() - chrono::Duration::seconds(Self::FLOATING_SOURCE_TTL_SECONDS))
-            .to_rfc3339();
+        let now = Utc::now();
+        let floating_cutoff =
+            (now - chrono::Duration::seconds(Self::FLOATING_SOURCE_TTL_SECONDS)).to_rfc3339();
+        let pinned_cutoff =
+            (now - chrono::Duration::days(Self::PINNED_SOURCE_TTL_DAYS)).to_rfc3339();
 
-        let result =
+        let floating =
             sqlx::query("DELETE FROM source_cache WHERE commit_ref = '' AND fetched_at < ?")
-                .bind(cutoff)
+                .bind(floating_cutoff)
                 .execute(&self.pool)
                 .await?;
 
-        Ok(result.rows_affected())
+        let pinned =
+            sqlx::query("DELETE FROM source_cache WHERE commit_ref != '' AND fetched_at < ?")
+                .bind(pinned_cutoff)
+                .execute(&self.pool)
+                .await?;
+
+        Ok(floating.rows_affected() + pinned.rows_affected())
     }
 
     /// Store source content in cache.
@@ -1695,11 +1740,6 @@ impl Database {
         commit_ref: &str,
         content: &str,
     ) -> Result<(), sqlx::Error> {
-        let ref_key = if commit_ref.is_empty() {
-            ""
-        } else {
-            commit_ref
-        };
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT OR REPLACE INTO source_cache (repo, path, commit_ref, content, fetched_at)
@@ -1707,7 +1747,7 @@ impl Database {
         )
         .bind(repo)
         .bind(path)
-        .bind(ref_key)
+        .bind(commit_ref)
         .bind(content)
         .bind(&now)
         .execute(&self.pool)
@@ -1715,29 +1755,17 @@ impl Database {
         Ok(())
     }
 
-    /// Auto-create project if it doesn't exist, then insert the snapshot.
-    /// Returns ratchet check results (empty if ratchet not enabled).
+    /// Auto-create project if it doesn't exist, then insert the snapshot,
+    /// evaluate/advance ratchets, and apply retention pruning atomically in one
+    /// SQLite transaction. Returns ratchet check results (empty if ratchet not enabled).
     pub async fn ingest_snapshot(
         &self,
         snapshot: &CoverageSnapshot,
         project_name: Option<&str>,
     ) -> Result<RatchetResult, sqlx::Error> {
-        // Ensure project exists atomically (concurrent CI matrix jobs uploading to a
-        // brand-new project at the same millisecond would otherwise race on INSERT).
-        if self.allow_project_autocreate {
-            let now = Utc::now().to_rfc3339();
-            let name = project_name.unwrap_or(&snapshot.project_id);
-            sqlx::query(
-                "INSERT OR IGNORE INTO projects (id, name, created_at, updated_at)
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(&snapshot.project_id)
-            .bind(name)
-            .bind(&now)
-            .bind(&now)
-            .execute(&self.pool)
-            .await?;
-        } else if self.get_project(&snapshot.project_id).await?.is_none() {
+        // When autocreate is disabled, fail fast before starting a write transaction.
+        if !self.allow_project_autocreate && self.get_project(&snapshot.project_id).await?.is_none()
+        {
             // Closed mode: a project must be created deliberately before
             // it can receive coverage. Otherwise any caller who reaches
             // ingest can mint rows for arbitrary project IDs — a typo in a
@@ -1749,87 +1777,207 @@ impl Database {
             )));
         }
 
-        self.insert_snapshot(snapshot).await?;
+        let settings = self.get_global_settings().await.unwrap_or_default();
+        let retention_full = settings.retention_full.max(1);
+        let retention_summary = settings.retention_summary.max(0);
+        let retention_total = retention_full.saturating_add(retention_summary);
+
+        // Open a single transaction whose very first statement is a write so
+        // SQLite acquires the RESERVED lock immediately and honors busy_timeout
+        // under concurrent WAL ingests.
+        let mut tx = self.pool.begin().await?;
+
+        if self.allow_project_autocreate {
+            let now = Utc::now().to_rfc3339();
+            let name = project_name.unwrap_or(&snapshot.project_id);
+            sqlx::query(
+                "INSERT OR IGNORE INTO projects (id, name, created_at, updated_at)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(&snapshot.project_id)
+            .bind(name)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let created_at = snapshot.created_at.to_rfc3339();
+        sqlx::query(
+            "INSERT INTO coverage_snapshots
+             (id, project_id, commit_sha, branch, target, source, line_rate, branch_rate,
+              lines_covered, lines_total, branches_covered, branches_total,
+              file_count, created_at, files_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&snapshot.id)
+        .bind(&snapshot.project_id)
+        .bind(&snapshot.commit_sha)
+        .bind(&snapshot.branch)
+        .bind(&snapshot.target)
+        .bind(&snapshot.source)
+        .bind(snapshot.line_rate)
+        .bind(snapshot.branch_rate)
+        .bind(snapshot.lines_covered)
+        .bind(snapshot.lines_total)
+        .bind(snapshot.branches_covered)
+        .bind(snapshot.branches_total)
+        .bind(snapshot.file_count)
+        .bind(&created_at)
+        .bind(&snapshot.files_json)
+        .execute(&mut *tx)
+        .await?;
 
         // Ratchet: check floors and advance if improved, scoped per
         // (project, target, source) series so an 85% unit suite never causes
         // false regressions on a 35% instrumented suite in the same project.
-        let project = self.get_project(&snapshot.project_id).await?;
-        let ratchet = if let Some(ref proj) = project {
-            if proj.ratchet_enabled {
-                let series_ratchet = self
-                    .get_series_ratchet(&snapshot.project_id, &snapshot.target, &snapshot.source)
+        let ratchet_cfg: Option<(bool, Option<f64>, Option<f64>)> = sqlx::query_as(
+            "SELECT ratchet_enabled, ratchet_line_floor, ratchet_branch_floor
+             FROM projects WHERE id = ?",
+        )
+        .bind(&snapshot.project_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let ratchet = if let Some((true, proj_line_floor, proj_branch_floor)) = ratchet_cfg {
+            let series_row: Option<(Option<f64>, Option<f64>)> = sqlx::query_as(
+                "SELECT line_floor, branch_floor
+                 FROM series_ratchets
+                 WHERE project_id = ? AND target = ? AND source = ?",
+            )
+            .bind(&snapshot.project_id)
+            .bind(&snapshot.target)
+            .bind(&snapshot.source)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let existing_series_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM series_ratchets WHERE project_id = ?")
+                    .bind(&snapshot.project_id)
+                    .fetch_one(&mut *tx)
                     .await?;
-                let existing_series_ratchets =
-                    self.list_series_ratchets(&snapshot.project_id).await?;
 
-                let (effective_line_floor, effective_branch_floor) = match series_ratchet {
-                    Some(sr) => (sr.line_floor, sr.branch_floor),
-                    // Inherit manual project-level floor only when no series
-                    // has established its own floor yet (single-series or fresh
-                    // manual override). A second distinct series starts from its
-                    // own baseline rather than inheriting another target's high water mark.
-                    None if existing_series_ratchets.is_empty() => {
-                        (proj.ratchet_line_floor, proj.ratchet_branch_floor)
-                    }
-                    None => (None, None),
+            let (effective_line_floor, effective_branch_floor) = match series_row {
+                Some((lf, bf)) => (lf, bf),
+                // Inherit manual project-level floor only when no series
+                // has established its own floor yet (single-series or fresh
+                // manual override). A second distinct series starts from its
+                // own baseline rather than inheriting another target's high water mark.
+                None if existing_series_count == 0 => (proj_line_floor, proj_branch_floor),
+                None => (None, None),
+            };
+
+            let line_violated = effective_line_floor
+                .map(|floor| snapshot.line_rate < floor)
+                .unwrap_or(false);
+            let branch_violated = effective_branch_floor
+                .map(|floor| snapshot.branch_rate < floor)
+                .unwrap_or(false);
+
+            // Only a release-line build may raise the floor. Advancing on
+            // every ingest let a one-off feature branch permanently raise
+            // the bar for the whole project — and, because the branch was
+            // never merged, raise it to a number no build on the main line
+            // could reach again.
+            if self.ratchet.allows(snapshot.branch.as_deref()) {
+                Self::advance_series_ratchet_floor(
+                    &mut tx,
+                    &snapshot.project_id,
+                    &snapshot.target,
+                    &snapshot.source,
+                    effective_line_floor,
+                    effective_branch_floor,
+                    snapshot.line_rate,
+                    snapshot.branch_rate,
+                )
+                .await?;
+
+                // Keep the project-level floor columns in sync for single-series
+                // projects and legacy callers.
+                let new_series_count = if series_row.is_some() {
+                    existing_series_count
+                } else {
+                    existing_series_count + 1
                 };
-
-                let line_violated = effective_line_floor
-                    .map(|floor| snapshot.line_rate < floor)
-                    .unwrap_or(false);
-                let branch_violated = effective_branch_floor
-                    .map(|floor| snapshot.branch_rate < floor)
-                    .unwrap_or(false);
-
-                // Only a release-line build may raise the floor. Advancing on
-                // every ingest let a one-off feature branch permanently raise
-                // the bar for the whole project — and, because the branch was
-                // never merged, raise it to a number no build on the main line
-                // could reach again.
-                if self.ratchet.allows(snapshot.branch.as_deref()) {
-                    self.advance_series_ratchet_floor(
+                if new_series_count <= 1 {
+                    Self::advance_ratchet_floor(
+                        &mut tx,
                         &snapshot.project_id,
-                        &snapshot.target,
-                        &snapshot.source,
-                        effective_line_floor,
-                        effective_branch_floor,
                         snapshot.line_rate,
                         snapshot.branch_rate,
                     )
                     .await?;
-
-                    // Keep the project-level floor columns in sync for single-series
-                    // projects and legacy callers.
-                    let series_count = self.list_series_ratchets(&snapshot.project_id).await?.len();
-                    if series_count <= 1 {
-                        self.advance_ratchet_floor(
-                            &snapshot.project_id,
-                            snapshot.line_rate,
-                            snapshot.branch_rate,
-                        )
-                        .await?;
-                    }
                 }
+            }
 
-                RatchetResult {
-                    line_floor_violated: line_violated,
-                    branch_floor_violated: branch_violated,
-                    line_floor: effective_line_floor,
-                    branch_floor: effective_branch_floor,
-                }
-            } else {
-                RatchetResult::default()
+            RatchetResult {
+                line_floor_violated: line_violated,
+                branch_floor_violated: branch_violated,
+                line_floor: effective_line_floor,
+                branch_floor: effective_branch_floor,
             }
         } else {
             RatchetResult::default()
         };
 
-        // Prune old snapshots for this project+target+source series
-        self.prune_snapshots(&snapshot.project_id, &snapshot.target, &snapshot.source)
-            .await?;
+        // Prune old snapshots for this project+target+source series inside the same transaction.
+        Self::prune_snapshots_tx(
+            &mut tx,
+            &snapshot.project_id,
+            &snapshot.target,
+            &snapshot.source,
+            retention_full,
+            retention_total,
+        )
+        .await?;
 
+        tx.commit().await?;
         Ok(ratchet)
+    }
+
+    async fn prune_snapshots_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        project_id: &str,
+        target: &str,
+        source: &str,
+        retention_full: i64,
+        retention_total: i64,
+    ) -> Result<(), sqlx::Error> {
+        // Strip files_json from snapshots beyond the full retention limit
+        sqlx::query(
+            "UPDATE coverage_snapshots SET files_json = NULL
+             WHERE id IN (
+               SELECT id FROM coverage_snapshots
+               WHERE project_id = ? AND target = ? AND source = ?
+               ORDER BY created_at DESC
+               LIMIT -1 OFFSET ?
+             ) AND files_json IS NOT NULL",
+        )
+        .bind(project_id)
+        .bind(target)
+        .bind(source)
+        .bind(retention_full)
+        .execute(&mut **tx)
+        .await?;
+
+        // Delete snapshots beyond the total retention limit
+        sqlx::query(
+            "DELETE FROM coverage_snapshots
+             WHERE id IN (
+               SELECT id FROM coverage_snapshots
+               WHERE project_id = ? AND target = ? AND source = ?
+               ORDER BY created_at DESC
+               LIMIT -1 OFFSET ?
+             )",
+        )
+        .bind(project_id)
+        .bind(target)
+        .bind(source)
+        .bind(retention_total)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(())
     }
 
     /// Prune old snapshots based on retention limits.
@@ -1847,62 +1995,34 @@ impl Database {
         source: &str,
     ) -> Result<(), sqlx::Error> {
         let settings = self.get_global_settings().await.unwrap_or_default();
-        let retention_full = settings.retention_full;
-        let retention_summary = settings.retention_summary;
-        let retention_total = retention_full + retention_summary;
+        let retention_full = settings.retention_full.max(1);
+        let retention_summary = settings.retention_summary.max(0);
+        let retention_total = retention_full.saturating_add(retention_summary);
 
-        // Strip files_json from snapshots beyond the full retention limit
-        sqlx::query(
-            "UPDATE coverage_snapshots SET files_json = NULL
-             WHERE id IN (
-               SELECT id FROM coverage_snapshots
-               WHERE project_id = ? AND target = ? AND source = ?
-               ORDER BY created_at DESC
-               LIMIT -1 OFFSET ?
-             ) AND files_json IS NOT NULL",
+        let mut tx = self.pool.begin().await?;
+        Self::prune_snapshots_tx(
+            &mut tx,
+            project_id,
+            target,
+            source,
+            retention_full,
+            retention_total,
         )
-        .bind(project_id)
-        .bind(target)
-        .bind(source)
-        .bind(retention_full)
-        .execute(&self.pool)
         .await?;
-
-        // Delete snapshots beyond the total retention limit
-        sqlx::query(
-            "DELETE FROM coverage_snapshots
-             WHERE id IN (
-               SELECT id FROM coverage_snapshots
-               WHERE project_id = ? AND target = ? AND source = ?
-               ORDER BY created_at DESC
-               LIMIT -1 OFFSET ?
-             )",
-        )
-        .bind(project_id)
-        .bind(target)
-        .bind(source)
-        .bind(retention_total)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
+        tx.commit().await
     }
 
     /// Get system health stats: project count, snapshot count, DB size, last ingest time.
     pub async fn get_health_stats(&self) -> Result<HealthStats, sqlx::Error> {
-        let project_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects")
+        let (project_count, snapshot_count, last_ingest): (i64, i64, Option<String>) =
+            sqlx::query_as(
+                "SELECT
+                   (SELECT COUNT(*) FROM projects),
+                   (SELECT COUNT(*) FROM coverage_snapshots),
+                   (SELECT created_at FROM coverage_snapshots ORDER BY created_at DESC LIMIT 1)",
+            )
             .fetch_one(&self.pool)
             .await?;
-
-        let snapshot_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM coverage_snapshots")
-            .fetch_one(&self.pool)
-            .await?;
-
-        let last_ingest: Option<String> = sqlx::query_scalar(
-            "SELECT created_at FROM coverage_snapshots ORDER BY created_at DESC LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
 
         // Get DB file size via PRAGMA
         let db_page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
@@ -1911,7 +2031,7 @@ impl Database {
         let db_page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
             .fetch_one(&self.pool)
             .await?;
-        let db_size_bytes = db_page_count * db_page_size;
+        let db_size_bytes = db_page_count.saturating_mul(db_page_size);
 
         Ok(HealthStats {
             project_count,
@@ -2300,6 +2420,48 @@ impl Database {
             .collect())
     }
 
+    /// Return up to `per_series_limit` most recent `SnapshotSummary` rows per
+    /// `(project_id, target, source)` series across all projects in one indexed
+    /// query, ordered by `(project_id, target, source, created_at DESC)`.
+    pub async fn get_recent_snapshot_summaries_by_project_series(
+        &self,
+        per_series_limit: i64,
+    ) -> Result<Vec<SnapshotSummary>, sqlx::Error> {
+        let limit = per_series_limit.max(1);
+        sqlx::query_as!(
+            SnapshotSummary,
+            r#"SELECT id as "id!: String",
+                      project_id as "project_id!: String",
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target as "target!: String",
+                      source as "source!: String",
+                      line_rate as "line_rate!: f64",
+                      branch_rate as "branch_rate!: f64",
+                      lines_covered as "lines_covered!: i64",
+                      lines_total as "lines_total!: i64",
+                      branches_covered as "branches_covered!: i64",
+                      branches_total as "branches_total!: i64",
+                      file_count as "file_count!: i64",
+                      created_at as "created_at!: DateTime<Utc>"
+               FROM (
+                   SELECT id, project_id, commit_sha, branch, target, source,
+                          line_rate, branch_rate, lines_covered, lines_total,
+                          branches_covered, branches_total, file_count, created_at,
+                          ROW_NUMBER() OVER (
+                              PARTITION BY project_id, target, source
+                              ORDER BY created_at DESC
+                          ) AS rn
+                   FROM coverage_snapshots
+               )
+               WHERE rn <= ?
+               ORDER BY project_id, target, source, created_at DESC"#,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
     // -- Webhooks --
 
     pub async fn create_webhook(
@@ -2642,5 +2804,92 @@ mod tests {
         ));
         assert!(!Database::is_create_index("CREATE UNIQUE"));
         assert!(!Database::is_create_index("INSERT INTO t VALUES (1)"));
+    }
+
+    #[tokio::test]
+    async fn explain_query_plan_uses_covering_indexes_for_hot_queries() {
+        use sqlx::Row;
+
+        let db = Database::new("sqlite::memory:").await.unwrap();
+
+        let explain = |sql: &'static str| {
+            let pool = db.pool.clone();
+            async move {
+                let rows = sqlx::query(sql).fetch_all(&pool).await.unwrap();
+                rows.into_iter()
+                    .map(|r| r.get::<String, _>("detail"))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            }
+        };
+
+        let global_activity = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT created_at, project_id, target, commit_sha, line_rate \
+             FROM coverage_snapshots ORDER BY created_at DESC LIMIT 10",
+        )
+        .await;
+        assert!(
+            global_activity.contains("idx_snapshots_created"),
+            "global activity should use idx_snapshots_created, got: {global_activity}"
+        );
+        assert!(
+            !global_activity.contains("TEMP B-TREE"),
+            "global activity must avoid temp B-tree sort: {global_activity}"
+        );
+
+        let proj_branch = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT id FROM coverage_snapshots \
+             WHERE project_id = 'p1' AND branch = 'main' \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .await;
+        assert!(
+            proj_branch.contains("idx_snapshots_project_branch"),
+            "project+branch query should use idx_snapshots_project_branch, got: {proj_branch}"
+        );
+        assert!(
+            !proj_branch.contains("TEMP B-TREE"),
+            "project+branch must avoid temp B-tree sort: {proj_branch}"
+        );
+
+        let series_branch = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT id FROM coverage_snapshots \
+             WHERE project_id = 'p1' AND target = 'JVM_UNIT' AND source = 'kover' AND branch = 'main' \
+             ORDER BY created_at DESC LIMIT 5",
+        )
+        .await;
+        assert!(
+            series_branch.contains("idx_snapshots_series_branch"),
+            "series+branch query should use idx_snapshots_series_branch, got: {series_branch}"
+        );
+        assert!(
+            !series_branch.contains("TEMP B-TREE"),
+            "series+branch must avoid temp B-tree sort: {series_branch}"
+        );
+
+        let source_prune = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT repo FROM source_cache \
+             WHERE commit_ref = '' AND fetched_at < datetime('now', '-1 day')",
+        )
+        .await;
+        assert!(
+            source_prune.contains("idx_source_cache_prune"),
+            "source cache prune should use idx_source_cache_prune, got: {source_prune}"
+        );
+
+        let pr_patch_prune = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT project_id FROM pr_patch_coverage \
+             WHERE updated_at < datetime('now', '-30 days')",
+        )
+        .await;
+        assert!(
+            pr_patch_prune.contains("idx_pr_patch_updated"),
+            "pr_patch_coverage prune should use idx_pr_patch_updated, got: {pr_patch_prune}"
+        );
     }
 }

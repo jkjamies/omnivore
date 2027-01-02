@@ -34,6 +34,23 @@ struct SettingsPage {
     csrf_token: String,
 }
 
+/// Parse an optional percentage form field (e.g. `"80"`) into a finite clamped
+/// `0.0..=1.0` ratio. Rejects blank values, unparseable strings, and `NaN`/`Inf`.
+fn parse_pct_rate(raw: Option<&str>) -> Option<f64> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| (v / 100.0).clamp(0.0, 1.0))
+}
+
+fn project_settings_redirect(project_id: &str) -> Redirect {
+    Redirect::to(&format!(
+        "/projects/{}/settings",
+        omnivore_core::validation::percent_encode_path_segment(project_id)
+    ))
+}
+
 impl SettingsPage {
     fn line_pct(&self) -> String {
         format!("{:.0}", self.settings.default_line_threshold * 100.0)
@@ -60,6 +77,9 @@ impl SettingsPage {
         key.last_used_at
             .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "Never".to_string())
+    }
+    fn masked_webhook_url(&self, hook: &Webhook) -> String {
+        omnivore_core::webhooks::mask_webhook_url(&hook.url)
     }
 }
 
@@ -104,41 +124,15 @@ pub async fn save_settings(
     Form(form): Form<SaveSettingsForm>,
 ) -> Result<Redirect, Response> {
     csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
-    let line = form
-        .default_line_threshold
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0))
-        .unwrap_or(0.8);
-
-    let branch = form
-        .default_branch_threshold
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0))
-        .unwrap_or(0.8);
-
-    let line_warn = form
-        .default_line_warn_threshold
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0))
-        .unwrap_or(0.5);
-
-    let branch_warn = form
-        .default_branch_warn_threshold
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0))
-        .unwrap_or(0.5);
+    let line = parse_pct_rate(form.default_line_threshold.as_deref()).unwrap_or(0.8);
+    let branch = parse_pct_rate(form.default_branch_threshold.as_deref()).unwrap_or(0.8);
+    let line_warn = parse_pct_rate(form.default_line_warn_threshold.as_deref()).unwrap_or(0.5);
+    let branch_warn = parse_pct_rate(form.default_branch_warn_threshold.as_deref()).unwrap_or(0.5);
 
     let retention_full = form
         .retention_full
         .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<i64>().ok())
         .map(|v| v.max(1))
@@ -147,6 +141,7 @@ pub async fn save_settings(
     let retention_summary = form
         .retention_summary
         .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<i64>().ok())
         .map(|v| v.max(0))
@@ -265,9 +260,15 @@ impl ProjectSettingsPage {
             .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "Never".to_string())
     }
+    fn masked_webhook_url(&self, hook: &Webhook) -> String {
+        omnivore_core::webhooks::mask_webhook_url(&hook.url)
+    }
+    fn encoded_project_id(&self) -> String {
+        omnivore_core::validation::percent_encode_path_segment(&self.project.id)
+    }
     fn badge_url(&self) -> String {
-        let base = std::env::var("OMNIVORE_DASHBOARD_URL").unwrap_or_else(|_| String::new());
-        format!("{}/badge/{}", base, self.project.id)
+        let base = omnivore_core::webhooks::public_dashboard_url().unwrap_or_default();
+        format!("{}/badge/{}", base, self.encoded_project_id())
     }
 }
 
@@ -329,46 +330,17 @@ pub async fn save_project_thresholds(
 ) -> Result<Redirect, Response> {
     csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
     // Empty string = inherit global default (NULL in DB)
-    let line = form
-        .line_threshold
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
-
-    let branch = form
-        .branch_threshold
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
-
-    let line_warn = form
-        .line_warn_threshold
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
-
-    let branch_warn = form
-        .branch_warn_threshold
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
-
-    let patch = form
-        .patch_threshold
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
+    let line = parse_pct_rate(form.line_threshold.as_deref());
+    let branch = parse_pct_rate(form.branch_threshold.as_deref());
+    let line_warn = parse_pct_rate(form.line_warn_threshold.as_deref());
+    let branch_warn = parse_pct_rate(form.branch_warn_threshold.as_deref());
+    let patch = parse_pct_rate(form.patch_threshold.as_deref());
 
     db.update_project_thresholds(&project_id, line, branch, line_warn, branch_warn, patch)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
-    Ok(Redirect::to(&format!("/projects/{}/settings", project_id)))
+    Ok(project_settings_redirect(&project_id))
 }
 
 // -- Project tags --
@@ -402,7 +374,7 @@ pub async fn save_project_tags(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
-    Ok(Redirect::to(&format!("/projects/{}/settings", project_id)))
+    Ok(project_settings_redirect(&project_id))
 }
 
 // -- Project ratchet --
@@ -426,25 +398,14 @@ pub async fn save_project_ratchet(
     csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
     let enabled = form.ratchet_enabled.as_deref() == Some("on");
 
-    let line_floor = form
-        .ratchet_line_floor
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
-
-    let branch_floor = form
-        .ratchet_branch_floor
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0));
+    let line_floor = parse_pct_rate(form.ratchet_line_floor.as_deref());
+    let branch_floor = parse_pct_rate(form.ratchet_branch_floor.as_deref());
 
     db.update_project_ratchet(&project_id, enabled, line_floor, branch_floor)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
-    Ok(Redirect::to(&format!("/projects/{}/settings", project_id)))
+    Ok(project_settings_redirect(&project_id))
 }
 
 // -- Project repository & source root --
@@ -493,7 +454,7 @@ pub async fn save_project_repository(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
-    Ok(Redirect::to(&format!("/projects/{}/settings", project_id)))
+    Ok(project_settings_redirect(&project_id))
 }
 
 // -- Project delete --
@@ -526,6 +487,12 @@ pub struct CreateApiKeyForm {
 #[template(path = "api_key_created.html")]
 struct ApiKeyCreatedPage {
     key: ApiKeyCreated,
+}
+
+impl ApiKeyCreatedPage {
+    fn encode_seg(&self, s: &str) -> String {
+        omnivore_core::validation::percent_encode_path_segment(s)
+    }
 }
 
 /// Create a global API key (not scoped to a project).
@@ -604,5 +571,5 @@ pub async fn delete_project_api_key(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
-    Ok(Redirect::to(&format!("/projects/{}/settings", project_id)))
+    Ok(project_settings_redirect(&project_id))
 }

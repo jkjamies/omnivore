@@ -37,7 +37,7 @@ pub fn compact_line_ranges(lines: &[i32]) -> Vec<String> {
     let mut end = sorted[0];
 
     for &line in &sorted[1..] {
-        if line == end + 1 {
+        if end.checked_add(1) == Some(line) {
             end = line;
         } else {
             ranges.push(format_range(start, end));

@@ -225,6 +225,39 @@ impl OmnivoreReport {
         }
         dropped
     }
+
+    /// Normalize non-finite rates and negative counts so untrusted reports
+    /// (especially Omnivore JSON) cannot persist `NaN`, `Infinity`, or negative
+    /// hit counts into SQLite or SVG/HTML templates.
+    pub fn sanitize_values(&mut self) {
+        let clean_rate = |r: f64| {
+            if r.is_finite() {
+                r.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+
+        for file in &mut self.files {
+            for line in &mut file.lines {
+                if line.hit_count < 0 {
+                    line.hit_count = 0;
+                }
+            }
+            file.line_rate = clean_rate(file.line_rate);
+            file.branch_rate = clean_rate(file.branch_rate);
+            file.branches_total = file.branches_total.max(0);
+            file.branches_covered = file.branches_covered.clamp(0, file.branches_total);
+        }
+
+        let c = &mut self.coverage;
+        c.line_rate = clean_rate(c.line_rate);
+        c.branch_rate = clean_rate(c.branch_rate);
+        c.lines_total = c.lines_total.max(0);
+        c.lines_covered = c.lines_covered.clamp(0, c.lines_total);
+        c.branches_total = c.branches_total.max(0);
+        c.branches_covered = c.branches_covered.clamp(0, c.branches_total);
+    }
 }
 
 /// Stored coverage snapshot — what we persist in the database.
@@ -281,6 +314,7 @@ impl CoverageSnapshot {
     /// `project.source`, then to [`source::OMNIVORE_AGENT`].
     pub fn from_report(report: &mut OmnivoreReport, source: Option<&str>) -> Self {
         report.drop_implausible_lines();
+        report.sanitize_values();
 
         let files_json = serde_json::to_string(&report.files).ok();
 

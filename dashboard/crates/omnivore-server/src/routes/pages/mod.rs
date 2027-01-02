@@ -342,39 +342,57 @@ pub fn compute_composite(targets: &[TargetSnapshot]) -> Option<CompositeSnapshot
 
     let have_file_data = !union.is_empty();
     let (lines_covered, lines_total, file_count) = if have_file_data {
-        let total: i64 = union.values().map(|l| l.len() as i64).sum();
+        let total: i64 = union
+            .values()
+            .map(|l| l.len() as i64)
+            .fold(0i64, i64::saturating_add);
         let covered: i64 = union
             .values()
             .map(|l| l.values().filter(|hit| **hit).count() as i64)
-            .sum();
+            .fold(0i64, i64::saturating_add);
         // A target whose file data was pruned by retention has nothing to
         // union; add its summary totals rather than dropping it entirely.
         let pruned = targets.iter().filter(|t| !has_lines(t));
-        let (p_covered, p_total, p_files) = pruned.fold((0, 0, 0), |acc, t| {
+        let (p_covered, p_total, p_files) = pruned.fold((0i64, 0i64, 0i64), |acc, t| {
             (
-                acc.0 + t.lines_covered,
-                acc.1 + t.lines_total,
-                acc.2 + t.file_count,
+                acc.0.saturating_add(t.lines_covered),
+                acc.1.saturating_add(t.lines_total),
+                acc.2.saturating_add(t.file_count),
             )
         });
         (
-            covered + p_covered,
-            total + p_total,
-            union.len() as i64 + p_files,
+            covered.saturating_add(p_covered),
+            total.saturating_add(p_total),
+            (union.len() as i64).saturating_add(p_files),
         )
     } else {
         // Summary-only snapshots (file data pruned by retention) have no lines
         // to union, so fall back to summing. Over-counting a pruned historical
         // snapshot is better than showing nothing.
         (
-            targets.iter().map(|t| t.lines_covered).sum(),
-            targets.iter().map(|t| t.lines_total).sum(),
-            targets.iter().map(|t| t.file_count).sum(),
+            targets
+                .iter()
+                .map(|t| t.lines_covered)
+                .fold(0i64, i64::saturating_add),
+            targets
+                .iter()
+                .map(|t| t.lines_total)
+                .fold(0i64, i64::saturating_add),
+            targets
+                .iter()
+                .map(|t| t.file_count)
+                .fold(0i64, i64::saturating_add),
         )
     };
 
-    let branches_covered: i64 = targets.iter().map(|t| t.branches_covered).sum();
-    let branches_total: i64 = targets.iter().map(|t| t.branches_total).sum();
+    let branches_covered: i64 = targets
+        .iter()
+        .map(|t| t.branches_covered)
+        .fold(0i64, i64::saturating_add);
+    let branches_total: i64 = targets
+        .iter()
+        .map(|t| t.branches_total)
+        .fold(0i64, i64::saturating_add);
     let line_rate = if lines_total > 0 {
         lines_covered as f64 / lines_total as f64
     } else {

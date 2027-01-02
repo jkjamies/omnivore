@@ -17,21 +17,51 @@ pub async fn list_projects(State(db): State<Database>) -> Result<Json<Vec<Projec
 pub async fn create_project(
     State(db): State<Database>,
     headers: HeaderMap,
-    Json(input): Json<CreateProject>,
+    Json(mut input): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), (StatusCode, String)> {
     let key = authenticate_write(&db, &headers).await?;
+    input.id = input.id.trim().to_string();
+    input.name = input.name.trim().to_string();
+    omnivore_core::validation::validate_project_id(&input.id)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    omnivore_core::validation::validate_project_name(&input.name)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     enforce_project_scope(key.as_ref(), &input.id)?;
     validate_repo_field(input.github_repo.as_deref())?;
+    input.github_repo = input
+        .github_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    input.source_root = input
+        .source_root
+        .as_deref()
+        .map(str::trim)
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    validate_threshold("line_threshold", input.line_threshold)?;
+    validate_threshold("branch_threshold", input.branch_threshold)?;
+    validate_threshold("line_warn_threshold", input.line_warn_threshold)?;
+    validate_threshold("branch_warn_threshold", input.branch_warn_threshold)?;
 
     db.create_project(&input)
         .await
         .map(|p| (StatusCode::CREATED, Json(p)))
         .map_err(|e| {
-            tracing::warn!(error = %e, project_id = %input.id, "Project creation failed");
-            (
-                StatusCode::CONFLICT,
-                "Project already exists or could not be created".to_string(),
-            )
+            let is_unique = e
+                .as_database_error()
+                .is_some_and(|de| de.is_unique_violation());
+            if is_unique {
+                (StatusCode::CONFLICT, "Project already exists".to_string())
+            } else {
+                tracing::error!(error = %e, project_id = %input.id, "Project creation failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to create project".to_string(),
+                )
+            }
         })
 }
 
@@ -56,21 +86,41 @@ pub async fn update_project(
     enforce_project_scope(key.as_ref(), &project_id)?;
     validate_repo_field(input.github_repo.as_deref())?;
 
-    db.update_project_settings(
-        &project_id,
-        input.github_repo.as_deref(),
-        input.source_root.as_deref(),
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, %project_id, "Project update failed");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to update project".to_string(),
-        )
-    })?
-    .map(Json)
-    .ok_or((StatusCode::NOT_FOUND, "Project not found".to_string()))
+    let github_repo = input
+        .github_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source_root = input
+        .source_root
+        .as_deref()
+        .map(str::trim)
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty());
+
+    db.update_project_settings(&project_id, github_repo, source_root)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, %project_id, "Project update failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to update project".to_string(),
+            )
+        })?
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "Project not found".to_string()))
+}
+
+fn validate_threshold(name: &str, value: Option<f64>) -> Result<(), (StatusCode, String)> {
+    if let Some(v) = value
+        && (!v.is_finite() || !(0.0..=1.0).contains(&v))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Invalid {name}: expected a finite number in 0.0..=1.0"),
+        ));
+    }
+    Ok(())
 }
 
 /// Reject a `github_repo` that isn't a plain `owner/name` slug, so an invalid
@@ -79,7 +129,7 @@ fn validate_repo_field(repo: Option<&str>) -> Result<(), (StatusCode, String)> {
     match repo {
         None => Ok(()),
         Some(r) if r.trim().is_empty() => Ok(()),
-        Some(r) if is_valid_repo_slug(r) => Ok(()),
+        Some(r) if is_valid_repo_slug(r.trim()) => Ok(()),
         Some(r) => Err((
             StatusCode::BAD_REQUEST,
             format!("Invalid github_repo '{r}' — expected owner/name"),

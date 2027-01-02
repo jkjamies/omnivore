@@ -1,13 +1,39 @@
 use super::diff::{PatchCoverage, format_line_ranges};
 use crate::model::coverage::{CoverageSnapshot, FileCoverage};
+use crate::validation::{percent_encode_path_segment, sanitize_markdown_cell};
 
 /// Legacy fallback marker (retained for backwards compatibility).
 pub const COMMENT_MARKER: &str = "<!-- omnivore-coverage-report -->";
 
+fn sanitize_marker_part(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_dash = false;
+    for c in s.chars() {
+        if c.is_control() || matches!(c, '<' | '>') {
+            continue;
+        }
+        if c == '-' {
+            if prev_dash {
+                continue;
+            }
+            prev_dash = true;
+        } else {
+            prev_dash = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Series-specific HTML marker so multi-target or monorepo uploads to the same
 /// PR maintain independent comments instead of overwriting each other.
 pub fn comment_marker(project_id: &str, target: &str, source: &str) -> String {
-    format!("<!-- omnivore-coverage-report:{project_id}:{target}:{source} -->")
+    format!(
+        "<!-- omnivore-coverage-report:{}:{}:{} -->",
+        sanitize_marker_part(project_id),
+        sanitize_marker_part(target),
+        sanitize_marker_part(source),
+    )
 }
 
 /// Thresholds used to classify the PR comment status badge.
@@ -70,7 +96,9 @@ pub fn generate_comment_full(
     md.push('\n');
     md.push_str(&format!(
         "## Omnivore Coverage Report — `{}` (`{}` / `{}`)\n\n",
-        current.project_id, current.target, current.source
+        sanitize_markdown_cell(&current.project_id),
+        sanitize_markdown_cell(&current.target),
+        sanitize_markdown_cell(&current.source),
     ));
 
     // Summary table
@@ -178,7 +206,7 @@ pub fn generate_comment_full(
             };
             md.push_str(&format!(
                 "| `{}` | {}% ({}/{}) | `{}` |\n",
-                uf.path,
+                sanitize_markdown_cell(&uf.path),
                 fmt_pct(rate),
                 uf.lines_covered,
                 uf.lines_total,
@@ -216,7 +244,11 @@ pub fn generate_comment_full(
             md.push('\n');
 
             for (path, rate, delta) in &file_rows {
-                md.push_str(&format!("| `{}` | {}% |", path, fmt_pct(*rate)));
+                md.push_str(&format!(
+                    "| `{}` | {}% |",
+                    sanitize_markdown_cell(path),
+                    fmt_pct(*rate)
+                ));
                 if !baseline_files.is_empty() {
                     match delta {
                         Some(d) => md.push_str(&format!(" {} |", fmt_delta_val(*d))),
@@ -235,7 +267,7 @@ pub fn generate_comment_full(
         let project_url = format!(
             "{}/projects/{}",
             url.trim_end_matches('/'),
-            current.project_id
+            percent_encode_path_segment(&current.project_id)
         );
         md.push_str(&format!(
             "[View full report on Omnivore Dashboard]({})\n\n",
@@ -257,34 +289,42 @@ fn build_file_table(
 ) -> Vec<(String, f64, Option<f64>)> {
     use std::collections::HashMap;
 
+    const MAX_ROWS: usize = 15;
     let base_map: HashMap<&str, f64> = baseline
         .iter()
         .map(|f| (f.path.as_str(), f.line_rate))
         .collect();
 
-    let mut rows: Vec<(String, f64, Option<f64>)> = current
+    let mut rows: Vec<(&str, f64, Option<f64>)> = current
         .iter()
         .map(|f| {
             let delta = base_map.get(f.path.as_str()).map(|b| f.line_rate - b);
-            (f.path.clone(), f.line_rate, delta)
+            (f.path.as_str(), f.line_rate, delta)
         })
         .collect();
 
-    if baseline.is_empty() {
-        // No baseline — sort by lowest coverage
-        rows.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    } else {
-        // Sort: new files first, then by delta ascending (worst regressions first)
-        rows.sort_by(|a, b| match (&a.2, &b.2) {
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (Some(da), Some(db)) => da.partial_cmp(db).unwrap_or(std::cmp::Ordering::Equal),
-            (None, None) => a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal),
-        });
-    }
+    let cmp = |a: &(&str, f64, Option<f64>), b: &(&str, f64, Option<f64>)| {
+        if baseline.is_empty() {
+            a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0))
+        } else {
+            match (&a.2, &b.2) {
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(da), Some(db)) => da.total_cmp(db).then_with(|| a.0.cmp(b.0)),
+                (None, None) => a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)),
+            }
+        }
+    };
 
-    rows.truncate(15);
-    rows
+    if rows.len() > MAX_ROWS {
+        rows.select_nth_unstable_by(MAX_ROWS, cmp);
+        rows.truncate(MAX_ROWS);
+    }
+    rows.sort_unstable_by(cmp);
+
+    rows.into_iter()
+        .map(|(p, r, d)| (p.to_string(), r, d))
+        .collect()
 }
 
 fn fmt_pct(rate: f64) -> String {

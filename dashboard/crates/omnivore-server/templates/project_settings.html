@@ -4,7 +4,7 @@
 
 {% block content %}
 <div class="breadcrumb">
-  <a href="/">Projects</a> / <a href="/projects/{{ project.id }}">{{ project.name }}</a> / Settings
+  <a href="/">Projects</a> / <a href="/projects/{{ self.encoded_project_id() }}">{{ project.name }}</a> / Settings
 </div>
 
 <div class="page-header">
@@ -16,7 +16,7 @@
     <h2>Repository &amp; Source</h2>
   </div>
   <p class="settings-hint">Link a GitHub repository to enable inline source viewing, PR comments, and repository-scoped permissions.</p>
-  <form class="settings-form" method="post" action="/projects/{{ project.id }}/repository">
+  <form class="settings-form" method="post" action="/projects/{{ self.encoded_project_id() }}/repository">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="settings-field">
       <label for="github_repo">GitHub Repository</label>
@@ -47,7 +47,7 @@
     <h2>Coverage Thresholds</h2>
   </div>
   <p class="settings-hint">Override global defaults for this project. Leave empty to inherit.</p>
-  <form class="settings-form" method="post" action="/projects/{{ project.id }}/thresholds">
+  <form class="settings-form" method="post" action="/projects/{{ self.encoded_project_id() }}/thresholds">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="settings-field">
       <label>Line coverage</label>
@@ -121,7 +121,7 @@
     <h2>Tags</h2>
   </div>
   <p class="settings-hint">Comma-separated labels for organizing projects (e.g., backend, mobile, critical).</p>
-  <form class="settings-form" method="post" action="/projects/{{ project.id }}/tags">
+  <form class="settings-form" method="post" action="/projects/{{ self.encoded_project_id() }}/tags">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="settings-field">
       <div class="settings-input-group" style="max-width:400px;">
@@ -143,7 +143,7 @@
     When enabled, the coverage floor automatically advances as coverage improves but never drops.
     Uploads below the floor receive a warning. You can manually lower the floor below.
   </p>
-  <form class="settings-form" method="post" action="/projects/{{ project.id }}/ratchet">
+  <form class="settings-form" method="post" action="/projects/{{ self.encoded_project_id() }}/ratchet">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="settings-field">
       <label>
@@ -182,7 +182,7 @@
     <h2>Coverage Badge</h2>
   </div>
   <div class="badge-preview">
-    <img src="/badge/{{ project.id }}" alt="coverage badge">
+    <img src="/badge/{{ self.encoded_project_id() }}" alt="coverage badge">
   </div>
   <div class="badge-snippets">
     <div class="badge-snippet">
@@ -239,7 +239,7 @@
           <td>{{ self.fmt_key_date(key) }}</td>
           <td>{{ self.fmt_key_last_used(key) }}</td>
           <td>
-            <form method="post" action="/projects/{{ project.id }}/api-keys/{{ key.id }}/delete" style="display:inline;" data-confirm="Delete API key &quot;{{ key.name }}&quot;?">
+            <form method="post" action="/projects/{{ self.encoded_project_id() }}/api-keys/{{ key.id }}/delete" style="display:inline;" data-confirm="Delete API key &quot;{{ key.name }}&quot;?">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-danger btn-sm">Delete</button>
             </form>
@@ -250,7 +250,7 @@
     </table>
   {% endif %}
 
-  <form method="post" action="/projects/{{ project.id }}/api-keys" class="api-key-create-form">
+  <form method="post" action="/projects/{{ self.encoded_project_id() }}/api-keys" class="api-key-create-form">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="text" name="name" placeholder="Key name (e.g., CI Pipeline)" required>
     <button type="submit" class="btn">Create Key</button>
@@ -279,16 +279,16 @@
       <tbody>
         {% for hook in &webhooks %}
         <tr>
-          <td>{{ hook.name }}<br><span class="mono" style="font-size:0.8em;opacity:0.75;">{{ hook.url }}</span></td>
+          <td>{{ hook.name }}<br><span class="mono" style="font-size:0.8em;opacity:0.75;">{{ self.masked_webhook_url(hook) }}</span></td>
           <td>{{ hook.format }}</td>
           <td class="mono">{{ hook.events }}</td>
           <td>{% if hook.has_secret %}HMAC-SHA256{% else %}None{% endif %}</td>
           <td style="white-space:nowrap;">
-            <form method="post" action="/projects/{{ project.id }}/webhooks/{{ hook.id }}/test" style="display:inline;">
+            <form method="post" action="/projects/{{ self.encoded_project_id() }}/webhooks/{{ hook.id }}/test" style="display:inline;">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-secondary btn-sm">Test</button>
             </form>
-            <form method="post" action="/projects/{{ project.id }}/webhooks/{{ hook.id }}/delete" style="display:inline;" data-confirm="Delete webhook &quot;{{ hook.name }}&quot;?">
+            <form method="post" action="/projects/{{ self.encoded_project_id() }}/webhooks/{{ hook.id }}/delete" style="display:inline;" data-confirm="Delete webhook &quot;{{ hook.name }}&quot;?">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-danger btn-sm">Delete</button>
             </form>
@@ -299,7 +299,7 @@
     </table>
   {% endif %}
 
-  <form method="post" action="/projects/{{ project.id }}/webhooks" class="settings-form" style="margin-top:16px;">
+  <form method="post" action="/projects/{{ self.encoded_project_id() }}/webhooks" class="settings-form" style="margin-top:16px;">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="settings-field">
       <label for="pwh_name">Name</label>
@@ -334,7 +334,7 @@
     <h2>Danger Zone</h2>
   </div>
   <p class="settings-hint">Permanently delete this project and all its coverage data. This cannot be undone.</p>
-  <form method="post" action="/projects/{{ project.id }}/delete" data-confirm="Are you sure you want to delete &quot;{{ project.name }}&quot;? This will permanently remove the project and all its coverage data.">
+  <form method="post" action="/projects/{{ self.encoded_project_id() }}/delete" data-confirm="Are you sure you want to delete &quot;{{ project.name }}&quot;? This will permanently remove the project and all its coverage data.">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <button type="submit" class="btn btn-danger">Delete Project</button>
   </form>

@@ -30,14 +30,14 @@ pub fn parse(
     meta: &GoCoverprofileMeta,
 ) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
     // Map: filename -> (line_number -> max_count)
-    let mut files: std::collections::HashMap<String, std::collections::HashMap<i32, i64>> =
-        std::collections::HashMap::new();
+    let mut files: std::collections::BTreeMap<String, std::collections::HashMap<i32, i64>> =
+        std::collections::BTreeMap::new();
 
     let mut has_mode_line = false;
     let mut total_expanded: usize = 0;
 
     for raw_line in input.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() {
             continue;
         }
@@ -47,31 +47,37 @@ pub fn parse(
         }
 
         // Parse: file:startLine.startCol,endLine.endCol numStatements count
-        let colon_idx = match line.rfind(':') {
-            Some(i) => i,
-            None => continue,
+        let Some(colon_idx) = line.rfind(':') else {
+            continue;
         };
         let file_name = &line[..colon_idx];
-        let rest = &line[colon_idx + 1..];
-
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() < 2 {
+        if file_name.is_empty() {
             continue;
         }
+        let rest = &line[colon_idx + 1..];
 
-        let range_part = parts[0];
-        let count: i64 = match parts[parts.len() - 1].parse() {
-            Ok(c) => c,
+        let mut parts = rest.split_whitespace();
+        let Some(range_part) = parts.next() else {
+            continue;
+        };
+        let Some(last_part) = parts.last() else {
+            continue;
+        };
+
+        let count: i64 = match last_part.parse::<i64>() {
+            Ok(c) => c.max(0),
             Err(_) => continue,
         };
 
         // Parse "startLine.startCol,endLine.endCol"
-        let range_parts: Vec<&str> = range_part.split(',').collect();
-        if range_parts.len() != 2 {
+        let Some((start_str, end_str)) = range_part.split_once(',') else {
+            continue;
+        };
+        if end_str.contains(',') {
             continue;
         }
-        let start_line = parse_line_num(range_parts[0]);
-        let end_line = parse_line_num(range_parts[1]);
+        let start_line = parse_line_num(start_str);
+        let end_line = parse_line_num(end_str);
 
         // Go is the one format where a record *expands*: a block is a line
         // range, and every line in it becomes a coverage record. That makes the
@@ -92,14 +98,17 @@ pub fn parse(
             )));
         }
 
-        total_expanded += (end_line - start_line + 1) as usize;
+        total_expanded = total_expanded.saturating_add((end_line - start_line + 1) as usize);
         if total_expanded > MAX_TOTAL_LINES {
             return Err(ParseError::GoCoverprofile(format!(
                 "Profile expands to more than {MAX_TOTAL_LINES} covered lines"
             )));
         }
 
-        let file_lines = files.entry(file_name.to_string()).or_default();
+        let file_lines = match files.get_mut(file_name) {
+            Some(m) => m,
+            None => files.entry(file_name.to_string()).or_default(),
+        };
         for ln in start_line..=end_line {
             let existing = file_lines.entry(ln).or_insert(0);
             if count > *existing {
@@ -118,25 +127,17 @@ pub fn parse(
     // Strip common module prefix to get relative paths
     let prefix = find_common_prefix(&files);
 
-    // Build FileCoverage entries
-    let mut file_coverages: Vec<FileCoverage> = Vec::new();
-    let mut sorted_files: Vec<String> = files.keys().cloned().collect();
-    sorted_files.sort();
-
+    // Build FileCoverage entries (BTreeMap keys are already sorted)
+    let mut file_coverages: Vec<FileCoverage> = Vec::with_capacity(files.len());
     let mut total_lines: i64 = 0;
     let mut total_hit: i64 = 0;
 
-    for file_name in &sorted_files {
-        let line_map = &files[file_name];
-        let rel_path = file_name.strip_prefix(&prefix).unwrap_or(file_name);
+    for (file_name, line_map) in files {
+        let rel_path = file_name.strip_prefix(&prefix).unwrap_or(&file_name);
 
-        let mut sorted_lines: Vec<i32> = line_map.keys().copied().collect();
-        sorted_lines.sort();
-
-        let mut lines: Vec<LineCoverage> = Vec::new();
+        let mut lines: Vec<LineCoverage> = Vec::with_capacity(line_map.len());
         let mut file_hit = 0i64;
-        for &ln in &sorted_lines {
-            let count = line_map[&ln];
+        for (ln, count) in line_map {
             lines.push(LineCoverage {
                 line_number: ln,
                 hit_count: count,
@@ -145,15 +146,12 @@ pub fn parse(
                 file_hit += 1;
             }
         }
+        lines.sort_unstable_by_key(|l| l.line_number);
 
-        let file_total = lines.len() as f64;
-        let line_rate = if file_total > 0.0 {
-            file_hit as f64 / file_total
-        } else {
-            0.0
-        };
+        let file_total = lines.len() as i64;
+        let line_rate = crate::parsers::safe_ratio(file_hit, file_total);
 
-        total_lines += lines.len() as i64;
+        total_lines += file_total;
         total_hit += file_hit;
 
         file_coverages.push(FileCoverage {
@@ -170,11 +168,7 @@ pub fn parse(
         });
     }
 
-    let line_rate = if total_lines > 0 {
-        total_hit as f64 / total_lines as f64
-    } else {
-        0.0
-    };
+    let line_rate = crate::parsers::safe_ratio(total_hit, total_lines);
 
     let project_id = meta
         .project_id
@@ -227,7 +221,7 @@ fn parse_line_num(s: &str) -> i32 {
 /// Strip the Go module prefix (e.g. `github.com/owner/repo/`) without stripping
 /// the entire directory path on single-file or single-package profiles.
 fn find_common_prefix(
-    files: &std::collections::HashMap<String, std::collections::HashMap<i32, i64>>,
+    files: &std::collections::BTreeMap<String, std::collections::HashMap<i32, i64>>,
 ) -> String {
     let names: Vec<&str> = files.keys().map(|s| s.as_str()).collect();
     if names.is_empty() {

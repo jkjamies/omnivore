@@ -72,6 +72,103 @@ pub fn is_valid_target(target: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
+/// Validate a project identifier (used in URLs, DB primary keys, and API keys).
+///
+/// Rejects empty/blank IDs, IDs longer than 128 bytes, control characters,
+/// path separators (`/` and `\`), and dot-segments (`.` and `..`) which would
+/// break single-segment routing or cause URL path traversal.
+pub fn validate_project_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.trim().is_empty() || id.len() > 128 {
+        return Err("Project id must be between 1 and 128 non-blank characters".to_string());
+    }
+    if id.chars().any(char::is_control)
+        || id.contains('/')
+        || id.contains('\\')
+        || id == "."
+        || id == ".."
+    {
+        return Err("Project id contains invalid path or control characters".to_string());
+    }
+    Ok(())
+}
+
+/// Validate a human-readable project display name.
+pub fn validate_project_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.len() > 256 {
+        return Err("Project name must be between 1 and 256 characters".to_string());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Project name must not contain control characters".to_string());
+    }
+    Ok(())
+}
+
+/// Percent-encode a single URL path segment (RFC 3986 unreserved characters pass through).
+pub fn percent_encode_path_segment(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Percent-encode a `/`-separated URL path segment-by-segment, preserving `/`
+/// separators so nested file paths work in URLs even when segments contain `#`,
+/// `?`, `%`, or spaces.
+pub fn percent_encode_path(path: &str) -> String {
+    path.split('/')
+        .map(percent_encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Sanitize arbitrary text for safe interpolation into a Markdown table cell or
+/// inline code span (prevents table column breakout even when input contains
+/// `\|`, backtick breakout, and control-character/newline injection).
+pub fn sanitize_markdown_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            // Replace pipe with broken bar (¦) rather than `\|` so a preceding
+            // backslash (`\|` -> `\\|`) cannot unescape the delimiter in GFM.
+            '|' => out.push('¦'),
+            '`' => out.push('\''),
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Sanitize untrusted text rendered *outside* backticks in Markdown documents
+/// (headings, bullet labels, unquoted table cells) to prevent HTML/link/image
+/// injection as well as table column breakout.
+pub fn sanitize_markdown_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '|' => out.push('¦'),
+            '`' => out.push('\''),
+            '\\' | '[' | ']' | '<' | '>' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

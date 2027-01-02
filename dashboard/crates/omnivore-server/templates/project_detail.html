@@ -12,9 +12,9 @@
 </div>
 
 <div class="page-header">
-  <h1>{{ project.name }}<a href="/projects/{{ project.id }}/settings" class="settings-gear" title="Project settings">&#9881;</a></h1>
+  <h1>{{ project.name }}<a href="/projects/{{ self.encoded_project_id() }}/settings" class="settings-gear" title="Project settings">&#9881;</a></h1>
   {% if branches.len() > 1 %}
-  <form method="get" action="/projects/{{ project.id }}" style="margin-top:8px;display:inline-flex;align-items:center;gap:8px;">
+  <form method="get" action="/projects/{{ self.encoded_project_id() }}" style="margin-top:8px;display:inline-flex;align-items:center;gap:8px;">
     <label for="branchFilter" style="font-size:13px;color:var(--text-muted);">Branch:</label>
     <select id="branchFilter" name="branch" onchange="this.form.submit()" style="padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:13px;">
       <option value="">All branches</option>
@@ -57,7 +57,7 @@
     </div>
     <div class="composite-stat">
       <div class="stat-label">Branch Coverage</div>
-      <div class="stat-value" style="color:{{ self.rate_color(comp.branch_rate) }}">{{ self.fmt_pct(comp.branch_rate) }}%</div>
+      <div class="stat-value" style="color:{{ self.branch_rate_color(comp.branch_rate) }}">{{ self.fmt_pct(comp.branch_rate) }}%</div>
       <div class="coverage-bar">
         <div class="coverage-bar-fill" style="width:{{ self.fmt_pct(comp.branch_rate) }}%;--rate:{{ comp.branch_rate }};"></div>
       </div>
@@ -126,7 +126,7 @@
     </div>
     <div class="stat-card">
       <div class="stat-label">Branch Coverage</div>
-      <div class="stat-value" style="color:{{ self.rate_color(t.branch_rate) }}">{{ self.fmt_pct(t.branch_rate) }}%</div>
+      <div class="stat-value" style="color:{{ self.branch_rate_color(t.branch_rate) }}">{{ self.fmt_pct(t.branch_rate) }}%</div>
       <div class="coverage-bar">
         <div class="coverage-bar-fill" style="width:{{ self.fmt_pct(t.branch_rate) }}%;--rate:{{ t.branch_rate }};"></div>
       </div>
@@ -210,7 +210,7 @@
       <tbody>
         {% for h in self.hotspots() %}
         <tr>
-          <td><a href="/projects/{{ project.id }}/files/{{ h.path }}{{ self.series_query(h.target, h.source) }}" class="file-path">{{ h.path }}</a></td>
+          <td><a href="/projects/{{ self.encoded_project_id() }}/files/{{ self.encoded_path(h.path) }}{{ self.series_query(h.target, h.source) }}" class="file-path">{{ h.path }}</a></td>
           <td><span class="hotspot-uncovered">{{ h.uncovered_lines }}</span> <span class="hotspot-total">/ {{ h.total_lines }}</span></td>
           <td><span style="font-weight:600;color:{{ self.rate_color(h.line_rate) }}">{{ self.fmt_pct(h.line_rate) }}%</span></td>
           <td><div class="coverage-bar"><div class="coverage-bar-fill" style="width:{{ self.fmt_pct(h.line_rate) }}%;--rate:{{ h.line_rate }};"></div></div></td>
@@ -236,7 +236,7 @@
       <h2>Export Coverage Report</h2>
       <button type="button" class="modal-close" onclick="document.getElementById('exportModal').style.display='none'">&times;</button>
     </div>
-    <form class="export-form" action="/projects/{{ project.id }}/export/report" method="get">
+    <form class="export-form" action="/projects/{{ self.encoded_project_id() }}/export/report" method="get">
       <div class="export-field">
         <label for="current">Snapshot</label>
         <select id="current" name="current" onchange="updateBaseline()">
@@ -314,8 +314,14 @@ function updateBaseline() {
       opt.disabled = true;
     }
   }
-  if (prevValue && baselineSel.querySelector('option[value="' + prevValue + '"]:not(:disabled)')) {
-    baselineSel.value = prevValue;
+  if (prevValue) {
+    for (var i = 1; i < baselineSel.options.length; i++) {
+      var opt = baselineSel.options[i];
+      if (!opt.disabled && opt.value === prevValue) {
+        baselineSel.value = prevValue;
+        break;
+      }
+    }
   }
 }
 document.addEventListener('DOMContentLoaded', updateBaseline);
@@ -380,10 +386,12 @@ function filterTree(input) {
   var rows = table.querySelectorAll('tbody tr');
 
   if (!query) {
-    // Reset: hide all, then re-expand top-level
+    // Reset: hide all rows and collapse arrow state, then re-expand top-level
     for (var i = 0; i < rows.length; i++) {
       rows[i].style.display = 'none';
       rows[i].classList.remove('filter-match');
+      var rowArrow = rows[i].querySelector('.tree-arrow');
+      if (rowArrow) rowArrow.classList.remove('open');
     }
     var topDirs = table.querySelectorAll('tr.tree-dir[data-depth="0"]');
     for (var i = 0; i < topDirs.length; i++) {
@@ -391,13 +399,20 @@ function filterTree(input) {
       var dirId = topDirs[i].getAttribute('data-dir');
       var arrow = topDirs[i].querySelector('.tree-arrow');
       if (arrow) arrow.classList.add('open');
-      expandDir(dirId);
+      expandDir(dirId, table);
     }
     return;
   }
 
+  // Precompute directory lookup once per filter pass instead of querying the DOM per file.
+  var byDir = Object.create(null);
+  for (var i = 0; i < rows.length; i++) {
+    var d = rows[i].getAttribute('data-dir');
+    if (d !== null) byDir[d] = rows[i];
+  }
+
   // First pass: find matching files
-  var matchedParents = {};
+  var matchedParents = Object.create(null);
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i];
     var path = row.getAttribute('data-path');
@@ -405,7 +420,7 @@ function filterTree(input) {
       row.style.display = '';
       row.classList.add('filter-match');
       // Show all ancestor directories
-      collectParents(row, matchedParents);
+      collectParents(row, byDir, matchedParents);
     } else if (row.classList.contains('tree-file')) {
       row.style.display = 'none';
       row.classList.remove('filter-match');
@@ -437,15 +452,10 @@ function clearFilter(btn) {
   input.focus();
 }
 
-function collectParents(row, parentSet) {
-  var table = row.closest('table') || document;
-  var dirRows = table.querySelectorAll('tr[data-dir]');
-  var byDir = {};
-  for (var i = 0; i < dirRows.length; i++) {
-    byDir[dirRows[i].getAttribute('data-dir')] = dirRows[i];
-  }
+function collectParents(row, byDir, parentSet) {
   var parentId = row.getAttribute('data-parent');
   while (parentId) {
+    if (parentSet[parentId]) break;
     parentSet[parentId] = true;
     var parentRow = byDir[parentId];
     if (!parentRow) break;
@@ -549,7 +559,7 @@ function restoreTree(table) {
   var topDirs = table.querySelectorAll('tr.tree-dir[data-depth="0"]');
   for (var i = 0; i < topDirs.length; i++) {
     var dirId = topDirs[i].getAttribute('data-dir');
-    expandDir(dirId);
+    expandDir(dirId, table);
   }
 }
 </script>

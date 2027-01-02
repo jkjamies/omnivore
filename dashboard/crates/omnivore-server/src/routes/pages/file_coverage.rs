@@ -7,7 +7,9 @@ use omnivore_core::model::coverage::FileCoverage;
 use omnivore_core::model::project::Project;
 use omnivore_core::storage::Database;
 
-use super::{fmt_delta_html, fmt_pct_val, html_escape, rate_color_val, url_encode_query};
+use super::{
+    fmt_delta_html, fmt_pct_val, html_escape, rate_color_with_threshold, url_encode_query,
+};
 use crate::routes::auth;
 use crate::routes::coverage::SeriesParams;
 
@@ -42,6 +44,77 @@ struct FileCoveragePage {
     source: String,
     line_delta: Option<f64>,
     branch_delta: Option<f64>,
+    line_threshold: f64,
+    branch_threshold: f64,
+    line_warn_threshold: f64,
+    branch_warn_threshold: f64,
+}
+
+fn build_line_rows(file: &FileCoverage) -> Vec<LineRow> {
+    let mut hit_map = std::collections::HashMap::with_capacity(file.lines.len());
+    for line in &file.lines {
+        hit_map.insert(line.line_number, line.hit_count);
+    }
+
+    let source_lines: Vec<&str> = file
+        .source_content
+        .as_deref()
+        .map(|s| s.lines().collect())
+        .unwrap_or_default();
+
+    let max_line = if !source_lines.is_empty() {
+        source_lines.len() as i32
+    } else if file.lines.is_empty() {
+        return vec![];
+    } else {
+        // With no source to display, the page still renders one row per line
+        // up to the highest line with coverage — so this number comes from
+        // stored data and decides how much this request allocates.
+        //
+        // Ingest now rejects implausible line numbers, but a database
+        // written before that does not get retroactively cleaned, and this
+        // is a *read* path: whoever opens the page pays. Bound it here too,
+        // so upgrading is enough to stop the bleeding without a migration.
+        let highest = file.lines.iter().map(|l| l.line_number).max().unwrap_or(1);
+        highest.min(MAX_RENDERED_LINES)
+    };
+
+    (1..=max_line)
+        .map(|n| {
+            let code = source_lines
+                .get((n - 1) as usize)
+                .unwrap_or(&"")
+                .to_string();
+
+            if let Some(&hits) = hit_map.get(&n) {
+                if hits > 0 {
+                    LineRow {
+                        number: n,
+                        hits,
+                        status: LineStatus::Covered,
+                        css_class: "line-covered",
+                        code,
+                    }
+                } else {
+                    LineRow {
+                        number: n,
+                        hits: 0,
+                        status: LineStatus::Uncovered,
+                        css_class: "line-uncovered",
+                        code,
+                    }
+                }
+            } else {
+                LineRow {
+                    number: n,
+                    hits: 0,
+                    status: LineStatus::None,
+                    css_class: "",
+                    code,
+                }
+            }
+        })
+        .collect()
 }
 
 impl FileCoveragePage {
@@ -49,7 +122,10 @@ impl FileCoveragePage {
         fmt_pct_val(*rate)
     }
     fn rate_color(&self, rate: &f64) -> &'static str {
-        rate_color_val(*rate)
+        rate_color_with_threshold(*rate, self.line_threshold, self.line_warn_threshold)
+    }
+    fn branch_rate_color(&self, rate: &f64) -> &'static str {
+        rate_color_with_threshold(*rate, self.branch_threshold, self.branch_warn_threshold)
     }
     fn fmt_delta(&self, delta: &Option<f64>) -> String {
         fmt_delta_html(*delta)
@@ -60,6 +136,12 @@ impl FileCoveragePage {
     fn total_count(&self) -> usize {
         self.file.lines.len()
     }
+    fn encoded_project_id(&self) -> String {
+        omnivore_core::validation::percent_encode_path_segment(&self.project.id)
+    }
+    fn encoded_file_path(&self) -> String {
+        omnivore_core::validation::percent_encode_path(&self.file_path)
+    }
     fn encoded_target(&self) -> String {
         url_encode_query(&self.target)
     }
@@ -67,77 +149,7 @@ impl FileCoveragePage {
         url_encode_query(&self.source)
     }
     fn line_rows(&self) -> Vec<LineRow> {
-        let mut hit_map = std::collections::HashMap::new();
-        for line in &self.file.lines {
-            hit_map.insert(line.line_number, line.hit_count);
-        }
-
-        let source_lines: Vec<&str> = self
-            .file
-            .source_content
-            .as_deref()
-            .map(|s| s.lines().collect())
-            .unwrap_or_default();
-
-        let max_line = if !source_lines.is_empty() {
-            source_lines.len() as i32
-        } else if self.file.lines.is_empty() {
-            return vec![];
-        } else {
-            // With no source to display, the page still renders one row per line
-            // up to the highest line with coverage — so this number comes from
-            // stored data and decides how much this request allocates.
-            //
-            // Ingest now rejects implausible line numbers, but a database
-            // written before that does not get retroactively cleaned, and this
-            // is a *read* path: whoever opens the page pays. Bound it here too,
-            // so upgrading is enough to stop the bleeding without a migration.
-            let highest = self
-                .file
-                .lines
-                .iter()
-                .map(|l| l.line_number)
-                .max()
-                .unwrap_or(1);
-            highest.min(MAX_RENDERED_LINES)
-        };
-
-        (1..=max_line)
-            .map(|n| {
-                let code = source_lines
-                    .get((n - 1) as usize)
-                    .unwrap_or(&"")
-                    .to_string();
-
-                if let Some(&hits) = hit_map.get(&n) {
-                    if hits > 0 {
-                        LineRow {
-                            number: n,
-                            hits,
-                            status: LineStatus::Covered,
-                            css_class: "line-covered",
-                            code,
-                        }
-                    } else {
-                        LineRow {
-                            number: n,
-                            hits: 0,
-                            status: LineStatus::Uncovered,
-                            css_class: "line-uncovered",
-                            code,
-                        }
-                    }
-                } else {
-                    LineRow {
-                        number: n,
-                        hits: 0,
-                        status: LineStatus::None,
-                        css_class: "",
-                        code,
-                    }
-                }
-            })
-            .collect()
+        build_line_rows(&self.file)
     }
 }
 
@@ -155,6 +167,20 @@ pub async fn file_coverage_page(
     let (file, target, source, line_delta, branch_delta) =
         find_file_with_delta(&db, &project_id, &file_path, &series_params).await?;
 
+    let global_settings = db.get_global_settings().await.unwrap_or_default();
+    let line_threshold = project
+        .line_threshold
+        .unwrap_or(global_settings.default_line_threshold);
+    let branch_threshold = project
+        .branch_threshold
+        .unwrap_or(global_settings.default_branch_threshold);
+    let line_warn_threshold = project
+        .line_warn_threshold
+        .unwrap_or(global_settings.default_line_warn_threshold);
+    let branch_warn_threshold = project
+        .branch_warn_threshold
+        .unwrap_or(global_settings.default_branch_warn_threshold);
+
     let page = FileCoveragePage {
         project,
         file_path,
@@ -163,6 +189,10 @@ pub async fn file_coverage_page(
         source,
         line_delta,
         branch_delta,
+        line_threshold,
+        branch_threshold,
+        line_warn_threshold,
+        branch_warn_threshold,
     };
     let html = page
         .render()
@@ -182,7 +212,7 @@ pub async fn file_source_fragment(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let (mut file, commit_sha, target, source) =
+    let (mut file, commit_sha, _, _) =
         find_file_across_targets(&db, &project_id, &file_path, &series_params).await?;
 
     // Source viewing is gated separately from coverage numbers. This endpoint
@@ -268,17 +298,8 @@ pub async fn file_source_fragment(
         }
     }
 
-    let page = FileCoveragePage {
-        project,
-        file_path,
-        file,
-        target,
-        source,
-        line_delta: None,
-        branch_delta: None,
-    };
-    let rows = page.line_rows();
-    let mut html = String::new();
+    let rows = build_line_rows(&file);
+    let mut html = String::with_capacity(rows.len() * 128);
     for line in &rows {
         html.push_str(&format!(
             r#"<tr class="{}"><td class="line-gutter">{}</td><td class="line-num">{}</td><td class="line-hits">{}</td><td class="line-code"><pre>{}</pre></td></tr>"#,

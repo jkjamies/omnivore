@@ -22,7 +22,7 @@ use crate::model::coverage::{
     CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport, ProjectInfo,
     source, target,
 };
-use crate::parsers::{IngestMeta, ParseError};
+use crate::parsers::{IngestMeta, ParseError, safe_ratio, strip_xml_prolog};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -92,7 +92,7 @@ pub fn parse(
     xml: &str,
     meta: &IngestMeta,
 ) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
-    let document = strip_prolog(xml);
+    let document = strip_xml_prolog(xml);
     let cov: Coverage = quick_xml::de::from_str(document)
         .map_err(|e| ParseError::Cobertura(format!("Malformed XML: {e}")))?;
 
@@ -113,9 +113,10 @@ pub fn parse(
 
                     for lines_block in &class.lines_blocks {
                         for line in &lines_block.lines {
+                            let hits = line.hits.max(0);
                             let entry = accum.lines.entry(line.number).or_insert(0);
-                            if line.hits > *entry {
-                                *entry = line.hits;
+                            if hits > *entry {
+                                *entry = hits;
                             }
 
                             let is_branch = line
@@ -131,6 +132,9 @@ pub fn parse(
                                 let b_entry = accum.branches.entry(line.number).or_insert((0, 0));
                                 b_entry.0 = b_entry.0.max(covered);
                                 b_entry.1 = b_entry.1.max(total);
+                                if b_entry.0 > b_entry.1 {
+                                    b_entry.1 = b_entry.0;
+                                }
                             }
                         }
                     }
@@ -160,18 +164,26 @@ pub fn parse(
 
         let file_lines_total = lines.len() as i64;
         let file_lines_covered = lines.iter().filter(|l| l.hit_count > 0).count() as i64;
-        let file_branches_covered: i64 = accum.branches.values().map(|(c, _)| *c).sum();
-        let file_branches_total: i64 = accum.branches.values().map(|(_, t)| *t).sum();
+        let file_branches_covered: i64 = accum
+            .branches
+            .values()
+            .map(|(c, _)| *c)
+            .fold(0i64, i64::saturating_add);
+        let file_branches_total: i64 = accum
+            .branches
+            .values()
+            .map(|(_, t)| *t)
+            .fold(0i64, i64::saturating_add);
 
-        total_lines += file_lines_total;
-        total_lines_covered += file_lines_covered;
-        total_branches_covered += file_branches_covered;
-        total_branches += file_branches_total;
+        total_lines = total_lines.saturating_add(file_lines_total);
+        total_lines_covered = total_lines_covered.saturating_add(file_lines_covered);
+        total_branches_covered = total_branches_covered.saturating_add(file_branches_covered);
+        total_branches = total_branches.saturating_add(file_branches_total);
 
         files.push(FileCoverage {
             path,
-            line_rate: ratio(file_lines_covered, file_lines_total),
-            branch_rate: ratio(file_branches_covered, file_branches_total),
+            line_rate: safe_ratio(file_lines_covered, file_lines_total),
+            branch_rate: safe_ratio(file_branches_covered, file_branches_total),
             lines,
             branches_covered: file_branches_covered,
             branches_total: file_branches_total,
@@ -191,7 +203,7 @@ pub fn parse(
         && let (Some(bc), Some(bv)) = (cov.branches_covered, cov.branches_valid)
         && bv > 0
     {
-        total_branches_covered = bc;
+        total_branches_covered = bc.clamp(0, bv);
         total_branches = bv;
     }
 
@@ -220,8 +232,8 @@ pub fn parse(
             source: Some(source::COBERTURA.to_string()),
         },
         coverage: CoverageSummary {
-            line_rate: ratio(total_lines_covered, total_lines),
-            branch_rate: ratio(total_branches_covered, total_branches),
+            line_rate: safe_ratio(total_lines_covered, total_lines),
+            branch_rate: safe_ratio(total_branches_covered, total_branches),
             lines_covered: total_lines_covered,
             lines_total: total_lines,
             branches_covered: total_branches_covered,
@@ -254,39 +266,6 @@ fn normalize_path(raw: &str) -> String {
         .replace('\\', "/")
         .trim_start_matches("./")
         .to_string()
-}
-
-fn ratio(covered: i64, total: i64) -> f64 {
-    if total > 0 {
-        covered as f64 / total as f64
-    } else {
-        0.0
-    }
-}
-
-fn strip_prolog(xml: &str) -> &str {
-    let mut s = xml.trim_start_matches('\u{feff}').trim_start();
-    loop {
-        if let Some(rest) = s.strip_prefix("<?") {
-            match rest.find("?>") {
-                Some(idx) => s = rest[idx + 2..].trim_start(),
-                None => break,
-            }
-        } else if let Some(rest) = s.strip_prefix("<!DOCTYPE") {
-            match rest.find('>') {
-                Some(idx) => s = rest[idx + 1..].trim_start(),
-                None => break,
-            }
-        } else if let Some(rest) = s.strip_prefix("<!--") {
-            match rest.find("-->") {
-                Some(idx) => s = rest[idx + 3..].trim_start(),
-                None => break,
-            }
-        } else {
-            break;
-        }
-    }
-    s
 }
 
 #[cfg(test)]

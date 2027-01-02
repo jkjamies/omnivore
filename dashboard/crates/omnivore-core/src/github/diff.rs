@@ -46,14 +46,14 @@ pub fn parse_added_lines_from_patch(patch: &str) -> Vec<i32> {
             if line_no > 0 {
                 added.insert(line_no);
             }
-            current_line = Some(line_no + 1);
+            current_line = line_no.checked_add(1);
         } else if raw_line.starts_with('-') && !raw_line.starts_with("---") {
             // Deletion from old file does not advance the new-file line counter.
         } else if raw_line.starts_with('\\') {
             // "\ No newline at end of file" does not advance line numbers.
         } else {
             // Context line (starts with space or empty context line) advances new-file counter.
-            current_line = Some(line_no + 1);
+            current_line = line_no.checked_add(1);
         }
     }
 
@@ -69,6 +69,79 @@ fn parse_hunk_new_start(line: &str) -> Option<i32> {
     let plus_part = header.split_whitespace().find(|tok| tok.starts_with('+'))?;
     let start_str = plus_part.trim_start_matches('+').split(',').next()?;
     start_str.parse::<i32>().ok()
+}
+
+/// Pre-indexed coverage file lookup table so PR patch intersection runs in
+/// O(changed_files + coverage_files) instead of O(changed_files * coverage_files).
+struct CoverageFileIndex<'a> {
+    exact: HashMap<String, &'a FileCoverage>,
+    by_filename: HashMap<String, Vec<(String, &'a FileCoverage)>>,
+}
+
+impl<'a> CoverageFileIndex<'a> {
+    fn build(coverage_files: &'a [FileCoverage]) -> Self {
+        let mut exact = HashMap::with_capacity(coverage_files.len());
+        let mut by_filename: HashMap<String, Vec<(String, &'a FileCoverage)>> =
+            HashMap::with_capacity(coverage_files.len());
+        for f in coverage_files {
+            let norm = normalize(&f.path);
+            if norm.is_empty() {
+                continue;
+            }
+            exact.entry(norm.clone()).or_insert(f);
+            let fname = norm.rsplit('/').next().unwrap_or(&norm).to_string();
+            by_filename.entry(fname).or_default().push((norm, f));
+        }
+        Self { exact, by_filename }
+    }
+
+    fn find(&self, repo_path: &str, source_root: Option<&str>) -> Option<&'a FileCoverage> {
+        let norm_repo = normalize(repo_path);
+        if norm_repo.is_empty() {
+            return None;
+        }
+
+        // 1. Exact match on full repo path or source_root-stripped path.
+        if let Some(&f) = self.exact.get(&norm_repo) {
+            return Some(f);
+        }
+        if let Some(root) = source_root
+            && let Some(rest) = norm_repo.strip_prefix(root)
+            && let Some(stripped) = rest.strip_prefix('/')
+            && let Some(&f) = self.exact.get(stripped)
+        {
+            return Some(f);
+        }
+
+        // 2. Suffix match restricted to files sharing the same basename,
+        //    preferring the longest path-boundary match (deterministic tie-break).
+        let fname = norm_repo.rsplit('/').next().unwrap_or(&norm_repo);
+        let candidates = self.by_filename.get(fname)?;
+        let mut best: Option<(&FileCoverage, usize, &str)> = None;
+        for (norm_cov, f) in candidates {
+            if has_path_suffix(&norm_repo, norm_cov) || has_path_suffix(norm_cov, &norm_repo) {
+                let score = norm_cov.len().min(norm_repo.len());
+                let better = match best {
+                    None => true,
+                    Some((_, best_score, best_path)) => {
+                        score > best_score || (score == best_score && norm_cov.as_str() < best_path)
+                    }
+                };
+                if better {
+                    best = Some((f, score, norm_cov.as_str()));
+                }
+            }
+        }
+        best.map(|(f, _, _)| f)
+    }
+}
+
+/// Returns true if `haystack` ends with `/{needle}` without allocating.
+fn has_path_suffix(haystack: &str, needle: &str) -> bool {
+    if haystack.len() <= needle.len() || !haystack.ends_with(needle) {
+        return false;
+    }
+    haystack.as_bytes()[haystack.len() - needle.len() - 1] == b'/'
 }
 
 /// Intersect PR changed lines with per-file coverage records.
@@ -88,6 +161,8 @@ pub fn compute_patch_coverage(
         .map(|r| r.trim().replace('\\', "/").trim_matches('/').to_string())
         .filter(|r| !r.is_empty());
 
+    let index = CoverageFileIndex::build(coverage_files);
+
     let mut total_covered: usize = 0;
     let mut total_lines: usize = 0;
     let mut uncovered_files: Vec<PatchFileUncovered> = Vec::new();
@@ -96,9 +171,7 @@ pub fn compute_patch_coverage(
         if changed_lines.is_empty() {
             continue;
         }
-        let Some(cov_file) =
-            match_coverage_file(repo_path, coverage_files, normalized_root.as_deref())
-        else {
+        let Some(cov_file) = index.find(repo_path, normalized_root.as_deref()) else {
             continue;
         };
 
@@ -108,11 +181,17 @@ pub fn compute_patch_coverage(
             .map(|l| (l.line_number, l.hit_count))
             .collect();
 
+        // Deduplicate changed_lines so callers passing unsorted or repeated
+        // line numbers never double-count lines_total or lines_covered.
+        let mut unique_lines: Vec<i32> = changed_lines.clone();
+        unique_lines.sort_unstable();
+        unique_lines.dedup();
+
         let mut file_covered: usize = 0;
         let mut file_total: usize = 0;
         let mut file_uncovered: Vec<i32> = Vec::new();
 
-        for &line_no in changed_lines {
+        for line_no in unique_lines {
             if let Some(&hits) = line_hits.get(&line_no) {
                 file_total += 1;
                 if hits > 0 {
@@ -127,8 +206,6 @@ pub fn compute_patch_coverage(
             total_covered += file_covered;
             total_lines += file_total;
             if !file_uncovered.is_empty() {
-                file_uncovered.sort_unstable();
-                file_uncovered.dedup();
                 uncovered_files.push(PatchFileUncovered {
                     path: repo_path.clone(),
                     uncovered_lines: file_uncovered,
@@ -160,54 +237,18 @@ pub fn compute_patch_coverage(
 }
 
 fn normalize(path: &str) -> String {
-    path.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
-}
-
-fn match_coverage_file<'a>(
-    repo_path: &str,
-    coverage_files: &'a [FileCoverage],
-    source_root: Option<&str>,
-) -> Option<&'a FileCoverage> {
-    let norm_repo = normalize(repo_path);
-    let stripped_repo = source_root.and_then(|root| {
-        norm_repo
-            .strip_prefix(&format!("{root}/"))
-            .map(str::to_string)
-    });
-
-    // 1. Exact match on full repo path or source_root-stripped path
-    for f in coverage_files {
-        let norm_cov = normalize(&f.path);
-        if norm_cov == norm_repo {
-            return Some(f);
-        }
-        if let Some(ref stripped) = stripped_repo
-            && norm_cov == *stripped
-        {
-            return Some(f);
+    let replaced = path.trim().replace('\\', "/");
+    let mut slice = replaced.as_str();
+    loop {
+        if let Some(rest) = slice.strip_prefix('/') {
+            slice = rest;
+        } else if let Some(rest) = slice.strip_prefix("./") {
+            slice = rest;
+        } else {
+            break;
         }
     }
-
-    // 2. Suffix match (e.g. repo has `app/src/main/kotlin/com/foo/Bar.kt` and
-    //    JaCoCo/Kover reported `com/foo/Bar.kt`), preferring the longest match.
-    let mut best: Option<(&FileCoverage, usize)> = None;
-    for f in coverage_files {
-        let norm_cov = normalize(&f.path);
-        let matched = norm_repo.ends_with(&format!("/{norm_cov}"))
-            || norm_cov.ends_with(&format!("/{norm_repo}"));
-        if matched {
-            let score = norm_cov.len().min(norm_repo.len());
-            if best.is_none_or(|(_, best_score)| score > best_score) {
-                best = Some((f, score));
-            }
-        }
-    }
-
-    best.map(|(f, _)| f)
+    slice.to_string()
 }
 
 /// Format sorted line numbers compactly for PR comments (e.g. `[1, 2, 3, 7, 9, 10]` -> `"L1-3, L7, L9-10"`).
@@ -220,7 +261,7 @@ pub fn format_line_ranges(lines: &[i32]) -> String {
     let mut prev = lines[0];
 
     for &n in &lines[1..] {
-        if n == prev + 1 {
+        if prev.checked_add(1) == Some(n) {
             prev = n;
         } else {
             ranges.push(if start == prev {

@@ -165,7 +165,7 @@
       <tbody>
         {% for hook in &webhooks %}
         <tr>
-          <td>{{ hook.name }}<br><span class="mono" style="font-size:0.8em;opacity:0.75;">{{ hook.url }}</span></td>
+          <td>{{ hook.name }}<br><span class="mono" style="font-size:0.8em;opacity:0.75;">{{ self.masked_webhook_url(hook) }}</span></td>
           <td>{{ hook.format }}</td>
           <td class="mono">{{ hook.events }}</td>
           <td>{% if hook.has_secret %}HMAC-SHA256{% else %}None{% endif %}</td>

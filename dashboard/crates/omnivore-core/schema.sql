@@ -55,11 +55,22 @@ CREATE TABLE IF NOT EXISTS coverage_snapshots (
 CREATE INDEX IF NOT EXISTS idx_snapshots_project
     ON coverage_snapshots(project_id, created_at DESC);
 
+-- Global activity feed and /api/v1/health last_ingest order across all projects.
+CREATE INDEX IF NOT EXISTS idx_snapshots_created
+    ON coverage_snapshots(created_at DESC);
+
 -- Retention, trends and the project detail page all slice by
 -- (project, target, source), so index that tuple rather than relying on the
 -- project-only index and a filter.
 CREATE INDEX IF NOT EXISTS idx_snapshots_series
     ON coverage_snapshots(project_id, target, source, created_at DESC);
+
+-- Branch-filtered project detail, activity, and PR baseline lookups.
+CREATE INDEX IF NOT EXISTS idx_snapshots_project_branch
+    ON coverage_snapshots(project_id, branch, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_snapshots_series_branch
+    ON coverage_snapshots(project_id, target, source, branch, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS source_cache (
     repo TEXT NOT NULL,
@@ -69,6 +80,9 @@ CREATE TABLE IF NOT EXISTS source_cache (
     fetched_at TEXT NOT NULL,
     PRIMARY KEY (repo, path, commit_ref)
 );
+
+CREATE INDEX IF NOT EXISTS idx_source_cache_prune
+    ON source_cache(commit_ref, fetched_at);
 
 CREATE TABLE IF NOT EXISTS settings (
     id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -141,6 +155,9 @@ CREATE TABLE IF NOT EXISTS pr_patch_coverage (
 
 CREATE INDEX IF NOT EXISTS idx_pr_patch_project_updated
     ON pr_patch_coverage(project_id, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_pr_patch_updated
+    ON pr_patch_coverage(updated_at);
 
 CREATE TABLE IF NOT EXISTS webhooks (
     id TEXT PRIMARY KEY,

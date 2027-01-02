@@ -46,6 +46,13 @@ pub struct ProjectDetailPage {
     activity: Vec<ActivityEntry>,
 }
 
+fn truncate_sha(sha: &str) -> &str {
+    sha.char_indices()
+        .nth(7)
+        .map(|(idx, _)| &sha[..idx])
+        .unwrap_or(sha)
+}
+
 impl ProjectDetailPage {
     fn fmt_pct(&self, rate: &f64) -> String {
         fmt_pct_val(*rate)
@@ -53,11 +60,14 @@ impl ProjectDetailPage {
     fn rate_color(&self, rate: &f64) -> &'static str {
         rate_color_with_threshold(*rate, self.line_threshold, self.line_warn_threshold)
     }
+    fn branch_rate_color(&self, rate: &f64) -> &'static str {
+        rate_color_with_threshold(*rate, self.branch_threshold, self.branch_warn_threshold)
+    }
     fn fmt_delta(&self, delta: &Option<f64>) -> String {
         fmt_delta_html(*delta)
     }
     fn short_sha<'a>(&self, sha: &'a str) -> &'a str {
-        if sha.len() > 7 { &sha[..7] } else { sha }
+        truncate_sha(sha)
     }
     fn has_trend(&self) -> bool {
         self.targets.iter().any(|t| t.trend.len() > 1)
@@ -104,11 +114,9 @@ impl ProjectDetailPage {
             }
         }
         all.sort_by(|a, b| {
-            b.uncovered_lines.cmp(&a.uncovered_lines).then(
-                a.line_rate
-                    .partial_cmp(&b.line_rate)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
+            b.uncovered_lines
+                .cmp(&a.uncovered_lines)
+                .then_with(|| a.line_rate.total_cmp(&b.line_rate))
         });
         all.truncate(15);
         all
@@ -126,7 +134,7 @@ impl ProjectDetailPage {
     fn activity_short_sha(&self, sha: &Option<String>) -> String {
         sha.as_deref()
             .filter(|s| !s.is_empty())
-            .map(|s| if s.len() > 7 { &s[..7] } else { s })
+            .map(truncate_sha)
             .unwrap_or("—")
             .to_string()
     }
@@ -234,8 +242,12 @@ impl ProjectDetailPage {
                 html.push_str(&format!(
                     r#"<td style="padding-left:{}px;"><a href="/projects/{}/files/{}{}" class="file-path">{}</a></td>"#,
                     indent_px,
-                    html_escape(&self.project.id),
-                    html_escape(&node.full_path),
+                    html_escape(&omnivore_core::validation::percent_encode_path_segment(
+                        &self.project.id
+                    )),
+                    html_escape(&omnivore_core::validation::percent_encode_path(
+                        &node.full_path
+                    )),
                     html_escape(series_query),
                     html_escape(&node.name),
                 ));
@@ -258,6 +270,14 @@ impl ProjectDetailPage {
                 html.push_str("</tr>");
             }
         }
+    }
+
+    fn encoded_project_id(&self) -> String {
+        omnivore_core::validation::percent_encode_path_segment(&self.project.id)
+    }
+
+    fn encoded_path(&self, path: &str) -> String {
+        omnivore_core::validation::percent_encode_path(path)
     }
 
     fn is_selected_branch(&self, branch: &str) -> bool {
@@ -379,7 +399,7 @@ pub async fn project_detail_page(
                 .commit_sha
                 .as_deref()
                 .filter(|sha| !sha.is_empty())
-                .map(|sha| if sha.len() > 7 { &sha[..7] } else { sha })
+                .map(truncate_sha)
                 .unwrap_or("")
                 .to_string();
             Some(ExportSnapshotOption {

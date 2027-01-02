@@ -2,8 +2,9 @@ use crate::model::coverage::{
     CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport, ProjectInfo,
     source,
 };
-use crate::parsers::{IngestMeta, ParseError};
+use crate::parsers::{IngestMeta, ParseError, safe_ratio};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// Metadata not present in coverage.py JSON — must be supplied externally.
 pub type PythonCoverageMeta = IngestMeta;
@@ -12,7 +13,7 @@ pub type PythonCoverageMeta = IngestMeta;
 #[derive(Deserialize)]
 struct CoverageJson {
     meta: CoverageMeta,
-    files: std::collections::HashMap<String, FileEntry>,
+    files: BTreeMap<String, FileEntry>,
     totals: TotalsSummary,
 }
 
@@ -65,52 +66,48 @@ pub fn parse(
         ));
     }
 
-    let mut file_coverages: Vec<FileCoverage> = Vec::new();
-    let mut sorted_files: Vec<String> = cov.files.keys().cloned().collect();
-    sorted_files.sort();
+    let mut file_coverages: Vec<FileCoverage> = Vec::with_capacity(cov.files.len());
 
-    for file_name in &sorted_files {
-        let entry = &cov.files[file_name];
-
-        // Build per-line coverage: executed lines get count=1, missing get count=0
-        let mut lines: Vec<LineCoverage> = Vec::new();
-        for &ln in &entry.executed_lines {
-            lines.push(LineCoverage {
-                line_number: ln,
-                hit_count: 1,
-            });
-        }
+    for (file_name, entry) in cov.files {
+        // Build per-line coverage deduplicating any duplicate/overlapping line
+        // numbers (executed wins over missing if both list the same line).
+        let mut line_map: BTreeMap<i32, i64> = BTreeMap::new();
         for &ln in &entry.missing_lines {
+            line_map.entry(ln).or_insert(0);
+        }
+        for &ln in &entry.executed_lines {
+            line_map.insert(ln, 1);
+        }
+
+        let mut lines: Vec<LineCoverage> = Vec::with_capacity(line_map.len());
+        let mut hit: i64 = 0;
+        for (line_number, hit_count) in line_map {
+            if hit_count > 0 {
+                hit += 1;
+            }
             lines.push(LineCoverage {
-                line_number: ln,
-                hit_count: 0,
+                line_number,
+                hit_count,
             });
         }
-        lines.sort_by_key(|l| l.line_number);
 
-        let total = lines.len() as f64;
-        let hit = entry.executed_lines.len() as f64;
-        let line_rate = if total > 0.0 { hit / total } else { 0.0 };
+        let total = lines.len() as i64;
+        let line_rate = safe_ratio(hit, total);
 
         // coverage.py only populates branch counters when run with
         // `--branch`; without it the fields are absent and the file
         // legitimately contributes no branches.
         let (file_branches_covered, file_branches_total) = if cov.meta.branch_coverage {
-            (
-                entry.summary.covered_branches.unwrap_or(0),
-                entry.summary.num_branches.unwrap_or(0),
-            )
+            let bt = entry.summary.num_branches.unwrap_or(0).max(0);
+            let bc = entry.summary.covered_branches.unwrap_or(0).clamp(0, bt);
+            (bc, bt)
         } else {
             (0, 0)
         };
-        let branch_rate = if file_branches_total > 0 {
-            file_branches_covered as f64 / file_branches_total as f64
-        } else {
-            0.0
-        };
+        let branch_rate = safe_ratio(file_branches_covered, file_branches_total);
 
         file_coverages.push(FileCoverage {
-            path: file_name.clone(),
+            path: file_name,
             line_rate,
             branch_rate,
             lines,
@@ -120,21 +117,18 @@ pub fn parse(
         });
     }
 
-    let lines_total = cov.totals.num_statements;
-    let lines_covered = cov.totals.covered_lines;
-    let line_rate = if lines_total > 0 {
-        lines_covered as f64 / lines_total as f64
-    } else {
-        0.0
-    };
+    let lines_total = cov.totals.num_statements.max(0);
+    let lines_covered = cov.totals.covered_lines.clamp(0, lines_total);
+    let line_rate = safe_ratio(lines_covered, lines_total);
 
-    let branches_total = cov.totals.num_branches.unwrap_or(0);
-    let branches_covered = cov.totals.covered_branches.unwrap_or(0);
-    let branch_rate = if branches_total > 0 {
-        branches_covered as f64 / branches_total as f64
+    let (branches_covered, branches_total) = if cov.meta.branch_coverage {
+        let bt = cov.totals.num_branches.unwrap_or(0).max(0);
+        let bc = cov.totals.covered_branches.unwrap_or(0).clamp(0, bt);
+        (bc, bt)
     } else {
-        0.0
+        (0, 0)
     };
+    let branch_rate = safe_ratio(branches_covered, branches_total);
 
     let project_id = meta
         .project_id

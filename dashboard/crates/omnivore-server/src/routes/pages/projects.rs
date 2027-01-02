@@ -49,9 +49,11 @@ impl ProjectsPage {
     fn short_sha(&self, sha: &Option<String>) -> String {
         sha.as_deref()
             .filter(|s| !s.is_empty())
-            .map(|s| if s.len() > 7 { &s[..7] } else { s })
-            .unwrap_or("—")
-            .to_string()
+            .map(|s| s.chars().take(7).collect::<String>())
+            .unwrap_or_else(|| "—".to_string())
+    }
+    fn encode_seg(&self, s: &str) -> String {
+        omnivore_core::validation::percent_encode_path_segment(s)
     }
 }
 
@@ -63,33 +65,51 @@ pub async fn projects_page(State(db): State<Database>) -> Result<Html<String>, S
 
     let global_settings = db.get_global_settings().await.unwrap_or_default();
 
+    // Fetch up to 15 recent summaries per (project, target, source) series in a
+    // single indexed SQL query, eliminating O(projects * series) N+1 round trips.
+    let all_summaries = db
+        .get_recent_snapshot_summaries_by_project_series(15)
+        .await
+        .unwrap_or_default();
+
+    let mut by_project: std::collections::HashMap<
+        String,
+        std::collections::BTreeMap<(String, String), Vec<SnapshotSummary>>,
+    > = std::collections::HashMap::with_capacity(projects.len());
+    for snap in all_summaries {
+        by_project
+            .entry(snap.project_id.clone())
+            .or_default()
+            .entry((snap.target.clone(), snap.source.clone()))
+            .or_default()
+            .push(snap);
+    }
+
     let mut items = Vec::with_capacity(projects.len());
     for project in projects {
-        let latest = db
-            .get_latest_snapshot_summary(&project.id)
-            .await
-            .unwrap_or(None);
-
-        let series = db
-            .get_series_for_project(&project.id)
-            .await
-            .unwrap_or_default();
+        let mut latest: Option<SnapshotSummary> = None;
         let mut targets = Vec::new();
         let mut sparkline_points: Vec<f64> = Vec::new();
-        for (tname, sname) in &series {
-            let snaps = db
-                .get_snapshot_summaries_by_series(&project.id, tname, sname, 15)
-                .await
-                .unwrap_or_default();
-            if let Some(snap) = snaps.first() {
-                let prev = snaps.get(1);
-                targets.push(TargetSnapshot::from_summary(snap, prev, vec![]));
-            }
-            // Use the first series' trend for the sparkline
-            if sparkline_points.is_empty() {
-                sparkline_points = snaps.iter().rev().map(|s| s.line_rate).collect();
+
+        if let Some(series_map) = by_project.remove(&project.id) {
+            for (_series_key, snaps) in series_map {
+                if let Some(snap) = snaps.first() {
+                    if latest
+                        .as_ref()
+                        .is_none_or(|cur| snap.created_at > cur.created_at)
+                    {
+                        latest = Some(snap.clone());
+                    }
+                    let prev = snaps.get(1);
+                    targets.push(TargetSnapshot::from_summary(snap, prev, vec![]));
+                }
+                // Use the first series' trend for the sparkline
+                if sparkline_points.is_empty() {
+                    sparkline_points = snaps.iter().rev().map(|s| s.line_rate).collect();
+                }
             }
         }
+
         let sparkline = sparkline_points
             .iter()
             .map(|r| format!("{:.3}", r))
@@ -124,8 +144,8 @@ pub async fn projects_page(State(db): State<Database>) -> Result<Html<String>, S
 
         for item in &items {
             if let Some(snap) = &item.latest {
-                total_lines_covered += snap.lines_covered;
-                total_lines += snap.lines_total;
+                total_lines_covered = total_lines_covered.saturating_add(snap.lines_covered);
+                total_lines = total_lines.saturating_add(snap.lines_total);
                 if snap.line_rate >= item.effective_line_threshold {
                     passing += 1;
                 } else if snap.line_rate >= item.effective_line_warn_threshold {

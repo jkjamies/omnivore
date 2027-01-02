@@ -32,7 +32,7 @@ pub fn spawn(db: Database) {
     });
 }
 
-async fn sweep(db: &Database) {
+pub async fn sweep(db: &Database) {
     match db.prune_expired_sessions().await {
         Ok(()) => tracing::debug!("Pruned expired sessions"),
         Err(e) => tracing::warn!(error = %e, "Failed to prune expired sessions"),

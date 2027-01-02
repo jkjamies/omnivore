@@ -189,6 +189,16 @@ pub async fn callback(
             )
         })?;
 
+    if !token_resp.status().is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "GitHub token exchange returned HTTP {}",
+                token_resp.status().as_u16()
+            ),
+        ));
+    }
+
     let token_data: TokenResponse = token_resp.json().await.map_err(|e| {
         (
             StatusCode::BAD_GATEWAY,
@@ -212,6 +222,16 @@ pub async fn callback(
                 format!("GitHub user fetch failed: {e}"),
             )
         })?;
+
+    if !user_resp.status().is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "GitHub user fetch returned HTTP {}",
+                user_resp.status().as_u16()
+            ),
+        ));
+    }
 
     let github_user: GitHubUser = user_resp.json().await.map_err(|e| {
         (
@@ -365,7 +385,19 @@ pub async fn check_repo_permission(db: &Database, user: &AuthUser, repo: &str) -
     permission
 }
 
+fn is_valid_github_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && s != "."
+        && s != ".."
+}
+
 async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Option<String> {
+    if !omnivore_core::validation::is_valid_repo_slug(repo) || !is_valid_github_ident(username) {
+        return Some("none".to_string());
+    }
     let client = omnivore_core::http_client();
     let url = format!(
         "https://api.github.com/repos/{}/collaborators/{}/permission",
@@ -653,6 +685,9 @@ impl axum::response::IntoResponse for AuthGuardError {
 }
 
 async fn check_org_owner(token: &str, username: &str, org: &str) -> bool {
+    if !is_valid_github_ident(org) || !is_valid_github_ident(username) {
+        return false;
+    }
     let client = omnivore_core::http_client();
     let url = format!(
         "https://api.github.com/orgs/{}/memberships/{}",

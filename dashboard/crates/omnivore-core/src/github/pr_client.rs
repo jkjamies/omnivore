@@ -23,11 +23,22 @@ impl GitHubClient {
     /// - `token`: GitHub token (PAT or `GITHUB_TOKEN` from Actions)
     /// - `api_base`: defaults to `https://api.github.com` if None
     pub fn new(token: String, api_base: Option<String>) -> Self {
+        let base = api_base
+            .unwrap_or_else(|| "https://api.github.com".into())
+            .trim_end_matches('/')
+            .to_string();
         Self {
             token,
-            api_base: api_base.unwrap_or_else(|| "https://api.github.com".into()),
+            api_base: base,
             http: crate::http_client().clone(),
         }
+    }
+
+    fn with_github_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("Authorization", format!("Bearer {}", self.token))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "omnivore-dashboard")
+            .header("X-GitHub-Api-Version", "2022-11-28")
     }
 
     /// Post or update a coverage comment on a PR using the default marker.
@@ -90,12 +101,7 @@ impl GitHubClient {
             );
 
             let resp = self
-                .http
-                .get(&url)
-                .header("Authorization", format!("Bearer {}", self.token))
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "omnivore-dashboard")
-                .header("X-GitHub-Api-Version", "2022-11-28")
+                .with_github_headers(self.http.get(&url))
                 .send()
                 .await
                 .map_err(|e| format!("GitHub API request failed: {e}"))?;
@@ -134,12 +140,7 @@ impl GitHubClient {
         );
 
         let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "omnivore-dashboard")
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .with_github_headers(self.http.post(&url))
             .json(&CommentBody {
                 body: body.to_string(),
             })
@@ -163,12 +164,7 @@ impl GitHubClient {
         );
 
         let resp = self
-            .http
-            .patch(&url)
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "omnivore-dashboard")
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .with_github_headers(self.http.patch(&url))
             .json(&CommentBody {
                 body: body.to_string(),
             })
@@ -205,12 +201,7 @@ impl GitHubClient {
             );
 
             let resp = self
-                .http
-                .get(&url)
-                .header("Authorization", format!("Bearer {}", self.token))
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "omnivore-dashboard")
-                .header("X-GitHub-Api-Version", "2022-11-28")
+                .with_github_headers(self.http.get(&url))
                 .send()
                 .await
                 .map_err(|e| format!("GitHub API request failed: {e}"))?;
@@ -262,6 +253,9 @@ impl GitHubClient {
         if !is_valid_repo_slug(repo) {
             return Err(format!("Invalid repository slug: {repo}"));
         }
+        if !matches!(state, "success" | "failure" | "error" | "pending") {
+            return Err(format!("Invalid commit status state: {state}"));
+        }
         let sha = sha.trim();
         if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(format!("Invalid commit SHA: {sha}"));
@@ -279,12 +273,7 @@ impl GitHubClient {
         };
 
         let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "omnivore-dashboard")
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .with_github_headers(self.http.post(&url))
             .json(&payload)
             .send()
             .await

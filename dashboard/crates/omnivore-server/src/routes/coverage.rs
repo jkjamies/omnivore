@@ -147,21 +147,28 @@ pub async fn ingest_coverage(
         })?,
     };
 
+    // Validate project_id and project_name before scope checks or autocreate so
+    // malformed IDs (path traversal, slashes, control chars) can never enter SQLite.
+    omnivore_core::validation::validate_project_id(&snapshot.project_id)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    omnivore_core::validation::validate_project_name(&report.project.name)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+
     // Project-scoped key: verify it matches the project being uploaded to
     crate::routes::api_auth::enforce_project_scope(validated_key.as_ref(), &snapshot.project_id)?;
 
     // Closed mode: say plainly that the project is unknown, rather than let
     // ingest_snapshot refuse it and surface as a 500. A mistyped project_id in
     // CI is exactly what this setting exists to catch.
-    if !db.allows_project_autocreate() {
-        let exists = db.get_project(&snapshot.project_id).await.map_err(|e| {
+    let preloaded_project = if !db.allows_project_autocreate() {
+        let existing = db.get_project(&snapshot.project_id).await.map_err(|e| {
             tracing::error!(error = %e, "Project lookup failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to look up project".to_string(),
             )
         })?;
-        if exists.is_none() {
+        if existing.is_none() {
             return Err((
                 StatusCode::NOT_FOUND,
                 format!(
@@ -171,7 +178,10 @@ pub async fn ingest_coverage(
                 ),
             ));
         }
-    }
+        existing
+    } else {
+        None
+    };
 
     // Validate optional PR number early so SQLite i64 casts never overflow or store 0.
     if let Some(pr) = params.pr_number
@@ -211,7 +221,7 @@ pub async fn ingest_coverage(
             .map(|s| s.line_rate),
     };
 
-    let project_name = report.project.name.clone();
+    let project_name = report.project.name.trim().to_string();
     let ratchet = db.ingest_snapshot(&snapshot, Some(&project_name))
         .await
         .map_err(|e| {
@@ -269,7 +279,10 @@ pub async fn ingest_coverage(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
 
-        let project_record = db.get_project(&snapshot.project_id).await.ok().flatten();
+        let project_record = match preloaded_project {
+            Some(p) => Some(p),
+            None => db.get_project(&snapshot.project_id).await.ok().flatten(),
+        };
 
         let github_token = if !omnivore_core::validation::is_valid_repo_slug(repo) {
             tracing::warn!(%repo, "Refusing GitHub integration: malformed repository slug");
@@ -364,7 +377,12 @@ pub async fn ingest_coverage(
 
             // Post or update the series-scoped PR comment.
             if let Some(pr_number) = params.pr_number {
-                let base_branch = params.base_branch.as_deref().unwrap_or("main");
+                let base_branch = params
+                    .base_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("main");
                 let baseline = db
                     .get_latest_snapshot_for_branch_and_series(
                         &snapshot.project_id,
@@ -428,7 +446,9 @@ pub async fn ingest_coverage(
                     format!(
                         "{}/projects/{}",
                         u.trim_end_matches('/'),
-                        snapshot.project_id
+                        omnivore_core::validation::percent_encode_path_segment(
+                            &snapshot.project_id
+                        )
                     )
                 });
                 if let Err(e) = client
@@ -595,36 +615,10 @@ pub(crate) async fn resolve_series_or_newest(
     project_id: &str,
     params: &SeriesParams,
 ) -> Option<(String, String)> {
-    match resolve_series(db, project_id, params).await {
-        Ok(series) => Some(series),
-        Err(StatusCode::MULTIPLE_CHOICES) => {
-            let series = db.get_series_for_project(project_id).await.ok()?;
-            let mut newest: Option<((String, String), chrono::DateTime<chrono::Utc>)> = None;
-            for (t, s) in series.into_iter().filter(|(t, s)| {
-                params
-                    .target()
-                    .is_none_or(|want| want.eq_ignore_ascii_case(t))
-                    && params
-                        .source()
-                        .is_none_or(|want| want.eq_ignore_ascii_case(s))
-            }) {
-                let Ok(Some(latest)) = db
-                    .get_latest_snapshot_summary_by_series(project_id, &t, &s)
-                    .await
-                else {
-                    continue;
-                };
-                if newest
-                    .as_ref()
-                    .is_none_or(|(_, at)| latest.created_at > *at)
-                {
-                    newest = Some(((t, s), latest.created_at));
-                }
-            }
-            newest.map(|(series, _)| series)
-        }
-        Err(_) => None,
-    }
+    db.get_newest_series_for_project(project_id, params.target(), params.source())
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Get the latest coverage snapshot for a project.
