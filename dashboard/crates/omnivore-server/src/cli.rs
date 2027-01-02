@@ -7,11 +7,13 @@
 //! - `omnivore-dashboard healthcheck [url]`: probe `/api/v1/health` (used by Docker HEALTHCHECK)
 
 use anyhow::{Context, Result, bail};
+use axum::body::Bytes;
 use omnivore_core::model::coverage::target as coverage_target;
 use serde::Deserialize;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -61,10 +63,10 @@ UPLOAD OPTIONS:
   --api-key <KEY>          Upload API key (or OMNIVORE_API_KEY env var)
   --github-token <TOKEN>   GitHub token for PR comments/diff gates (or OMNIVORE_GITHUB_TOKEN)
   --branch <NAME>          Branch name (auto-detected from common CI env vars if omitted)
-  --commit <SHA>           Commit SHA (auto-detected from common CI env vars if omitted)
+  --commit <SHA>           Commit SHA (auto-detected from common CI env vars / PR head SHA if omitted)
   --github-repo <O/R>      GitHub owner/repo slug for PR comments & commit status
-  --pr <NUMBER>            Pull request number
-  --base-branch <NAME>     Base branch for PR delta comparison (default: main)
+  --pr <NUMBER>            Pull request number (auto-detected from CI env vars if omitted)
+  --base-branch <NAME>     Base branch for PR delta comparison (auto-detected from CI env vars if omitted)
   --fail-on-gate           Exit with code 1 if the server reports gate_passed: false
 ";
 
@@ -175,31 +177,7 @@ fn parse_upload_args(args: &[String]) -> Result<Command> {
     out.server = out.server.trim().to_string();
     out.project_id = out.project_id.trim().to_string();
 
-    if out.server.is_empty() {
-        out.server = env_non_empty("OMNIVORE_SERVER")
-            .or_else(|| env_non_empty("OMNIVORE_DASHBOARD_URL"))
-            .unwrap_or_default();
-    }
-    if out.api_key.is_none() {
-        out.api_key = env_non_empty("OMNIVORE_API_KEY");
-    }
-    if out.github_token.is_none() {
-        out.github_token = env_non_empty("OMNIVORE_GITHUB_TOKEN");
-    }
-    if out.branch.is_none() {
-        out.branch = env_non_empty("GITHUB_HEAD_REF")
-            .or_else(|| env_non_empty("GITHUB_REF_NAME"))
-            .or_else(|| env_non_empty("CI_COMMIT_BRANCH"))
-            .or_else(|| env_non_empty("BUILDKITE_BRANCH"));
-    }
-    if out.commit_sha.is_none() {
-        out.commit_sha = env_non_empty("GITHUB_SHA")
-            .or_else(|| env_non_empty("CI_COMMIT_SHA"))
-            .or_else(|| env_non_empty("BUILDKITE_COMMIT"));
-    }
-    if out.github_repo.is_none() {
-        out.github_repo = env_non_empty("GITHUB_REPOSITORY");
-    }
+    apply_ci_defaults(&mut out, env_non_empty);
 
     if out.server.is_empty() {
         bail!("--server (or OMNIVORE_SERVER) is required");
@@ -212,6 +190,136 @@ fn parse_upload_args(args: &[String]) -> Result<Command> {
     }
 
     Ok(Command::Upload(Box::new(out)))
+}
+
+#[derive(Deserialize)]
+struct GitHubEventPayload {
+    pull_request: Option<GitHubPullRequest>,
+}
+
+#[derive(Deserialize)]
+struct GitHubPullRequest {
+    number: Option<u64>,
+    head: Option<GitHubPrRef>,
+    base: Option<GitHubPrRef>,
+}
+
+#[derive(Deserialize)]
+struct GitHubPrRef {
+    sha: Option<String>,
+    #[serde(rename = "ref")]
+    ref_name: Option<String>,
+}
+
+/// Maximum size read from `GITHUB_EVENT_PATH` when extracting PR metadata.
+const MAX_GITHUB_EVENT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn parse_github_pr_event(path: &str) -> Option<GitHubPullRequest> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_GITHUB_EVENT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_GITHUB_EVENT_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<GitHubEventPayload>(&buf)
+        .ok()
+        .and_then(|e| e.pull_request)
+}
+
+fn parse_positive_pr_number(raw: &str) -> Option<u64> {
+    let parsed = raw.trim().parse::<u64>().ok()?;
+    if parsed > 0 && i64::try_from(parsed).is_ok() {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+fn non_empty_trimmed(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Populate unset [`UploadArgs`] fields from standard CI environment variables
+/// (GitHub Actions, GitLab CI, Buildkite) and GitHub's `GITHUB_EVENT_PATH`.
+pub fn apply_ci_defaults<F>(out: &mut UploadArgs, get_env: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if out.server.is_empty() {
+        out.server = get_env("OMNIVORE_SERVER")
+            .or_else(|| get_env("OMNIVORE_DASHBOARD_URL"))
+            .unwrap_or_default();
+    }
+    if out.api_key.is_none() {
+        out.api_key = get_env("OMNIVORE_API_KEY");
+    }
+    if out.github_token.is_none() {
+        out.github_token = get_env("OMNIVORE_GITHUB_TOKEN");
+    }
+
+    let gh_pr = match get_env("GITHUB_EVENT_NAME").as_deref() {
+        Some("pull_request" | "pull_request_target") => {
+            get_env("GITHUB_EVENT_PATH").and_then(|p| parse_github_pr_event(&p))
+        }
+        _ => None,
+    };
+
+    if out.branch.is_none() {
+        out.branch = get_env("GITHUB_HEAD_REF")
+            .or_else(|| {
+                gh_pr.as_ref().and_then(|pr| {
+                    non_empty_trimmed(pr.head.as_ref().and_then(|h| h.ref_name.clone()))
+                })
+            })
+            .or_else(|| get_env("GITHUB_REF_NAME"))
+            .or_else(|| get_env("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"))
+            .or_else(|| get_env("CI_COMMIT_BRANCH"))
+            .or_else(|| get_env("CI_COMMIT_REF_NAME"))
+            .or_else(|| get_env("BUILDKITE_BRANCH"));
+    }
+    if out.commit_sha.is_none() {
+        // On GitHub pull_request/pull_request_target, GITHUB_SHA is the synthetic
+        // merge commit; prefer pull_request.head.sha so commit statuses attach to
+        // the PR head commit.
+        out.commit_sha = gh_pr
+            .as_ref()
+            .and_then(|pr| non_empty_trimmed(pr.head.as_ref().and_then(|h| h.sha.clone())))
+            .or_else(|| get_env("GITHUB_SHA"))
+            .or_else(|| get_env("CI_COMMIT_SHA"))
+            .or_else(|| {
+                get_env("BUILDKITE_COMMIT").filter(|sha| !sha.eq_ignore_ascii_case("HEAD"))
+            });
+    }
+    if out.github_repo.is_none() {
+        out.github_repo = get_env("GITHUB_REPOSITORY");
+    }
+    if out.pr_number.is_none() {
+        out.pr_number = gh_pr
+            .as_ref()
+            .and_then(|pr| pr.number)
+            .filter(|&n| n > 0 && i64::try_from(n).is_ok())
+            .or_else(|| get_env("CI_MERGE_REQUEST_IID").and_then(|v| parse_positive_pr_number(&v)))
+            .or_else(|| {
+                get_env("BUILDKITE_PULL_REQUEST").and_then(|v| parse_positive_pr_number(&v))
+            });
+    }
+    if out.base_branch.is_none() {
+        out.base_branch = get_env("GITHUB_BASE_REF")
+            .or_else(|| {
+                gh_pr.as_ref().and_then(|pr| {
+                    non_empty_trimmed(pr.base.as_ref().and_then(|b| b.ref_name.clone()))
+                })
+            })
+            .or_else(|| get_env("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"))
+            .or_else(|| get_env("BUILDKITE_PULL_REQUEST_BASE_BRANCH"));
+    }
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -288,11 +396,97 @@ fn default_true() -> bool {
 
 /// Maximum response bytes read by the CLI uploader for server JSON/error bodies.
 const MAX_CLI_RESPONSE_BYTES: usize = 64 * 1024;
+/// Default maximum single coverage file size read by the CLI uploader (128 MiB).
+const DEFAULT_CLI_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
+/// Upper safety cap on `OMNIVORE_MAX_UPLOAD_BYTES` for CLI reads (1 GiB).
+const MAX_CLI_UPLOAD_BYTES_CEILING: u64 = 1024 * 1024 * 1024;
 const MAX_UPLOAD_ATTEMPTS: usize = 3;
+/// Upper bound on server-requested `Retry-After` delays.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
 
-async fn read_cli_body_capped(mut resp: reqwest::Response) -> String {
+fn cli_max_upload_bytes() -> u64 {
+    env_non_empty("OMNIVORE_MAX_UPLOAD_BYTES")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.clamp(1024 * 1024, MAX_CLI_UPLOAD_BYTES_CEILING))
+        .unwrap_or(DEFAULT_CLI_UPLOAD_BYTES)
+}
+
+/// HTTP status codes considered transient and safe to retry.
+pub fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+            | reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            | reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+/// Parse an HTTP `Retry-After` header (either integer seconds or RFC 2822
+/// HTTP-date) clamped to `0..=MAX_RETRY_AFTER_SECS` seconds.
+pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = raw.parse::<u64>().unwrap_or(MAX_RETRY_AFTER_SECS);
+        return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = dt.signed_duration_since(chrono::Utc::now()).num_seconds();
+        let secs = u64::try_from(delta.max(0)).unwrap_or(0);
+        return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
+    }
+    None
+}
+
+async fn read_upload_file_bounded(path: &Path, max_bytes: u64) -> Result<Bytes> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .with_context(|| format!("Failed to inspect coverage file '{}'", path.display()))?;
+    if !meta.is_file() {
+        bail!("Coverage path '{}' is not a regular file", path.display());
+    }
+    if meta.len() > max_bytes {
+        bail!(
+            "Coverage file '{}' is {} bytes, exceeding CLI limit of {} bytes",
+            path.display(),
+            meta.len(),
+            max_bytes
+        );
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("Failed to open coverage file '{}'", path.display()))?;
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len().min(4 * 1024 * 1024)).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .with_context(|| format!("Failed to read coverage file '{}'", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        bail!(
+            "Coverage file '{}' exceeded CLI limit of {} bytes while reading",
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(Bytes::from(buf))
+}
+
+async fn read_cli_body_capped(mut resp: reqwest::Response) -> Result<String> {
     let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("Failed while reading HTTP response body")?
+    {
         let remaining = MAX_CLI_RESPONSE_BYTES.saturating_sub(buf.len());
         if remaining == 0 {
             break;
@@ -302,7 +496,7 @@ async fn read_cli_body_capped(mut resp: reqwest::Response) -> String {
             break;
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Execute `omnivore-dashboard upload`.
@@ -341,13 +535,19 @@ pub async fn run_upload(args: UploadArgs) -> Result<()> {
         .build()?;
 
     let project_name = args.project_name.as_deref().unwrap_or(&args.project_id);
+    let max_upload_bytes = cli_max_upload_bytes();
 
     let mut failed = false;
 
     for (path, target) in &args.files {
-        let body = tokio::fs::read(path)
-            .await
-            .with_context(|| format!("Failed to read coverage file '{}'", path.display()))?;
+        let body = match read_upload_file_bounded(path, max_upload_bytes).await {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("ERROR: {e:#}");
+                failed = true;
+                continue;
+            }
+        };
 
         let mut query: Vec<(&str, String)> = vec![
             ("project_id", args.project_id.clone()),
@@ -387,37 +587,52 @@ pub async fn run_upload(args: UploadArgs) -> Result<()> {
             }
 
             match req.send().await {
-                Ok(r)
-                    if (r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || r.status().is_server_error())
-                        && attempt < MAX_UPLOAD_ATTEMPTS =>
-                {
-                    let backoff = Duration::from_millis(250 * (1u64 << (attempt - 1)));
+                Ok(r) if is_retryable_status(r.status()) && attempt < MAX_UPLOAD_ATTEMPTS => {
+                    let status_code = r.status();
+                    let default_backoff = Duration::from_secs(1u64 << (attempt - 1));
+                    let backoff = if matches!(
+                        status_code,
+                        reqwest::StatusCode::TOO_MANY_REQUESTS
+                            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    ) {
+                        parse_retry_after(r.headers()).unwrap_or(default_backoff)
+                    } else {
+                        default_backoff
+                    };
+                    // Release the HTTP response/connection before sleeping.
+                    drop(r);
                     eprintln!(
-                        "WARN: transient HTTP {} uploading '{}', retrying ({}/{})...",
-                        r.status().as_u16(),
+                        "WARN: transient HTTP {} uploading '{}', retrying in {:.1}s ({}/{})...",
+                        status_code.as_u16(),
                         path.display(),
+                        backoff.as_secs_f64(),
                         attempt,
                         MAX_UPLOAD_ATTEMPTS
                     );
                     tokio::time::sleep(backoff).await;
                 }
-                Ok(r) => break r,
+                Ok(r) => break Some(r),
                 Err(e) if attempt < MAX_UPLOAD_ATTEMPTS => {
-                    let backoff = Duration::from_millis(250 * (1u64 << (attempt - 1)));
+                    let backoff = Duration::from_secs(1u64 << (attempt - 1));
                     eprintln!(
-                        "WARN: transport error uploading '{}': {e}, retrying ({}/{})...",
+                        "WARN: transport error uploading '{}': {e}, retrying in {:.1}s ({}/{})...",
                         path.display(),
+                        backoff.as_secs_f64(),
                         attempt,
                         MAX_UPLOAD_ATTEMPTS
                     );
                     tokio::time::sleep(backoff).await;
                 }
                 Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("Failed to upload '{}'", path.display()));
+                    eprintln!("ERROR: failed to upload '{}': {e}", path.display());
+                    failed = true;
+                    break None;
                 }
             }
+        };
+
+        let Some(resp) = resp else {
+            continue;
         };
 
         let status = resp.status();
@@ -426,7 +641,18 @@ pub async fn run_upload(args: UploadArgs) -> Result<()> {
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(String::from);
-        let text = read_cli_body_capped(resp).await;
+        let text = match read_cli_body_capped(resp).await {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!(
+                    "ERROR: failed reading response for {} (HTTP {}): {e}",
+                    path.display(),
+                    status.as_u16()
+                );
+                failed = true;
+                continue;
+            }
+        };
 
         if status.is_redirection() {
             let dest = location.unwrap_or_else(|| "<unknown>".to_string());
@@ -514,7 +740,7 @@ pub fn healthcheck_url_from_bind(bind_addr: &str) -> String {
 /// Execute `omnivore-dashboard healthcheck [url]` for Docker/container probes.
 pub async fn run_healthcheck(explicit_url: Option<String>) -> Result<()> {
     let url = explicit_url.unwrap_or_else(|| {
-        let bind = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
+        let bind = env_non_empty("BIND_ADDR").unwrap_or_else(|| "0.0.0.0:3000".to_string());
         healthcheck_url_from_bind(&bind)
     });
 

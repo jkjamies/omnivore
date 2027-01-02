@@ -154,7 +154,8 @@ services:
     # build: ./dashboard
     container_name: omnivore
     ports:
-      - "${OMNIVORE_PORT:-3000}:3000"
+      # Set OMNIVORE_BIND_IP=0.0.0.0 (with auth enabled) to expose beyond localhost.
+      - "${OMNIVORE_BIND_IP:-127.0.0.1}:${OMNIVORE_PORT:-3000}:3000"
     volumes:
       - omnivore-data:/data
     environment:

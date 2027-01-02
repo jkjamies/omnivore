@@ -13,6 +13,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      statuses: write
     steps:
       - uses: actions/checkout@v7
 
@@ -32,12 +33,51 @@ jobs:
         working-directory: test-rigs/kmp-test-rig
         env:
           DASHBOARD_URL: ${{ vars.OMNIVORE_DASHBOARD_URL }}
+          # Prefer a repository secret (stronger write boundary than vars) for
+          # host pinning, falling back to vars.OMNIVORE_DASHBOARD_HOST.
+          EXPECTED_HOST: ${{ secrets.OMNIVORE_DASHBOARD_HOST || vars.OMNIVORE_DASHBOARD_HOST }}
           OMNIVORE_API_KEY: ${{ secrets.OMNIVORE_API_KEY }}
           COMMIT_SHA: ${{ github.sha }}
           BRANCH: ${{ github.ref_name }}
         run: |
+          sanitize_annotation() {
+            printf '%s' "$1" | tr '\r\n' '  '
+          }
+          if [[ "$DASHBOARD_URL" == *$'\n'* ]] || [[ "$DASHBOARD_URL" == *$'\r'* ]]; then
+            echo "::error::OMNIVORE_DASHBOARD_URL contains illegal newline characters"
+            exit 1
+          fi
+
           # Once the dashboard has any API key, unauthenticated uploads are
-          # refused. Send one when the secret exists; never send it in clear.
+          # refused. Require explicit http(s):// unconditionally, require https://
+          # when sending an API key, and honor host pinning (preferring secret).
+          CURL_PROTO='=http,https'
+          case "$DASHBOARD_URL" in
+            https://*) CURL_PROTO='=https' ;;
+            http://*)
+              if [ -n "$OMNIVORE_API_KEY" ]; then
+                echo "::error::OMNIVORE_DASHBOARD_URL must be https:// to receive the API key"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::OMNIVORE_DASHBOARD_URL must start with https:// or http://"
+              exit 1
+              ;;
+          esac
+
+          if [ -n "$EXPECTED_HOST" ]; then
+            ACTUAL_HOST=$(printf '%s' "$DASHBOARD_URL" | sed -E 's#^https?://([^/?#]+).*#\1#')
+            NORM_ACTUAL="${ACTUAL_HOST,,}"
+            NORM_ACTUAL="${NORM_ACTUAL%:443}"
+            NORM_EXPECTED="${EXPECTED_HOST,,}"
+            NORM_EXPECTED="${NORM_EXPECTED%:443}"
+            if [[ "$ACTUAL_HOST" == *"@"* ]] || [ "$NORM_ACTUAL" != "$NORM_EXPECTED" ]; then
+              echo "::error::Dashboard host '$(sanitize_annotation "$ACTUAL_HOST")' does not match pinned host"
+              exit 1
+            fi
+          fi
+
           write_curl_header() {
             local name="$1" val="$2"
             if [[ "$val" == *$'\n'* ]] || [[ "$val" == *$'\r'* ]]; then
@@ -54,49 +94,61 @@ jobs:
           trap 'rm -f "$CURL_CFG"' EXIT
 
           if [ -n "$OMNIVORE_API_KEY" ]; then
-            case "$DASHBOARD_URL" in
-              https://*) write_curl_header "X-API-Key" "$OMNIVORE_API_KEY" ;;
-              *) echo "::error::OMNIVORE_DASHBOARD_URL must be https:// to receive the API key"; exit 1 ;;
-            esac
+            write_curl_header "X-API-Key" "$OMNIVORE_API_KEY"
           fi
           ENC_BRANCH=$(printf '%s' "$BRANCH" | jq -sRr @uri)
           ENC_SHA=$(printf '%s' "$COMMIT_SHA" | jq -sRr @uri)
-          curl -sS --fail-with-body \
+          curl -sS -g --fail-with-body \
+            --proto "$CURL_PROTO" \
             --connect-timeout 30 --max-time 120 --max-redirs 0 \
             --config "$CURL_CFG" \
             -X POST \
-            "${DASHBOARD_URL%/}/api/v1/ingest/coverage?format=kover&project_id=kmp-test-rig&project_name=KMP+Test+Rig&commit_sha=${ENC_SHA}&branch=${ENC_BRANCH}" \
             -H "Content-Type: application/xml" \
-            --data-binary @build/reports/kover/report.xml
+            --data-binary @build/reports/kover/report.xml \
+            -- "${DASHBOARD_URL%/}/api/v1/ingest/coverage?format=kover&project_id=kmp-test-rig&project_name=KMP+Test+Rig&commit_sha=${ENC_SHA}&branch=${ENC_BRANCH}"
 
       - name: Upload coverage with PR comment
-        if: github.event_name == 'pull_request' && vars.OMNIVORE_DASHBOARD_URL != ''
+        # Skip fork PRs (which receive no secrets and a read-only GITHUB_TOKEN)
+        # so external contributions do not fail CI with HTTP 401.
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          vars.OMNIVORE_DASHBOARD_URL != ''
         working-directory: test-rigs/kmp-test-rig
         env:
           DASHBOARD_URL: ${{ vars.OMNIVORE_DASHBOARD_URL }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Empty on fork PRs, which get no secrets; the upload then goes
-          # without it and only succeeds if the dashboard has no keys yet.
           OMNIVORE_API_KEY: ${{ secrets.OMNIVORE_API_KEY }}
-          EXPECTED_HOST: ${{ vars.OMNIVORE_DASHBOARD_HOST }}
+          # Prefer a repository secret (stronger write boundary than vars) for
+          # host pinning, falling back to vars.OMNIVORE_DASHBOARD_HOST.
+          EXPECTED_HOST: ${{ secrets.OMNIVORE_DASHBOARD_HOST || vars.OMNIVORE_DASHBOARD_HOST }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
           BRANCH: ${{ github.head_ref }}
         run: |
-          # The workflow token is sent to this URL, and OMNIVORE_DASHBOARD_URL
-          # is a repository *variable* — a weaker permission to edit than a
-          # secret. Require HTTPS and, when OMNIVORE_DASHBOARD_HOST is set,
-          # pin the host, so nobody can redirect the token by editing a
-          # variable.
+          sanitize_annotation() {
+            printf '%s' "$1" | tr '\r\n' '  '
+          }
+          if [[ "$DASHBOARD_URL" == *$'\n'* ]] || [[ "$DASHBOARD_URL" == *$'\r'* ]]; then
+            echo "::error::OMNIVORE_DASHBOARD_URL contains illegal newline characters"
+            exit 1
+          fi
+
+          # Require HTTPS and honor host pinning (preferring secret
+          # OMNIVORE_DASHBOARD_HOST) before sending GITHUB_TOKEN / API key.
           case "$DASHBOARD_URL" in
             https://*) ;;
             *) echo "::error::OMNIVORE_DASHBOARD_URL must be https:// to receive the workflow token"; exit 1 ;;
           esac
           if [ -n "$EXPECTED_HOST" ]; then
             ACTUAL_HOST=$(printf '%s' "$DASHBOARD_URL" | sed -E 's#^https://([^/?#]+).*#\1#')
-            if [[ "$ACTUAL_HOST" == *"@"* ]] || [ "$ACTUAL_HOST" != "$EXPECTED_HOST" ]; then
-              echo "::error::Dashboard host '$ACTUAL_HOST' does not match pinned '$EXPECTED_HOST'"
+            NORM_ACTUAL="${ACTUAL_HOST,,}"
+            NORM_ACTUAL="${NORM_ACTUAL%:443}"
+            NORM_EXPECTED="${EXPECTED_HOST,,}"
+            NORM_EXPECTED="${NORM_EXPECTED%:443}"
+            if [[ "$ACTUAL_HOST" == *"@"* ]] || [ "$NORM_ACTUAL" != "$NORM_EXPECTED" ]; then
+              echo "::error::Dashboard host '$(sanitize_annotation "$ACTUAL_HOST")' does not match pinned host"
               exit 1
             fi
           fi
@@ -123,13 +175,14 @@ jobs:
           ENC_BRANCH=$(printf '%s' "$BRANCH" | jq -sRr @uri)
           ENC_REPO=$(printf '%s' "$REPO" | jq -sRr @uri)
           ENC_SHA=$(printf '%s' "$COMMIT_SHA" | jq -sRr @uri)
-          curl -sS --fail-with-body \
+          curl -sS -g --fail-with-body \
+            --proto '=https' \
             --connect-timeout 30 --max-time 120 --max-redirs 0 \
             --config "$CURL_CFG" \
             -X POST \
-            "${DASHBOARD_URL%/}/api/v1/ingest/coverage?format=kover&project_id=kmp-test-rig&project_name=KMP+Test+Rig&commit_sha=${ENC_SHA}&branch=${ENC_BRANCH}&github_repo=${ENC_REPO}&pr_number=${PR_NUMBER}&base_branch=main" \
             -H "Content-Type: application/xml" \
-            --data-binary @build/reports/kover/report.xml
+            --data-binary @build/reports/kover/report.xml \
+            -- "${DASHBOARD_URL%/}/api/v1/ingest/coverage?format=kover&project_id=kmp-test-rig&project_name=KMP+Test+Rig&commit_sha=${ENC_SHA}&branch=${ENC_BRANCH}&github_repo=${ENC_REPO}&pr_number=${PR_NUMBER}&base_branch=main"
 
       - name: Upload coverage report artifact
         if: always()

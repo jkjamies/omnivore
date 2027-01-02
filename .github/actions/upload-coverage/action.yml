@@ -56,22 +56,43 @@ runs:
         INPUT_GITHUB_TOKEN: ${{ inputs.github_token }}
         INPUT_FAIL_ON_GATE: ${{ inputs.fail_on_gate }}
       run: |
-        # Credentials are about to be sent to $INPUT_SERVER. Refuse to hand an
-        # API key or a GitHub token to a plaintext endpoint — the server URL
-        # usually comes from a repository variable, which is a weaker thing to
-        # edit than a secret.
+        # Sanitize untrusted text before emitting GitHub workflow commands so
+        # embedded CR/LF cannot inject additional ::commands::.
+        sanitize_annotation() {
+          printf '%s' "$1" | tr '\r\n' '  '
+        }
+
+        # Reject embedded newlines in server URL before validating scheme/host.
+        if [[ "$INPUT_SERVER" == *$'\n'* ]] || [[ "$INPUT_SERVER" == *$'\r'* ]]; then
+          echo "::error::Server URL contains illegal newline characters: $(sanitize_annotation "$INPUT_SERVER")"
+          exit 1
+        fi
+        # Trim leading/trailing horizontal whitespace
+        INPUT_SERVER="${INPUT_SERVER#"${INPUT_SERVER%%[![:blank:]]*}"}"
+        INPUT_SERVER="${INPUT_SERVER%"${INPUT_SERVER##*[![:blank:]]}"}"
+
+        # Credentials are about to be sent to $INPUT_SERVER. Require an explicit
+        # http(s):// URL and refuse to hand an API key or GitHub token to a
+        # plaintext non-loopback endpoint — the server URL usually comes from a
+        # repository variable, which is weaker to edit than a secret.
         # The loopback exception matches the host exactly (optional port, then
         # a path or the end): a prefix match would also let
         # http://localhost.evil.example through.
         LOOPBACK_RE='^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/.*)?$'
-        if [[ "$INPUT_SERVER" == https://* ]] || [[ "$INPUT_SERVER" =~ $LOOPBACK_RE ]]; then
+        CURL_PROTO='=http,https'
+        if [[ "$INPUT_SERVER" == https://* ]]; then
+          CURL_PROTO='=https'
+        elif [[ "$INPUT_SERVER" =~ $LOOPBACK_RE ]]; then
           :
-        else
+        elif [[ "$INPUT_SERVER" == http://* ]]; then
           if [ -n "$INPUT_API_KEY" ] || [ -n "$INPUT_GITHUB_TOKEN" ]; then
-            echo "::error::Refusing to send credentials to a non-HTTPS server: $INPUT_SERVER"
+            echo "::error::Refusing to send credentials to a non-HTTPS server: $(sanitize_annotation "$INPUT_SERVER")"
             exit 1
           fi
-          echo "::warning::Uploading over plaintext HTTP to $INPUT_SERVER"
+          echo "::warning::Uploading over plaintext HTTP to $(sanitize_annotation "$INPUT_SERVER")"
+        else
+          echo "::error::Server URL must start with https:// or http:// (got '$(sanitize_annotation "$INPUT_SERVER")')"
+          exit 1
         fi
 
         uri_encode() {
@@ -103,27 +124,39 @@ runs:
           BASE_PARAMS="${BASE_PARAMS}&format=$(uri_encode "$INPUT_FORMAT")"
         fi
 
-        # Add git context from GitHub environment
-        if [ -n "${GITHUB_SHA:-}" ]; then
-          BASE_PARAMS="${BASE_PARAMS}&commit_sha=$(uri_encode "$GITHUB_SHA")"
+        # Extract PR context when running on pull_request / pull_request_target.
+        # Prefer pull_request.head.sha over GITHUB_SHA (which is GitHub's
+        # synthetic merge commit on PR workflows and breaks commit status checks),
+        # and extract pull_request.head.ref so pull_request_target never falls
+        # back to GITHUB_REF_NAME (the base branch, which could advance ratchets).
+        PR_NUMBER=""
+        PR_HEAD_SHA=""
+        PR_HEAD_REF=""
+        PR_BASE_REF=""
+        if { [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] || [ "${GITHUB_EVENT_NAME:-}" = "pull_request_target" ]; } \
+           && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "${GITHUB_EVENT_PATH}" ]; then
+          PR_NUMBER=$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || true)
+          PR_HEAD_SHA=$(jq -r '.pull_request.head.sha // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || true)
+          PR_HEAD_REF=$(jq -r '.pull_request.head.ref // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || true)
+          PR_BASE_REF=$(jq -r '.pull_request.base.ref // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || true)
         fi
 
-        BRANCH=""
-        if [ -n "${GITHUB_HEAD_REF:-}" ]; then
-          BRANCH="$GITHUB_HEAD_REF"
-        elif [ -n "${GITHUB_REF_NAME:-}" ]; then
-          BRANCH="$GITHUB_REF_NAME"
+        COMMIT_SHA="${PR_HEAD_SHA:-${GITHUB_SHA:-}}"
+        if [ -n "$COMMIT_SHA" ]; then
+          BASE_PARAMS="${BASE_PARAMS}&commit_sha=$(uri_encode "$COMMIT_SHA")"
         fi
+
+        BRANCH="${GITHUB_HEAD_REF:-${PR_HEAD_REF:-${GITHUB_REF_NAME:-}}}"
         if [ -n "$BRANCH" ]; then
           BASE_PARAMS="${BASE_PARAMS}&branch=$(uri_encode "$BRANCH")"
         fi
 
-        # Add PR context if available
-        if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_EVENT_PATH:-}" ]; then
-          PR_NUMBER=$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || true)
-          if [ -n "$PR_NUMBER" ]; then
-            BASE_PARAMS="${BASE_PARAMS}&pr_number=$(uri_encode "$PR_NUMBER")"
-          fi
+        if [ -n "$PR_NUMBER" ]; then
+          BASE_PARAMS="${BASE_PARAMS}&pr_number=$(uri_encode "$PR_NUMBER")"
+        fi
+        BASE_BRANCH="${GITHUB_BASE_REF:-$PR_BASE_REF}"
+        if [ -n "$BASE_BRANCH" ]; then
+          BASE_PARAMS="${BASE_PARAMS}&base_branch=$(uri_encode "$BASE_BRANCH")"
         fi
         if [ -n "${GITHUB_REPOSITORY:-}" ]; then
           BASE_PARAMS="${BASE_PARAMS}&github_repo=$(uri_encode "$GITHUB_REPOSITORY")"
@@ -166,7 +199,7 @@ runs:
           fi
 
           if [ ! -f "$FILE" ]; then
-            echo "::error::Coverage file not found: $FILE"
+            echo "::error::Coverage file not found: $(sanitize_annotation "$FILE")"
             FAILED=1
             continue
           fi
@@ -183,19 +216,22 @@ runs:
 
           : > "$TMP_BODY"
           CURL_ERR=""
-          HTTP_STATUS=$(curl -sS \
+          HTTP_STATUS=$(curl -sS -g \
+            --proto "$CURL_PROTO" \
             --connect-timeout 30 \
             --max-time 300 \
             --max-redirs 0 \
             --config "$CURL_CFG" \
             -o "$TMP_BODY" \
             -w "%{http_code}" \
-            -X POST "$URL" \
+            -X POST \
             --data-binary "@${FILE}" \
+            -- "$URL" \
             2>&1) || CURL_ERR="$HTTP_STATUS"
 
           if [ -n "$CURL_ERR" ] || ! [[ "$HTTP_STATUS" =~ ^[0-9]{3}$ ]]; then
-            echo "::error::Upload request failed for $FILE: ${CURL_ERR:-invalid HTTP status '$HTTP_STATUS'}"
+            SAFE_ERR=$(sanitize_annotation "${CURL_ERR:-invalid HTTP status '$HTTP_STATUS'}")
+            echo "::error::Upload request failed for $(sanitize_annotation "$FILE"): ${SAFE_ERR}"
             FAILED=1
             continue
           fi
@@ -204,31 +240,37 @@ runs:
             echo "  OK (HTTP ${HTTP_STATUS})"
             UPLOADED=$((UPLOADED + 1))
 
-            # Surface any ratchet or patch threshold warnings
+            # Surface any ratchet or patch threshold warnings (sanitized against command injection)
             WARNINGS=$(jq -r '.warnings[]? // empty' "$TMP_BODY" 2>/dev/null || true)
             if [ -n "$WARNINGS" ]; then
               while IFS= read -r warn; do
-                [ -n "$warn" ] && echo "::warning::${warn}"
+                SAFE_WARN=$(sanitize_annotation "$warn")
+                [ -n "$SAFE_WARN" ] && echo "::warning::${SAFE_WARN}"
               done <<< "$WARNINGS"
             fi
 
             if [ "$INPUT_FAIL_ON_GATE" = "true" ]; then
               if ! GATE_PASSED=$(jq -er 'if type == "object" then (if has("gate_passed") then (.gate_passed | tostring) else "true" end) else error("non-object JSON") end' "$TMP_BODY" 2>/dev/null); then
-                echo "::error::Coverage gate check failed for $FILE: server returned non-JSON or unexpected HTTP ${HTTP_STATUS} response"
+                echo "::error::Coverage gate check failed for $(sanitize_annotation "$FILE"): server returned non-JSON or unexpected HTTP ${HTTP_STATUS} response"
                 FAILED=1
               elif [ "$GATE_PASSED" = "false" ]; then
-                echo "::error::Coverage gate failed for $FILE"
+                echo "::error::Coverage gate failed for $(sanitize_annotation "$FILE")"
                 FAILED=1
               fi
             fi
           else
-            HTTP_BODY=$(cat "$TMP_BODY")
-            echo "::error::Upload failed for $FILE (HTTP ${HTTP_STATUS}): ${HTTP_BODY}"
+            HTTP_BODY=$(head -c 2048 "$TMP_BODY" | tr '\r\n' '  ')
+            echo "::error::Upload failed for $(sanitize_annotation "$FILE") (HTTP ${HTTP_STATUS}): ${HTTP_BODY}"
             FAILED=1
           fi
         done <<< "$INPUT_FILES"
 
         echo "Uploaded ${UPLOADED} file(s) to Omnivore"
+
+        if [ "$UPLOADED" -eq 0 ] && [ "$FAILED" -eq 0 ]; then
+          echo "::error::No coverage files were specified in 'files' input"
+          exit 1
+        fi
 
         if [ "$FAILED" -ne 0 ]; then
           exit 1
