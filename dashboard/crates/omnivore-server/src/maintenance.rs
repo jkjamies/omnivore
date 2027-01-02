@@ -50,7 +50,7 @@ fn spawn_inner(
     }
 
     tokio::spawn(async move {
-        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+        if is_shutdown(shutdown.as_ref()) {
             return;
         }
 
@@ -65,10 +65,10 @@ fn spawn_inner(
         }
 
         loop {
-            if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            if is_shutdown(shutdown.as_ref()) {
                 return;
             }
-            sweep(&db).await;
+            sweep_with_shutdown(&db, shutdown.as_ref()).await;
             tokio::select! {
                 _ = tokio::time::sleep(SWEEP_INTERVAL) => {}
                 _ = wait_shutdown(&mut shutdown) => {
@@ -79,29 +79,107 @@ fn spawn_inner(
     })
 }
 
+fn is_shutdown(shutdown: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+    shutdown.is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
+}
+
 pub async fn sweep(db: &Database) {
+    sweep_with_shutdown(db, None).await;
+}
+
+pub async fn sweep_with_shutdown(
+    db: &Database,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+) {
+    if is_shutdown(shutdown) {
+        return;
+    }
     match db.prune_expired_sessions().await {
         Ok(()) => tracing::debug!("Pruned expired sessions"),
         Err(e) => tracing::warn!(error = %e, "Failed to prune expired sessions"),
     }
 
+    if is_shutdown(shutdown) {
+        return;
+    }
     match db.prune_permission_cache().await {
         Ok(()) => tracing::debug!("Pruned permission cache"),
         Err(e) => tracing::warn!(error = %e, "Failed to prune permission cache"),
     }
 
+    if is_shutdown(shutdown) {
+        return;
+    }
     match db.prune_source_cache().await {
         Ok(0) => tracing::debug!("Source cache clean"),
         Ok(n) => tracing::info!(removed = n, "Pruned stale source cache entries"),
         Err(e) => tracing::warn!(error = %e, "Failed to prune source cache"),
     }
 
+    if is_shutdown(shutdown) {
+        return;
+    }
     match db.prune_pr_patch_coverage(30).await {
         Ok(0) => tracing::debug!("PR patch coverage table clean"),
         Ok(n) => tracing::info!(removed = n, "Pruned stale PR patch coverage entries"),
         Err(e) => tracing::warn!(error = %e, "Failed to prune PR patch coverage"),
     }
 
+    if is_shutdown(shutdown) {
+        return;
+    }
+    // Enforce global snapshot retention across all series, including inactive
+    // ones that have not received a recent upload after retention was lowered.
+    match db.get_global_settings().await {
+        Ok(settings) => match db.list_all_snapshot_series().await {
+            Ok(series) => {
+                let mut total_stripped = 0u64;
+                let mut total_deleted = 0u64;
+                for (project_id, target, source) in series {
+                    if is_shutdown(shutdown) {
+                        return;
+                    }
+                    match db
+                        .prune_snapshots_with_limits(
+                            &project_id,
+                            &target,
+                            &source,
+                            settings.retention_full,
+                            settings.retention_summary,
+                        )
+                        .await
+                    {
+                        Ok((stripped, deleted)) => {
+                            total_stripped += stripped;
+                            total_deleted += deleted;
+                        }
+                        Err(e) => tracing::warn!(
+                            project_id = %project_id,
+                            target = %target,
+                            source = %source,
+                            error = %e,
+                            "Failed to prune snapshots for series"
+                        ),
+                    }
+                }
+                if total_stripped > 0 || total_deleted > 0 {
+                    tracing::info!(
+                        stripped = total_stripped,
+                        deleted = total_deleted,
+                        "Enforced global snapshot retention across series"
+                    );
+                } else {
+                    tracing::debug!("Snapshot retention clean across all series");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "Failed to list snapshot series for pruning"),
+        },
+        Err(e) => tracing::warn!(error = %e, "Failed to read global settings for snapshot pruning"),
+    }
+
+    if is_shutdown(shutdown) {
+        return;
+    }
     match db.reclaim_space().await {
         Ok(()) => tracing::debug!("Reclaimed SQLite free pages and checkpointed WAL"),
         Err(e) => tracing::warn!(error = %e, "Failed to reclaim SQLite space"),

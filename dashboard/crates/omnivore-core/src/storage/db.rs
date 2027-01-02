@@ -77,7 +77,11 @@ impl Database {
         if !is_memory {
             // 64 MiB memory-mapped I/O accelerates read-heavy dashboard queries
             // on file-backed databases; silently ignored on platforms without mmap.
-            options = options.pragma("mmap_size", "67108864");
+            // Cap retained WAL/journal size to 64 MiB so large batch ingests or
+            // deletions do not leave a permanently bloated -wal file on disk.
+            options = options
+                .pragma("mmap_size", "67108864")
+                .pragma("journal_size_limit", "67108864");
         }
 
         // In-memory SQLite databases are scoped to a single connection; opening
@@ -180,9 +184,9 @@ impl Database {
             sqlx::query(statement).execute(&self.pool).await?;
         }
 
-        // Phase 2: the guarded ALTER TABLEs below upgrade databases created by
-        // earlier versions, which predate columns the schema file now declares.
-        // They are no-ops on a fresh database.
+        // Phase 2: the individually guarded ALTER TABLEs below upgrade databases
+        // created by earlier versions (or interrupted mid-upgrade). They are
+        // no-ops on a fresh database.
         let snapshot_cols = self.table_columns("coverage_snapshots").await?;
         if !snapshot_cols.contains("source") {
             sqlx::query(
@@ -193,83 +197,87 @@ impl Database {
         }
 
         let project_cols = self.table_columns("projects").await?;
-        if !project_cols.contains("github_repo") {
-            sqlx::query("ALTER TABLE projects ADD COLUMN github_repo TEXT")
-                .execute(&self.pool)
-                .await?;
-        }
-        if !project_cols.contains("source_root") {
-            sqlx::query("ALTER TABLE projects ADD COLUMN source_root TEXT")
-                .execute(&self.pool)
-                .await?;
-        }
-        if !project_cols.contains("line_threshold") {
-            sqlx::query("ALTER TABLE projects ADD COLUMN line_threshold REAL")
-                .execute(&self.pool)
-                .await?;
-            sqlx::query("ALTER TABLE projects ADD COLUMN branch_threshold REAL")
-                .execute(&self.pool)
-                .await?;
-        }
-        if !project_cols.contains("line_warn_threshold") {
-            sqlx::query("ALTER TABLE projects ADD COLUMN line_warn_threshold REAL")
-                .execute(&self.pool)
-                .await?;
-            sqlx::query("ALTER TABLE projects ADD COLUMN branch_warn_threshold REAL")
-                .execute(&self.pool)
-                .await?;
-        }
-        if !project_cols.contains("tags") {
-            sqlx::query("ALTER TABLE projects ADD COLUMN tags TEXT")
-                .execute(&self.pool)
-                .await?;
-        }
-        if !project_cols.contains("ratchet_enabled") {
-            sqlx::query(
+        for (col, ddl) in [
+            (
+                "github_repo",
+                "ALTER TABLE projects ADD COLUMN github_repo TEXT",
+            ),
+            (
+                "source_root",
+                "ALTER TABLE projects ADD COLUMN source_root TEXT",
+            ),
+            (
+                "line_threshold",
+                "ALTER TABLE projects ADD COLUMN line_threshold REAL",
+            ),
+            (
+                "branch_threshold",
+                "ALTER TABLE projects ADD COLUMN branch_threshold REAL",
+            ),
+            (
+                "line_warn_threshold",
+                "ALTER TABLE projects ADD COLUMN line_warn_threshold REAL",
+            ),
+            (
+                "branch_warn_threshold",
+                "ALTER TABLE projects ADD COLUMN branch_warn_threshold REAL",
+            ),
+            ("tags", "ALTER TABLE projects ADD COLUMN tags TEXT"),
+            (
+                "ratchet_enabled",
                 "ALTER TABLE projects ADD COLUMN ratchet_enabled INTEGER NOT NULL DEFAULT 0",
-            )
-            .execute(&self.pool)
-            .await?;
-            sqlx::query("ALTER TABLE projects ADD COLUMN ratchet_line_floor REAL")
-                .execute(&self.pool)
-                .await?;
-            sqlx::query("ALTER TABLE projects ADD COLUMN ratchet_branch_floor REAL")
-                .execute(&self.pool)
-                .await?;
-        }
-        if !project_cols.contains("patch_threshold") {
-            sqlx::query("ALTER TABLE projects ADD COLUMN patch_threshold REAL")
-                .execute(&self.pool)
-                .await?;
+            ),
+            (
+                "ratchet_line_floor",
+                "ALTER TABLE projects ADD COLUMN ratchet_line_floor REAL",
+            ),
+            (
+                "ratchet_branch_floor",
+                "ALTER TABLE projects ADD COLUMN ratchet_branch_floor REAL",
+            ),
+            (
+                "patch_threshold",
+                "ALTER TABLE projects ADD COLUMN patch_threshold REAL",
+            ),
+        ] {
+            if !project_cols.contains(col) {
+                sqlx::query(ddl).execute(&self.pool).await?;
+            }
         }
 
         let settings_cols = self.table_columns("settings").await?;
-        if !settings_cols.contains("default_line_warn_threshold") {
-            sqlx::query("ALTER TABLE settings ADD COLUMN default_line_warn_threshold REAL NOT NULL DEFAULT 0.5")
-                .execute(&self.pool)
-                .await?;
-            sqlx::query("ALTER TABLE settings ADD COLUMN default_branch_warn_threshold REAL NOT NULL DEFAULT 0.5")
-                .execute(&self.pool)
-                .await?;
-        }
-        if !settings_cols.contains("retention_full") {
-            sqlx::query(
+        for (col, ddl) in [
+            (
+                "default_line_warn_threshold",
+                "ALTER TABLE settings ADD COLUMN default_line_warn_threshold REAL NOT NULL DEFAULT 0.5",
+            ),
+            (
+                "default_branch_warn_threshold",
+                "ALTER TABLE settings ADD COLUMN default_branch_warn_threshold REAL NOT NULL DEFAULT 0.5",
+            ),
+            (
+                "retention_full",
                 "ALTER TABLE settings ADD COLUMN retention_full INTEGER NOT NULL DEFAULT 30",
-            )
-            .execute(&self.pool)
-            .await?;
-            sqlx::query(
+            ),
+            (
+                "retention_summary",
                 "ALTER TABLE settings ADD COLUMN retention_summary INTEGER NOT NULL DEFAULT 60",
-            )
-            .execute(&self.pool)
-            .await?;
+            ),
+        ] {
+            if !settings_cols.contains(col) {
+                sqlx::query(ddl).execute(&self.pool).await?;
+            }
         }
 
         // Phase 3: indexes, now that every column they reference exists.
-        // Drop legacy redundant index (key_hash already has a UNIQUE index).
-        sqlx::query("DROP INDEX IF EXISTS idx_api_keys_hash")
-            .execute(&self.pool)
-            .await?;
+        // Drop legacy redundant/superseded indexes before creating current ones.
+        for obsolete_index in [
+            "DROP INDEX IF EXISTS idx_api_keys_hash",
+            "DROP INDEX IF EXISTS idx_snapshots_series_branch",
+            "DROP INDEX IF EXISTS idx_webhooks_project",
+        ] {
+            sqlx::query(obsolete_index).execute(&self.pool).await?;
+        }
         for statement in indexes {
             sqlx::query(statement).execute(&self.pool).await?;
         }
@@ -489,11 +497,14 @@ impl Database {
 
     // -- Global settings --
 
-    pub async fn get_global_settings(&self) -> Result<GlobalSettings, sqlx::Error> {
+    async fn get_global_settings_with<'e, E>(executor: E) -> Result<GlobalSettings, sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    {
         let row = sqlx::query_as::<_, (f64, f64, f64, f64, i64, i64)>(
             "SELECT default_line_threshold, default_branch_threshold, default_line_warn_threshold, default_branch_warn_threshold, retention_full, retention_summary FROM settings WHERE id = 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await?;
 
         Ok(row
@@ -506,6 +517,10 @@ impl Database {
                 retention_summary: rs,
             })
             .unwrap_or_default())
+    }
+
+    pub async fn get_global_settings(&self) -> Result<GlobalSettings, sqlx::Error> {
+        Self::get_global_settings_with(&self.pool).await
     }
 
     pub async fn update_global_settings(
@@ -1445,7 +1460,8 @@ impl Database {
     }
 
     /// Return the single most recently uploaded `(target, source)` series
-    /// matching optional case-insensitive `target` / `source` filters in one query.
+    /// matching optional case-insensitive `target` / `source` filters in one
+    /// covering-index query over `idx_snapshots_series`.
     pub async fn get_newest_series_for_project(
         &self,
         project_id: &str,
@@ -1453,11 +1469,16 @@ impl Database {
         source: Option<&str>,
     ) -> Result<Option<(String, String)>, sqlx::Error> {
         sqlx::query_as::<_, (String, String)>(
-            "SELECT target, source FROM coverage_snapshots
-             WHERE project_id = ?
-               AND (? IS NULL OR LOWER(target) = LOWER(?))
-               AND (? IS NULL OR LOWER(source) = LOWER(?))
-             ORDER BY created_at DESC
+            "SELECT target, source
+             FROM (
+                 SELECT target, source, MAX(created_at) AS latest_at
+                 FROM coverage_snapshots
+                 WHERE project_id = ?
+                   AND (? IS NULL OR LOWER(target) = LOWER(?))
+                   AND (? IS NULL OR LOWER(source) = LOWER(?))
+                 GROUP BY target, source
+             )
+             ORDER BY latest_at DESC
              LIMIT 1",
         )
         .bind(project_id)
@@ -1895,11 +1916,6 @@ impl Database {
             )));
         }
 
-        let settings = self.get_global_settings().await.unwrap_or_default();
-        let retention_full = settings.retention_full.max(1);
-        let retention_summary = settings.retention_summary.max(0);
-        let retention_total = retention_full.saturating_add(retention_summary);
-
         // Open a single transaction whose very first statement is a write so
         // SQLite acquires the RESERVED lock immediately and honors busy_timeout
         // under concurrent WAL ingests.
@@ -1945,6 +1961,14 @@ impl Database {
         .bind(&snapshot.files_json)
         .execute(&mut *tx)
         .await?;
+
+        // Read retention settings inside the transaction and propagate DB errors
+        // rather than silently substituting defaults (which could permanently
+        // delete snapshots on transient SQLITE_BUSY/PoolTimedOut).
+        let settings = Self::get_global_settings_with(&mut *tx).await?;
+        let retention_full = settings.retention_full.max(1);
+        let retention_summary = settings.retention_summary.max(0);
+        let retention_total = retention_full.saturating_add(retention_summary);
 
         // Ratchet: check floors and advance if improved, scoped per
         // (project, target, source) series so an 85% unit suite never causes
@@ -2060,29 +2084,16 @@ impl Database {
         source: &str,
         retention_full: i64,
         retention_total: i64,
-    ) -> Result<(), sqlx::Error> {
-        // Strip files_json from snapshots beyond the full retention limit
-        sqlx::query(
-            "UPDATE coverage_snapshots SET files_json = NULL
-             WHERE id IN (
-               SELECT id FROM coverage_snapshots
-               WHERE project_id = ? AND target = ? AND source = ?
-               ORDER BY created_at DESC
-               LIMIT -1 OFFSET ?
-             ) AND files_json IS NOT NULL",
-        )
-        .bind(project_id)
-        .bind(target)
-        .bind(source)
-        .bind(retention_full)
-        .execute(&mut **tx)
-        .await?;
-
-        // Delete snapshots beyond the total retention limit
-        sqlx::query(
+    ) -> Result<(u64, u64), sqlx::Error> {
+        // Delete snapshots beyond the total retention limit FIRST so rows
+        // about to be removed are not rewritten by the UPDATE below (avoiding
+        // write amplification and double-counting `stripped` vs `deleted`).
+        // Selecting `rowid` uses `idx_snapshots_series` as a covering index and
+        // targets rows directly via `INTEGER PRIMARY KEY (rowid=?)`.
+        let deleted = sqlx::query(
             "DELETE FROM coverage_snapshots
-             WHERE id IN (
-               SELECT id FROM coverage_snapshots
+             WHERE rowid IN (
+               SELECT rowid FROM coverage_snapshots
                WHERE project_id = ? AND target = ? AND source = ?
                ORDER BY created_at DESC
                LIMIT -1 OFFSET ?
@@ -2095,10 +2106,61 @@ impl Database {
         .execute(&mut **tx)
         .await?;
 
-        Ok(())
+        // Strip files_json from remaining snapshots in the summary-only tier.
+        // Skip altogether when retention_summary == 0 (retention_total == retention_full).
+        let stripped_count = if retention_total > retention_full {
+            sqlx::query(
+                "UPDATE coverage_snapshots SET files_json = NULL
+                 WHERE rowid IN (
+                   SELECT rowid FROM coverage_snapshots
+                   WHERE project_id = ? AND target = ? AND source = ?
+                   ORDER BY created_at DESC
+                   LIMIT -1 OFFSET ?
+                 ) AND files_json IS NOT NULL",
+            )
+            .bind(project_id)
+            .bind(target)
+            .bind(source)
+            .bind(retention_full)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
+        } else {
+            0
+        };
+
+        Ok((stripped_count, deleted.rows_affected()))
     }
 
-    /// Prune old snapshots based on retention limits.
+    /// Prune old snapshots for a single series using explicit retention limits.
+    /// Returns `(stripped_files_json, deleted_snapshots)`.
+    pub async fn prune_snapshots_with_limits(
+        &self,
+        project_id: &str,
+        target: &str,
+        source: &str,
+        retention_full: i64,
+        retention_summary: i64,
+    ) -> Result<(u64, u64), sqlx::Error> {
+        let retention_full = retention_full.max(1);
+        let retention_summary = retention_summary.max(0);
+        let retention_total = retention_full.saturating_add(retention_summary);
+
+        let mut tx = self.pool.begin().await?;
+        let counts = Self::prune_snapshots_tx(
+            &mut tx,
+            project_id,
+            target,
+            source,
+            retention_full,
+            retention_total,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(counts)
+    }
+
+    /// Prune old snapshots based on global retention limits.
     ///
     /// Retention applies per `(project, target, source)` series so coverage from
     /// different tools (e.g. the native agent vs. Kover) keeps independent
@@ -2112,22 +2174,54 @@ impl Database {
         target: &str,
         source: &str,
     ) -> Result<(), sqlx::Error> {
-        let settings = self.get_global_settings().await.unwrap_or_default();
-        let retention_full = settings.retention_full.max(1);
-        let retention_summary = settings.retention_summary.max(0);
-        let retention_total = retention_full.saturating_add(retention_summary);
-
-        let mut tx = self.pool.begin().await?;
-        Self::prune_snapshots_tx(
-            &mut tx,
+        let settings = self.get_global_settings().await?;
+        self.prune_snapshots_with_limits(
             project_id,
             target,
             source,
-            retention_full,
-            retention_total,
+            settings.retention_full,
+            settings.retention_summary,
         )
         .await?;
-        tx.commit().await
+        Ok(())
+    }
+
+    /// List every distinct `(project_id, target, source)` series across all
+    /// projects using the covering index `idx_snapshots_series`.
+    pub async fn list_all_snapshot_series(
+        &self,
+    ) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT DISTINCT project_id, target, source
+             FROM coverage_snapshots
+             ORDER BY project_id, target, source",
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Enforce current global retention settings across every `(project, target, source)`
+    /// series (including inactive series that no longer receive uploads).
+    /// Returns total `(stripped_files_json, deleted_snapshots)`.
+    pub async fn prune_all_snapshots(&self) -> Result<(u64, u64), sqlx::Error> {
+        let settings = self.get_global_settings().await?;
+        let series = self.list_all_snapshot_series().await?;
+        let mut total_stripped = 0u64;
+        let mut total_deleted = 0u64;
+        for (project_id, target, source) in series {
+            let (stripped, deleted) = self
+                .prune_snapshots_with_limits(
+                    &project_id,
+                    &target,
+                    &source,
+                    settings.retention_full,
+                    settings.retention_summary,
+                )
+                .await?;
+            total_stripped += stripped;
+            total_deleted += deleted;
+        }
+        Ok((total_stripped, total_deleted))
     }
 
     /// Get system health stats: project count, snapshot count, DB size, last ingest time.
@@ -2555,14 +2649,15 @@ impl Database {
     /// query, ordered by `(project_id, target, source, created_at DESC)`.
     ///
     /// Uses a covering-index `rowid` CTE over `idx_snapshots_series` with
-    /// `CROSS JOIN` so SQLite drives from the filtered `ranked` CTE and only
-    /// touches table B-tree pages for the winning `rn <= per_series_limit` rows.
+    /// `CROSS JOIN` so SQLite drives from the filtered `ranked` CTE (already in
+    /// index order) without a temp B-tree sort, and only touches table B-tree
+    /// pages for the winning `rn <= per_series_limit` rows.
     pub async fn get_recent_snapshot_summaries_by_project_series(
         &self,
         per_series_limit: i64,
     ) -> Result<Vec<SnapshotSummary>, sqlx::Error> {
         let limit = per_series_limit.max(1);
-        sqlx::query_as!(
+        let mut rows = sqlx::query_as!(
             SnapshotSummary,
             r#"WITH ranked AS (
                    SELECT rowid AS rid,
@@ -2588,12 +2683,23 @@ impl Database {
                       s.created_at as "created_at!: DateTime<Utc>"
                FROM ranked
                CROSS JOIN coverage_snapshots s ON s.rowid = ranked.rid
-               WHERE ranked.rn <= ?
-               ORDER BY s.project_id, s.target, s.source, s.created_at DESC"#,
+               WHERE ranked.rn <= ?"#,
             limit
         )
         .fetch_all(&self.pool)
-        .await
+        .await?;
+
+        // Guarantee the documented order independent of SQLite's planner
+        // (driftsort runs in O(N) on the already-ordered covering-index stream).
+        rows.sort_by(|a, b| {
+            a.project_id
+                .cmp(&b.project_id)
+                .then_with(|| a.target.cmp(&b.target))
+                .then_with(|| a.source.cmp(&b.source))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+
+        Ok(rows)
     }
 
     // -- Webhooks --
@@ -2767,7 +2873,11 @@ impl Database {
         )> = sqlx::query_as(
             "SELECT id, project_id, name, url, format, secret, events, enabled, created_at
              FROM webhooks
-             WHERE enabled = 1 AND (project_id IS NULL OR project_id = ?)
+             WHERE enabled = 1 AND project_id IS NULL
+             UNION ALL
+             SELECT id, project_id, name, url, format, secret, events, enabled, created_at
+             FROM webhooks
+             WHERE enabled = 1 AND project_id = ?
              ORDER BY created_at ASC",
         )
         .bind(project_id)
@@ -2868,7 +2978,8 @@ impl Database {
     }
 
     /// Reclaim freed pages, refresh SQLite query planner statistics, and
-    /// checkpoint the WAL without blocking readers.
+    /// checkpoint the WAL without blocking concurrent readers or writers
+    /// (`journal_size_limit` bounds retained WAL size on file-backed DBs).
     pub async fn reclaim_space(&self) -> Result<(), sqlx::Error> {
         sqlx::query("PRAGMA incremental_vacuum(2000)")
             .execute(&self.pool)
@@ -2880,9 +2991,13 @@ impl Database {
         Ok(())
     }
 
-    /// Gracefully close the SQLite connection pool so WAL frames checkpoint cleanly.
+    /// Gracefully close the SQLite connection pool so WAL frames checkpoint
+    /// and truncate cleanly once traffic and maintenance have stopped.
     pub async fn close(&self) {
         let _ = sqlx::query("PRAGMA optimize").execute(&self.pool).await;
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.pool)
+            .await;
         self.pool.close().await;
     }
 }
@@ -3066,12 +3181,27 @@ mod tests {
         )
         .await;
         assert!(
-            series_branch.contains("idx_snapshots_series_branch"),
-            "series+branch query should use idx_snapshots_series_branch, got: {series_branch}"
+            series_branch.contains("idx_snapshots_branch_series"),
+            "series+branch query should use idx_snapshots_branch_series, got: {series_branch}"
         );
         assert!(
             !series_branch.contains("TEMP B-TREE"),
             "series+branch must avoid temp B-tree sort: {series_branch}"
+        );
+
+        let branch_series_distinct = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT DISTINCT target, source FROM coverage_snapshots \
+             WHERE project_id = 'p1' AND branch = 'main' ORDER BY target, source",
+        )
+        .await;
+        assert!(
+            branch_series_distinct.contains("COVERING INDEX idx_snapshots_branch_series"),
+            "branch series distinct should use covering idx_snapshots_branch_series, got: {branch_series_distinct}"
+        );
+        assert!(
+            !branch_series_distinct.contains("TEMP B-TREE"),
+            "branch series distinct must avoid temp B-tree sort: {branch_series_distinct}"
         );
 
         let source_prune = explain(
@@ -3082,7 +3212,18 @@ mod tests {
         .await;
         assert!(
             source_prune.contains("idx_source_cache_prune"),
-            "source cache prune should use idx_source_cache_prune, got: {source_prune}"
+            "floating source cache prune should use idx_source_cache_prune, got: {source_prune}"
+        );
+
+        let source_pinned_prune = explain(
+            "EXPLAIN QUERY PLAN \
+             DELETE FROM source_cache \
+             WHERE commit_ref != '' AND fetched_at < datetime('now', '-30 days')",
+        )
+        .await;
+        assert!(
+            source_pinned_prune.contains("idx_source_cache_pinned"),
+            "pinned source cache prune should use partial idx_source_cache_pinned, got: {source_pinned_prune}"
         );
 
         let pr_patch_prune = explain(
@@ -3094,6 +3235,70 @@ mod tests {
         assert!(
             pr_patch_prune.contains("idx_pr_patch_updated"),
             "pr_patch_coverage prune should use idx_pr_patch_updated, got: {pr_patch_prune}"
+        );
+
+        let pr_patch_lookup = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT project_id FROM pr_patch_coverage \
+             WHERE project_id = 'p1' AND pr_number = 42 ORDER BY updated_at DESC LIMIT 10",
+        )
+        .await;
+        assert!(
+            pr_patch_lookup.contains("idx_pr_patch_project_pr_updated"),
+            "pr_patch lookup should use idx_pr_patch_project_pr_updated, got: {pr_patch_lookup}"
+        );
+        assert!(
+            !pr_patch_lookup.contains("TEMP B-TREE"),
+            "pr_patch lookup must avoid temp B-tree sort: {pr_patch_lookup}"
+        );
+
+        let active_webhooks = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT id, created_at FROM webhooks WHERE enabled = 1 AND project_id IS NULL \
+             UNION ALL \
+             SELECT id, created_at FROM webhooks WHERE enabled = 1 AND project_id = 'p1' \
+             ORDER BY created_at ASC",
+        )
+        .await;
+        assert!(
+            active_webhooks.contains("idx_webhooks_active"),
+            "active webhooks UNION ALL should use idx_webhooks_active, got: {active_webhooks}"
+        );
+        assert!(
+            !active_webhooks.contains("TEMP B-TREE"),
+            "active webhooks UNION ALL must avoid temp B-tree sort: {active_webhooks}"
+        );
+
+        let webhooks_by_project = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT id FROM webhooks WHERE project_id = 'p1' ORDER BY created_at DESC",
+        )
+        .await;
+        assert!(
+            webhooks_by_project.contains("idx_webhooks_project_created"),
+            "project webhooks should use idx_webhooks_project_created, got: {webhooks_by_project}"
+        );
+        assert!(
+            !webhooks_by_project.contains("TEMP B-TREE"),
+            "project webhooks must avoid temp B-tree sort: {webhooks_by_project}"
+        );
+
+        let prune_rowid = explain(
+            "EXPLAIN QUERY PLAN \
+             DELETE FROM coverage_snapshots WHERE rowid IN ( \
+               SELECT rowid FROM coverage_snapshots \
+               WHERE project_id = 'p1' AND target = 'JVM_UNIT' AND source = 'kover' \
+               ORDER BY created_at DESC LIMIT -1 OFFSET 30 \
+             )",
+        )
+        .await;
+        assert!(
+            prune_rowid.contains("COVERING INDEX idx_snapshots_series"),
+            "prune subquery should scan covering idx_snapshots_series, got: {prune_rowid}"
+        );
+        assert!(
+            prune_rowid.contains("INTEGER PRIMARY KEY (rowid=?)"),
+            "prune delete should seek by rowid directly, got: {prune_rowid}"
         );
 
         let api_keys_by_project = explain(
@@ -3146,8 +3351,7 @@ mod tests {
              ) \
              SELECT s.id FROM ranked \
              CROSS JOIN coverage_snapshots s ON s.rowid = ranked.rid \
-             WHERE ranked.rn <= 10 \
-             ORDER BY s.project_id, s.target, s.source, s.created_at DESC",
+             WHERE ranked.rn <= 10",
         )
         .await;
         assert!(
@@ -3158,5 +3362,30 @@ mod tests {
             window_cte.contains("INTEGER PRIMARY KEY (rowid=?)"),
             "window CTE join should seek coverage_snapshots by rowid, got: {window_cte}"
         );
+        assert!(
+            !window_cte.contains("TEMP B-TREE"),
+            "window CTE must avoid outer temp B-tree sort: {window_cte}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_backed_db_configures_journal_size_limit() {
+        use sqlx::Row;
+
+        let dir = std::env::temp_dir().join(format!("omnivore-jsl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("jsl.db");
+        let db_url = format!("sqlite:{}?mode=rwc", db_path.display());
+
+        let db = Database::new(&db_url).await.unwrap();
+        let limit: i64 = sqlx::query("PRAGMA journal_size_limit")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(limit, 67_108_864);
+        db.close().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

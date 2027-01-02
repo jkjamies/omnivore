@@ -160,22 +160,23 @@ jobs:
           TARGET: ${{ matrix.target }}
           TAG: ${{ github.ref_name }}
         run: |
+          STAGE="omnivore-${TAG}-${TARGET}"
+          mkdir -p "$STAGE"
           docker run --rm \
-            -v "$PWD:/src" \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/$STAGE:/out" \
             -w /src/dashboard \
+            -e CARGO_TARGET_DIR=/tmp/target \
             "${{ matrix.container_image }}" \
             bash -euo pipefail -c '
               apt-get update && apt-get install -y --no-install-recommends sqlite3
-              sqlite3 ci.db < crates/omnivore-core/schema.sql
-              DATABASE_URL="sqlite:ci.db?mode=rwc" cargo build --release --locked
-              rm -f ci.db ci.db-wal ci.db-shm
+              sqlite3 /tmp/ci.db < crates/omnivore-core/schema.sql
+              DATABASE_URL="sqlite:/tmp/ci.db?mode=rwc" cargo build --release --locked
+              cp /tmp/target/release/omnivore-dashboard /out/omnivore-dashboard
             '
-          STAGE="omnivore-${TAG}-${TARGET}"
-          mkdir -p "$STAGE"
-          cp dashboard/target/release/omnivore-dashboard "$STAGE/"
           cp -r dashboard/crates/omnivore-server/static "$STAGE/"
           cp LICENSE NOTICE "$STAGE/"
-          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          tar --owner=0 --group=0 -czf "${STAGE}.tar.gz" "$STAGE"
 
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.container_image == ''
@@ -235,7 +236,12 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          RELEASE_FLAGS=()
+          if [[ "$TAG" == *-* ]]; then
+            RELEASE_FLAGS+=(--prerelease)
+          fi
           gh release create "$TAG" dist/* \
+            "${RELEASE_FLAGS[@]}" \
             --repo "$REPO" \
             --title "Omnivore $TAG" \
             --generate-notes

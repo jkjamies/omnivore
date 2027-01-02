@@ -69,8 +69,8 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_series
 CREATE INDEX IF NOT EXISTS idx_snapshots_project_branch
     ON coverage_snapshots(project_id, branch, created_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_snapshots_series_branch
-    ON coverage_snapshots(project_id, target, source, branch, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_snapshots_branch_series
+    ON coverage_snapshots(project_id, branch, target, source, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS source_cache (
     repo TEXT NOT NULL,
@@ -83,6 +83,12 @@ CREATE TABLE IF NOT EXISTS source_cache (
 
 CREATE INDEX IF NOT EXISTS idx_source_cache_prune
     ON source_cache(commit_ref, fetched_at);
+
+-- Partial index for pruning pinned source blobs (`commit_ref != '' AND fetched_at < ?`),
+-- which cannot use a range scan on `idx_source_cache_prune(commit_ref, fetched_at)`.
+CREATE INDEX IF NOT EXISTS idx_source_cache_pinned
+    ON source_cache(fetched_at)
+    WHERE commit_ref != '';
 
 CREATE TABLE IF NOT EXISTS settings (
     id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -166,6 +172,9 @@ CREATE INDEX IF NOT EXISTS idx_pr_patch_project_updated
 CREATE INDEX IF NOT EXISTS idx_pr_patch_updated
     ON pr_patch_coverage(updated_at);
 
+CREATE INDEX IF NOT EXISTS idx_pr_patch_project_pr_updated
+    ON pr_patch_coverage(project_id, pr_number, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS webhooks (
     id TEXT PRIMARY KEY,
     project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
@@ -178,8 +187,8 @@ CREATE TABLE IF NOT EXISTS webhooks (
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_webhooks_project
-    ON webhooks(project_id);
+CREATE INDEX IF NOT EXISTS idx_webhooks_project_created
+    ON webhooks(project_id, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_webhooks_active
     ON webhooks(project_id, created_at ASC)

@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Database
     let db_url =
-        std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:omnivore.db?mode=rwc".to_string());
+        env_non_empty("DATABASE_URL").unwrap_or_else(|| "sqlite:omnivore.db?mode=rwc".to_string());
     let db = Database::new(&db_url).await?;
     tracing::info!("Database initialized at {db_url}");
 
@@ -44,38 +44,58 @@ async fn main() -> anyhow::Result<()> {
     // to open and neither is visible from the UI.
     log_security_posture(&db).await;
 
+    // Bind the listening socket before spawning background tasks so a bad
+    // BIND_ADDR or in-use port fails cleanly with an explicit error context.
+    let addr = env_non_empty("BIND_ADDR").unwrap_or_else(|| "0.0.0.0:3000".to_string());
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            db.close().await;
+            return Err(anyhow::Error::new(e).context(format!("Failed to bind to {addr}")));
+        }
+    };
+
     // Background housekeeping: expired sessions, permission cache, stale
-    // source blobs. Without it these tables only ever grow.
+    // source blobs, and snapshot retention. Without it these tables only grow.
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let maintenance_handle = maintenance::spawn_with_shutdown(db.clone(), shutdown_rx);
+    let mut maintenance_handle = maintenance::spawn_with_shutdown(db.clone(), shutdown_rx);
 
     // Router
     let app = build_router(db.clone());
 
-    // Serve
-    let addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("Omnivore Dashboard listening on {addr}");
     // Connect info is what the ingest rate limiter uses to identify clients
     // when there is no reverse proxy in front supplying X-Forwarded-For.
-    axum::serve(
+    let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .await;
 
     tracing::info!("Shutting down gracefully, stopping background maintenance...");
     let _ = shutdown_tx.send(true);
-    match tokio::time::timeout(std::time::Duration::from_secs(5), maintenance_handle).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(5), &mut maintenance_handle).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::warn!(error = %e, "Maintenance task terminated with error"),
-        Err(_) => tracing::warn!("Timed out waiting for maintenance task to stop"),
+        Err(_) => {
+            tracing::warn!("Timed out waiting for maintenance task to stop; aborting");
+            maintenance_handle.abort();
+            let _ = maintenance_handle.await;
+        }
     }
 
     tracing::info!("Closing SQLite pool...");
     db.close().await;
+    serve_result?;
     Ok(())
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 async fn shutdown_signal() {
