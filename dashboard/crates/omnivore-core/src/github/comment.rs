@@ -1,5 +1,5 @@
 use super::diff::{PatchCoverage, format_line_ranges};
-use crate::model::coverage::{CoverageSnapshot, FileCoverage};
+use crate::model::coverage::{CoverageSnapshot, FileRateSummary};
 use crate::validation::{percent_encode_path_segment, sanitize_markdown_cell};
 
 /// Legacy fallback marker (retained for backwards compatibility).
@@ -216,15 +216,17 @@ pub fn generate_comment_full(
         md.push_str("\n</details>\n\n");
     }
 
-    // File breakdown (top changed files if baseline exists, otherwise top 10 lowest)
-    let current_files: Vec<FileCoverage> = current
+    // File breakdown (top changed files if baseline exists, otherwise top 10 lowest).
+    // Deserialize lightweight `FileRateSummary` rather than full `FileCoverage`
+    // so we never allocate per-line vectors or embedded source text here.
+    let current_files: Vec<FileRateSummary> = current
         .files_json
         .as_deref()
         .and_then(|json| serde_json::from_str(json).ok())
         .unwrap_or_default();
 
     if !current_files.is_empty() {
-        let baseline_files: Vec<FileCoverage> = baseline
+        let baseline_files: Vec<FileRateSummary> = baseline
             .and_then(|b| b.files_json.as_deref())
             .and_then(|json| serde_json::from_str(json).ok())
             .unwrap_or_default();
@@ -292,8 +294,8 @@ pub fn generate_comment_full(
 /// Shows files with largest negative deltas first, then new files, then lowest coverage.
 /// Caps at 15 files.
 fn build_file_table(
-    current: &[FileCoverage],
-    baseline: &[FileCoverage],
+    current: &[crate::model::coverage::FileRateSummary],
+    baseline: &[crate::model::coverage::FileRateSummary],
 ) -> Vec<(String, f64, Option<f64>)> {
     use std::collections::HashMap;
 

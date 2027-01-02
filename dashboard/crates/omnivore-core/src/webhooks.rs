@@ -476,25 +476,78 @@ async fn resolve_and_validate_host(host: &str, port: u16) -> Result<Vec<SocketAd
     Ok(addrs)
 }
 
-/// Shared HTTP client for webhook deliveries that do not need per-host DNS
-/// pinning (`allow_private` mode or literal IP targets), avoiding TLS/pool
-/// reconstruction on every delivery.
-static WEBHOOK_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-    reqwest::Client::builder()
-        .user_agent(concat!("omnivore-dashboard/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(5))
-        .build()
-        .expect("static webhook HTTP client builds")
-});
+/// Custom DNS resolver that validates every resolved IP against [`is_private_ip`]
+/// right at connect time inside Hyper, blocking DNS-rebinding TOCTOU while
+/// letting a single static `reqwest::Client` reuse TLS state and connection pools.
+struct SsrfValidatingResolver;
 
-/// Deliver a single webhook HTTP POST with a short timeout, no redirects, and
-/// DNS-pinned SSRF protection when `allow_private` is false.
+impl reqwest::dns::Resolve for SsrfValidatingResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = resolve_and_validate_host(&host, 0).await.map_err(
+                |msg| -> Box<dyn std::error::Error + Send + Sync> {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg).into()
+                },
+            )?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Shared HTTP client for public webhook deliveries: validates DNS at connect
+/// time via [`SsrfValidatingResolver`] while reusing TLS certs and pools.
+/// `.no_proxy()` ensures `HTTPS_PROXY`/`HTTP_PROXY` env vars cannot route
+/// public webhooks around the connect-time SSRF resolver.
+static WEBHOOK_HTTP_CLIENT_PUBLIC: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("omnivore-dashboard/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(5))
+            .dns_resolver(Arc::new(SsrfValidatingResolver))
+            .build()
+            .expect("static public webhook HTTP client builds")
+    });
+
+/// Shared HTTP client for `allow_private` webhook deliveries (local/internal targets).
+static WEBHOOK_HTTP_CLIENT_PRIVATE: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("omnivore-dashboard/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("static private webhook HTTP client builds")
+    });
+
+/// Maximum time an interactive manual webhook test waits for a concurrency permit.
+const WEBHOOK_TEST_PERMIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time a queued background webhook delivery waits for a concurrency
+/// permit (large enough to span multiple 5s waves when up to 40 webhooks fire).
+const WEBHOOK_DISPATCH_PERMIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Deliver a single webhook HTTP POST with a short timeout, no redirects,
+/// bounded process-wide concurrency, and connect-time SSRF DNS validation when
+/// `allow_private` is false.
 pub async fn send_webhook(
     webhook: &Webhook,
     event: &CoverageAlertEvent,
     allow_private: bool,
+) -> Result<u16, String> {
+    send_webhook_with_timeout(webhook, event, allow_private, WEBHOOK_TEST_PERMIT_TIMEOUT).await
+}
+
+async fn send_webhook_with_timeout(
+    webhook: &Webhook,
+    event: &CoverageAlertEvent,
+    allow_private: bool,
+    permit_timeout: Duration,
 ) -> Result<u16, String> {
     // Fail closed if a signing secret is configured but unreadable (e.g., rotated/missing OMNIVORE_SECRET_KEY).
     if webhook.has_secret && webhook.secret.is_none() {
@@ -503,39 +556,19 @@ pub async fn send_webhook(
         );
     }
 
+    // Validates scheme, host, trailing-dot hostnames, and private/loopback IP literals.
     let url = validate_webhook_url(&webhook.url, allow_private)?;
-    let parsed = reqwest::Url::parse(&url).map_err(|_| "Invalid webhook URL".to_string())?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "Webhook URL missing host".to_string())?;
-    let port = parsed.port_or_known_default().unwrap_or(443);
 
-    let pinned_client: Option<reqwest::Client> = if !allow_private {
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = bare.parse::<IpAddr>() {
-            if is_private_ip(ip) {
-                return Err(
-                    "Webhook URL cannot target a private or loopback IP address".to_string()
-                );
-            }
-            None
-        } else {
-            let pinned = resolve_and_validate_host(host, port).await?;
-            let client = reqwest::Client::builder()
-                .user_agent(concat!("omnivore-dashboard/", env!("CARGO_PKG_VERSION")))
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(4))
-                .timeout(Duration::from_secs(5))
-                .resolve_to_addrs(host, &pinned)
-                .build()
-                .map_err(|e| format!("Failed to build webhook HTTP client: {e}"))?;
-            Some(client)
-        }
+    let _permit = tokio::time::timeout(permit_timeout, WEBHOOK_CONCURRENCY.acquire())
+        .await
+        .map_err(|_| "Webhook delivery queue is saturated; try again later".to_string())?
+        .map_err(|_| "Webhook concurrency limiter closed".to_string())?;
+
+    let client = if allow_private {
+        &*WEBHOOK_HTTP_CLIENT_PRIVATE
     } else {
-        None
+        &*WEBHOOK_HTTP_CLIENT_PUBLIC
     };
-
-    let client = pinned_client.as_ref().unwrap_or(&WEBHOOK_HTTP_CLIENT);
 
     let payload = format_payload(webhook.parsed_format(), event);
     let body = serde_json::to_vec(&payload).map_err(|e| format!("Serialization error: {e}"))?;
@@ -566,7 +599,8 @@ pub async fn send_webhook(
     }
 }
 
-/// Process-wide cap on concurrent outbound webhook deliveries across all ingests.
+/// Process-wide cap on concurrent outbound webhook deliveries across all ingests
+/// and manual test deliveries.
 static WEBHOOK_CONCURRENCY: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(16)));
 
@@ -604,7 +638,7 @@ pub fn spawn_bounded_dispatch(
 }
 
 /// Find matching global + project-scoped webhooks and deliver all matching
-/// events concurrently under the process-wide concurrency cap.
+/// events concurrently under the process-wide concurrency cap in [`send_webhook`].
 pub async fn dispatch_for_events(db: &Database, project_id: &str, events: &[CoverageAlertEvent]) {
     if events.is_empty() {
         return;
@@ -620,7 +654,6 @@ pub async fn dispatch_for_events(db: &Database, project_id: &str, events: &[Cove
     };
 
     let allow_private = allow_private_webhooks();
-    let sem = WEBHOOK_CONCURRENCY.clone();
     let mut set = tokio::task::JoinSet::new();
 
     for webhook in webhooks {
@@ -628,12 +661,15 @@ pub async fn dispatch_for_events(db: &Database, project_id: &str, events: &[Cove
             continue;
         };
         let ev = matched_event.clone();
-        let permit_sem = sem.clone();
         set.spawn(async move {
-            let Ok(_permit) = permit_sem.acquire().await else {
-                return;
-            };
-            if let Err(e) = send_webhook(&webhook, &ev, allow_private).await {
+            if let Err(e) = send_webhook_with_timeout(
+                &webhook,
+                &ev,
+                allow_private,
+                WEBHOOK_DISPATCH_PERMIT_TIMEOUT,
+            )
+            .await
+            {
                 tracing::warn!(
                     webhook_id = %webhook.id,
                     webhook_name = %webhook.name,
@@ -819,5 +855,21 @@ mod tests {
         );
         assert!(normalize_events(" , ").is_err());
         assert!(normalize_events("gate_failed,bogus").is_err());
+    }
+
+    #[tokio::test]
+    async fn ssrf_validating_resolver_rejects_localhost_at_connect_time() {
+        use reqwest::dns::Resolve;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let err = SsrfValidatingResolver
+            .resolve(name)
+            .await
+            .err()
+            .expect("localhost must be rejected by connect-time SSRF resolver");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("private/reserved IP"),
+            "expected SSRF private-IP error, got: {msg}"
+        );
     }
 }

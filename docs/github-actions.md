@@ -33,34 +33,59 @@ jobs:
       - name: Run tests and generate Kover XML
         run: ./gradlew koverXmlReport
 
-      # Upload on main branch pushes
+      # Upload on main branch pushes (hardened raw curl example)
       - name: Upload coverage (main)
         if: github.ref == 'refs/heads/main'
         env:
           DASHBOARD_URL: ${{ vars.OMNIVORE_DASHBOARD_URL }}
+          OMNIVORE_API_KEY: ${{ secrets.OMNIVORE_API_KEY }}
+          PROJECT_ID: ${{ github.event.repository.name }}
+          COMMIT_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
         run: |
-          # Refuse to transmit API keys over plaintext HTTP.
+          # Reject newlines and normalize server URL; refuse to send API keys over plaintext HTTP.
+          if [[ "$DASHBOARD_URL" == *$'\n'* || "$DASHBOARD_URL" == *$'\r'* ]]; then
+            echo "::error::OMNIVORE_DASHBOARD_URL contains illegal newline characters"; exit 1
+          fi
+          DASHBOARD_URL="${DASHBOARD_URL#"${DASHBOARD_URL%%[![:blank:]]*}"}"
+          DASHBOARD_URL="${DASHBOARD_URL%"${DASHBOARD_URL##*[![:blank:]]}"}"
+          DASHBOARD_URL="${DASHBOARD_URL%%[?#]*}"
+          while [[ "$DASHBOARD_URL" == */ ]]; do DASHBOARD_URL="${DASHBOARD_URL%/}"; done
           case "$DASHBOARD_URL" in
             https://*) ;;
             *) echo "::error::OMNIVORE_DASHBOARD_URL must use https://"; exit 1 ;;
           esac
-          curl -sS --fail-with-body --max-redirs 0 -X POST \
-            "${DASHBOARD_URL%/}/api/v1/ingest/coverage?format=kover&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}" \
-            -H "Content-Type: application/xml" \
-            -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
-            --data-binary @build/reports/kover/report.xml
+          uri() { printf '%s' "$1" | jq -sRr @uri; }
+          CURL_CFG=$(mktemp)
+          chmod 600 "$CURL_CFG"
+          trap 'rm -f "$CURL_CFG"' EXIT
+          if [ -n "${OMNIVORE_API_KEY:-}" ]; then
+            if [[ "$OMNIVORE_API_KEY" == *$'\n'* || "$OMNIVORE_API_KEY" == *$'\r'* ]]; then
+              echo "::error::OMNIVORE_API_KEY contains illegal newline characters"; exit 1
+            fi
+            ESCAPED_KEY="${OMNIVORE_API_KEY//\\/\\\\}"
+            ESCAPED_KEY="${ESCAPED_KEY//\"/\\\"}"
+            printf 'header = "X-API-Key: %s"\n' "$ESCAPED_KEY" > "$CURL_CFG"
+          fi
+          URL="${DASHBOARD_URL}/api/v1/ingest/coverage?format=kover&project_id=$(uri "$PROJECT_ID")&project_name=$(uri "$PROJECT_ID")&commit_sha=$(uri "$COMMIT_SHA")&branch=$(uri "$BRANCH")"
+          curl -sS -g --fail-with-body --max-redirs 0 --proto '=https' --config "$CURL_CFG" \
+            -X POST -H "Content-Type: application/xml" \
+            --data-binary @build/reports/kover/report.xml \
+            -- "$URL"
 
-      # Upload on PRs with comment
+      # Upload on PRs with comment (recommended: use the composite action)
       - name: Upload coverage (PR)
         if: github.event_name == 'pull_request'
-        run: |
+        uses: jkjamies/omnivore/.github/actions/upload-coverage@main
+        with:
           # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-          curl -sS --fail-with-body --max-redirs 0 -X POST \
-            "https://omnivore.example.com/api/v1/ingest/coverage?format=kover&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha }}&branch=${{ github.head_ref }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}&base_branch=main" \
-            -H "Content-Type: application/xml" \
-            -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
-            -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
-            --data-binary @build/reports/kover/report.xml
+          server: https://omnivore.example.com
+          project_id: ${{ github.event.repository.name }}
+          format: kover
+          api_key: ${{ secrets.OMNIVORE_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          fail_on_gate: true
+          files: build/reports/kover/report.xml
 
       # Save report as artifact
       - name: Upload artifact
@@ -89,7 +114,7 @@ You can use the included composite action (`.github/actions/upload-coverage`) to
       app/build/reports/coverage/androidTest/debug/connected/report.xml:ANDROID_INSTRUMENTED
 ```
 
-Optional inputs: `project_name`, `format` (auto-detected if omitted), `api_key`, `github_token`, `base_branch` (default `main`), and `fail_on_gate` (default `false`). The action automatically detects `commit_sha`, `branch`, `github_repo`, and `pr_number` from GitHub Actions context, enforces HTTPS off-loopback whenever `api_key` or `github_token` is supplied (using `--max-redirs 0` and mode-600 `curl --config` files so secrets never appear in `ps`), and surfaces server `warnings` as GitHub `::warning::` annotations.
+Optional inputs: `project_name`, `format` (auto-detected if omitted), `api_key`, `github_token`, `base_branch` (defaults to the PR base branch or `main`), and `fail_on_gate` (default `false`). The action automatically detects `commit_sha`, `branch`, `github_repo`, `pr_number`, and `base_branch` from GitHub Actions context, enforces HTTPS off-loopback whenever `api_key` or `github_token` is supplied (using `--max-redirs 0` and mode-600 `curl --config` files so secrets never appear in `ps`), validates that 2xx responses are Omnivore JSON objects (so SSO/HTML 200 pages fail closed), and surfaces server `warnings` as GitHub `::warning::` annotations.
 
 For non-GitHub CI providers (GitLab CI, Buildkite, CircleCI, Jenkins), use the built-in `omnivore-dashboard upload` CLI subcommand from the release binary or Docker image (`omnivore-dashboard upload --help`).
 
@@ -145,6 +170,8 @@ permissions:
 
 ## Other Languages
 
+All examples below use the composite action so untrusted branch/repo names are URL-encoded safely and secrets never appear in process arguments.
+
 ### Android (JaCoCo XML)
 
 ```yaml
@@ -152,13 +179,15 @@ permissions:
   run: ./gradlew :app:createDebugUnitTestCoverageReport
 
 - name: Upload coverage
-  run: |
+  uses: jkjamies/omnivore/.github/actions/upload-coverage@main
+  with:
     # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-    curl -sS --fail-with-body --max-redirs 0 -X POST \
-      "https://omnivore.example.com/api/v1/ingest/coverage?format=jacoco&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha || github.sha }}&branch=${{ github.head_ref || github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
-      -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
-      -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
-      --data-binary @app/build/reports/coverage/test/debug/report.xml
+    server: https://omnivore.example.com
+    project_id: ${{ github.event.repository.name }}
+    format: jacoco
+    api_key: ${{ secrets.OMNIVORE_API_KEY }}
+    github_token: ${{ secrets.GITHUB_TOKEN }}
+    files: app/build/reports/coverage/test/debug/report.xml:JVM_UNIT
 ```
 
 ### Go
@@ -168,13 +197,14 @@ permissions:
   run: go test -coverprofile=coverage.out ./...
 
 - name: Upload coverage
-  run: |
-    # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-    curl -sS --fail-with-body --max-redirs 0 -X POST \
-      "https://omnivore.example.com/api/v1/ingest/coverage?format=go&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha || github.sha }}&branch=${{ github.head_ref || github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
-      -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
-      -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
-      --data-binary @coverage.out
+  uses: jkjamies/omnivore/.github/actions/upload-coverage@main
+  with:
+    server: https://omnivore.example.com
+    project_id: ${{ github.event.repository.name }}
+    format: go
+    api_key: ${{ secrets.OMNIVORE_API_KEY }}
+    github_token: ${{ secrets.GITHUB_TOKEN }}
+    files: coverage.out
 ```
 
 ### Rust
@@ -187,14 +217,14 @@ permissions:
   run: cargo llvm-cov --json --output-path=llvm-cov.json
 
 - name: Upload coverage
-  run: |
-    # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-    curl -sS --fail-with-body --max-redirs 0 -X POST \
-      "https://omnivore.example.com/api/v1/ingest/coverage?format=llvm-cov&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha || github.sha }}&branch=${{ github.head_ref || github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
-      -H "Content-Type: application/json" \
-      -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
-      -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
-      --data-binary @llvm-cov.json
+  uses: jkjamies/omnivore/.github/actions/upload-coverage@main
+  with:
+    server: https://omnivore.example.com
+    project_id: ${{ github.event.repository.name }}
+    format: llvm-cov
+    api_key: ${{ secrets.OMNIVORE_API_KEY }}
+    github_token: ${{ secrets.GITHUB_TOKEN }}
+    files: llvm-cov.json
 ```
 
 ### Python
@@ -206,14 +236,14 @@ permissions:
     python3 -m coverage json
 
 - name: Upload coverage
-  run: |
-    # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-    curl -sS --fail-with-body --max-redirs 0 -X POST \
-      "https://omnivore.example.com/api/v1/ingest/coverage?format=python&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha || github.sha }}&branch=${{ github.head_ref || github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
-      -H "Content-Type: application/json" \
-      -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
-      -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
-      --data-binary @coverage.json
+  uses: jkjamies/omnivore/.github/actions/upload-coverage@main
+  with:
+    server: https://omnivore.example.com
+    project_id: ${{ github.event.repository.name }}
+    format: python
+    api_key: ${{ secrets.OMNIVORE_API_KEY }}
+    github_token: ${{ secrets.GITHUB_TOKEN }}
+    files: coverage.json
 ```
 
 ## PR Comment & Commit Status Checks

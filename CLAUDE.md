@@ -124,6 +124,6 @@ curl -X POST "http://localhost:3000/api/v1/ingest/coverage?format=python&project
 ## Security Invariants
 
 See [SECURITY.md](SECURITY.md) and [dashboard/README.md](dashboard/README.md#security-model) for the full security model. Key invariants:
-- **Both access controls default to open.** GitHub OAuth gates reading (and `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` closes anonymous reads + `/mcp`), API keys gate writing and `/mcp`, and they are independent. The server logs its effective posture at startup.
+- **Zero-config local start, fail-closed once enabled.** On a plain local install (no OAuth, no API keys, `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=false`), both axes start open. Enabling GitHub OAuth or `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` immediately fails closed (`401`) on write APIs even with zero keys; setting `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` without OAuth fails closed (`503`/`401`); `OMNIVORE_GITHUB_ORG` and `OMNIVORE_ALLOWED_USERS` restrict interactive OAuth viewers. The server logs its effective posture at startup.
 - **Line numbers are bounded at ingest** (`MAX_LINE_NUMBER = 2_000_000`) inside `CoverageSnapshot::from_report`.
 - **Outbound webhooks enforce a DNS-pinned SSRF guard** blocking loopback, private, link-local, CGNAT, and IPv4-mapped IPv6 addresses unless `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS=true`.

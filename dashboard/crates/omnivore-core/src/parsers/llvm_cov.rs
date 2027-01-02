@@ -2,7 +2,7 @@ use crate::model::coverage::{
     CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, MAX_LINE_NUMBER, OmnivoreReport,
     ProjectInfo, source, target,
 };
-use crate::parsers::{IngestMeta, MAX_TOTAL_LINES, ParseError, safe_ratio};
+use crate::parsers::{IngestMeta, MAX_TOTAL_LINES, ParseError, normalize_report_path, safe_ratio};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use std::collections::BTreeMap;
@@ -159,6 +159,7 @@ pub fn parse(
     json: &str,
     meta: &LlvmCovMeta,
 ) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
+    let json = json.trim_start_matches('\u{feff}');
     let export: LlvmCovExport = serde_json::from_str(json)?;
 
     if export.data.is_empty() {
@@ -172,7 +173,8 @@ pub fn parse(
     }
 
     let mut by_path: BTreeMap<String, FileAccum> = BTreeMap::new();
-    let mut has_totals = false;
+    let mut has_line_totals = false;
+    let mut has_branch_totals = false;
     let mut totals_lines_covered: i64 = 0;
     let mut totals_lines_total: i64 = 0;
     let mut totals_branches_covered: i64 = 0;
@@ -183,13 +185,14 @@ pub fn parse(
         if export.data.len() == 1
             && let Some(totals) = &data.totals
         {
-            has_totals = true;
             if let Some(l) = &totals.lines {
+                has_line_totals = true;
                 let lt = l.count.max(0);
                 totals_lines_total = totals_lines_total.saturating_add(lt);
                 totals_lines_covered = totals_lines_covered.saturating_add(l.covered.clamp(0, lt));
             }
             if let Some(b) = &totals.branches {
+                has_branch_totals = true;
                 let bt = b.count.max(0);
                 totals_branches_total = totals_branches_total.saturating_add(bt);
                 totals_branches_covered =
@@ -198,18 +201,20 @@ pub fn parse(
         }
 
         for file in &data.files {
+            let norm_path = normalize_report_path(&file.filename);
+            if norm_path.is_empty() {
+                continue;
+            }
             let line_map = segments_to_line_map(&file.segments, &mut total_expanded)?;
             if line_map.is_empty() {
                 continue;
             }
             let file_branches = file.summary.as_ref().and_then(|s| s.branches.as_ref());
-            let entry = by_path
-                .entry(file.filename.clone())
-                .or_insert_with(|| FileAccum {
-                    lines: BTreeMap::new(),
-                    branches_covered: 0,
-                    branches_total: 0,
-                });
+            let entry = by_path.entry(norm_path).or_insert_with(|| FileAccum {
+                lines: BTreeMap::new(),
+                branches_covered: 0,
+                branches_total: 0,
+            });
             for (ln, count) in line_map {
                 let slot = entry.lines.entry(ln).or_insert(0);
                 *slot = (*slot).max(count);
@@ -252,36 +257,36 @@ pub fn parse(
         return Err(ParseError::LlvmCov("No files with coverage data".into()));
     }
 
-    // Use export-level totals when a single data entry provides them; when
-    // multiple data entries were merged (overlapping files), derive from the
-    // deduplicated file map so shared files are not double-counted.
-    let (lines_covered, lines_total, branches_covered, branches_total) =
-        if has_totals && export.data.len() == 1 {
-            (
-                totals_lines_covered,
-                totals_lines_total,
-                totals_branches_covered,
-                totals_branches_total,
-            )
-        } else {
-            let lc: i64 = files
-                .iter()
-                .map(|f| f.lines.iter().filter(|l| l.hit_count > 0).count() as i64)
-                .fold(0i64, i64::saturating_add);
-            let lt: i64 = files
-                .iter()
-                .map(|f| f.lines.len() as i64)
-                .fold(0i64, i64::saturating_add);
-            let bc: i64 = files
-                .iter()
-                .map(|f| f.branches_covered)
-                .fold(0i64, i64::saturating_add);
-            let bt: i64 = files
-                .iter()
-                .map(|f| f.branches_total)
-                .fold(0i64, i64::saturating_add);
-            (lc, lt, bc, bt)
-        };
+    // Use export-level totals independently per metric when a single data entry
+    // provides them (so partial `totals` without `lines` or `branches` never
+    // zeroes out real file-level counts); when multiple data entries were merged,
+    // derive from the deduplicated file map.
+    let (lines_covered, lines_total) = if has_line_totals && export.data.len() == 1 {
+        (totals_lines_covered, totals_lines_total)
+    } else {
+        let lc: i64 = files
+            .iter()
+            .map(|f| f.lines.iter().filter(|l| l.hit_count > 0).count() as i64)
+            .fold(0i64, i64::saturating_add);
+        let lt: i64 = files
+            .iter()
+            .map(|f| f.lines.len() as i64)
+            .fold(0i64, i64::saturating_add);
+        (lc, lt)
+    };
+    let (branches_covered, branches_total) = if has_branch_totals && export.data.len() == 1 {
+        (totals_branches_covered, totals_branches_total)
+    } else {
+        let bc: i64 = files
+            .iter()
+            .map(|f| f.branches_covered)
+            .fold(0i64, i64::saturating_add);
+        let bt: i64 = files
+            .iter()
+            .map(|f| f.branches_total)
+            .fold(0i64, i64::saturating_add);
+        (bc, bt)
+    };
 
     let line_rate = safe_ratio(lines_covered, lines_total);
     let branch_rate = safe_ratio(branches_covered, branches_total);

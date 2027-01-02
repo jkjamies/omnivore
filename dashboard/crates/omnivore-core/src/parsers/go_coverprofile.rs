@@ -44,26 +44,23 @@ pub fn parse(
             continue;
         };
         let raw_file_name = &line[..colon_idx];
-        if raw_file_name.is_empty() {
+        let file_name = crate::parsers::normalize_report_path(raw_file_name);
+        if file_name.is_empty() {
             continue;
         }
-        let file_name_cow: std::borrow::Cow<'_, str> = if raw_file_name.contains('\\') {
-            std::borrow::Cow::Owned(raw_file_name.replace('\\', "/"))
-        } else {
-            std::borrow::Cow::Borrowed(raw_file_name)
-        };
-        let file_name = file_name_cow.as_ref();
+        let file_name = file_name.as_str();
         let rest = &line[colon_idx + 1..];
 
         let mut parts = rest.split_whitespace();
-        let Some(range_part) = parts.next() else {
+        let (Some(range_part), Some(stmts_part), Some(count_part), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
-        let Some(last_part) = parts.last() else {
+        if stmts_part.parse::<u64>().is_err() {
             continue;
-        };
-
-        let count: i64 = match last_part.parse::<i64>() {
+        }
+        let count: i64 = match count_part.parse::<i64>() {
             Ok(c) => c.max(0),
             Err(_) => continue,
         };

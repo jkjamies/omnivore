@@ -47,7 +47,7 @@ License: **AGPL-3.0-only**
 |---|---|---|
 | axum | 0.8 | Web framework |
 | sqlx | 0.9 | Async SQLite (compile-time checked queries, tokio runtime) |
-| tokio | 1.x | Async runtime (full features) |
+| tokio | 1.x | Async runtime (`rt-multi-thread`, `macros`, `net`, `time`, `sync`, `signal`, `fs`, `io-util`) |
 | serde / serde_json | 1.x | JSON serialization |
 | quick-xml | 0.42 | JaCoCo / Kover / Cobertura XML parsing (no DTD/entity resolution) |
 | chrono | 0.4 | DateTime handling |
@@ -70,7 +70,7 @@ License: **AGPL-3.0-only**
 | PATCH | `/api/v1/projects/{project_id}` | Update project settings (body: `{github_repo?, source_root?}`) |
 | GET | `/api/v1/projects/{project_id}/hotspots.md` | Plain-Markdown uncovered hotspots report |
 | POST | `/api/v1/ingest/coverage` | Universal ingest — Kover, JaCoCo, Cobertura, llvm-cov, Go coverprofile, Python coverage.py, lcov, or Omnivore JSON (auto-detects or `?format=`; accepts `?target=` override) |
-| GET | `/api/v1/coverage/{project_id}/latest` | Latest snapshot for one `(target, source)` series (`?target=`, `?source=`) |
+| GET | `/api/v1/coverage/{project_id}/latest` | Latest snapshot for one `(target, source)` series (`?target=`, `?source=`; strips embedded `sourceContent`) |
 | GET | `/api/v1/coverage/{project_id}/trend?limit=30` | Coverage trend (`TrendPoint`s) for one series (`?target=`, `?source=`) |
 | GET | `/api/v1/coverage/{project_id}/series` | List the project's `(target, source)` series |
 | GET / POST | `/api/v1/webhooks` | List or create outbound webhooks (`DELETE /api/v1/webhooks/{id}`) |
@@ -92,7 +92,7 @@ When a PR diff is available, Omnivore intersects added/modified lines with snaps
 
 SQLite. Table creation lives in `crates/omnivore-core/schema.sql`; column-add migrations for existing deployments are guarded `ALTER TABLE`s in `run_migrations`.
 
-Connection pool: max 5, opened with `SqliteConnectOptions` setting `foreign_keys=ON`, `journal_mode=WAL`, `synchronous=NORMAL` and a 5s busy timeout. These are **per-connection** pragmas, so they are configured through connect options rather than executed as a one-off query.
+Connection pool: default max `8` for file-backed DBs (configurable `2`–`32` via `OMNIVORE_DB_MAX_CONNECTIONS`; `:memory:` always uses `1`), opened with `SqliteConnectOptions` setting `foreign_keys=ON`, `journal_mode=WAL`, `synchronous=NORMAL` and a 5s busy timeout. These are **per-connection** pragmas, so they are configured through connect options rather than executed as a one-off query.
 
 See [dashboard/README.md](README.md#configuration) for the full list of runtime environment variables.
 
@@ -100,11 +100,11 @@ See [dashboard/README.md](README.md#configuration) for the full list of runtime 
 
 Two independent mechanisms; see [dashboard/README.md](README.md#security-model) for the operator-facing description.
 
-- **Browsing** is gated by GitHub OAuth when `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET` are set — otherwise every guard short-circuits and the instance is open by design. Set `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` to close anonymous reads (requiring login for UI/API reads, an API key for `/mcp`, and an API key or browser session for `hotspots.md`).
-- **Project mutations** (`/projects/{id}/settings`, thresholds, tags, ratchet, webhooks, delete, API keys) go through `require_project_write_middleware`: dashboard admin, or admin/maintain/write on the project's linked repo. A project with no linked repo is admin-only.
+- **Browsing** is gated by GitHub OAuth when `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET` are set. Setting `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` closes anonymous reads (requiring login for UI/API reads, an API key for writes & `/mcp`, and an API key or session for `hotspots.md`), and **fails closed (`503`/`401`)** if OAuth is not configured. When `OMNIVORE_GITHUB_ORG` or `OMNIVORE_ALLOWED_USERS` is set, interactive logins, view sessions, source reads, and project writes are scoped to active org members / allowlisted users / dashboard admins.
+- **Project mutations** (`/projects/{id}/settings`, thresholds, tags, ratchet, webhooks, delete, API keys) go through `require_project_write_middleware`: dashboard admin, or admin/maintain/write on the project's linked repo (plus viewer-policy scoping). A project with no linked repo is admin-only.
 - **Global settings, global webhooks, and global API keys** require `is_dashboard_admin`, resolved from `OMNIVORE_ADMIN_USERS` then `OMNIVORE_GITHUB_ORG`.
-- **Write APIs & `/mcp`** authenticate via `X-API-Key` or `Authorization: Bearer <key>`. Project-scoped keys are restricted to their target project for both ingest and `/mcp` tools.
-- **The source fragment** (`/api/v1/source/...`) requires a session when OAuth is on, and only falls back to the server's `GITHUB_TOKEN` when OAuth is off.
+- **Write APIs & `/mcp`** authenticate via `X-API-Key` or `Authorization: Bearer <key>`. Enabling OAuth or `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` immediately fails closed (`401`) on write APIs even with zero keys. Project-scoped keys are restricted to their target project for both ingest and `/mcp` tools.
+- **The source fragment** (`/api/v1/source/...`) requires a session + viewer/repo authorization when OAuth is on (unlinked projects with embedded source require dashboard admin when no org/allowlist is configured), and only falls back to the server's `GITHUB_TOKEN` when OAuth is off. `GET /api/v1/coverage/{project_id}/latest` always strips embedded `sourceContent` from `files_json`.
 
 **Tables:**
 - `projects` — project metadata, thresholds, patch threshold, ratchet settings
@@ -116,7 +116,7 @@ Two independent mechanisms; see [dashboard/README.md](README.md#security-model) 
 - `settings` — singleton global defaults and retention settings
 - `api_keys` — SHA-256 hashed global or project-scoped API keys
 - `sessions` — server-side GitHub OAuth sessions (tokens encrypted via `OMNIVORE_SECRET_KEY`)
-- `permission_cache` — 5-minute TTL cache of GitHub repo permissions
+- `permission_cache` — 5-minute TTL cache of GitHub repo permissions and active org membership (`org-v2:{org}`)
 
 ## Parsers (Multi-Format Ingestion)
 
@@ -140,11 +140,11 @@ record expands into many lines.
 
 **Target vs. source:** `target` is the execution environment (`JVM_UNIT`, `ANDROID_INSTRUMENTED`, …); `source` is the tool that produced the data (`kover`, `jacoco`, `cobertura`, `llvm-cov`, `lcov`, `go`, `python-coverage`, `omnivore-agent`). Trends and retention are keyed on `(target, source)` so two tools measuring the same target render as independent series.
 
-Format auto-detection inspects JSON root keys (`"format":"omnivore"`, `"type":"llvm.coverage"`, `"executed_lines"` + `"num_statements"`), line prefixes (`TN:`/`SF:` for lcov, `mode:` for Go coverprofile), and XML tags (`<coverage` for Cobertura, `<report` for JaCoCo/Kover). XML parsers strip declarations and DOCTYPEs before parsing (no DTD/entity resolution).
+Format auto-detection strips leading UTF-8 BOMs and inspects JSON root keys (`"format":"omnivore"`, `"type":"llvm.coverage"`, `"executed_lines"` + `"num_statements"`), line prefixes (`TN:`/`SF:` for lcov, `mode:` for Go coverprofile), and XML tags (`<coverage` for Cobertura, `<report` for JaCoCo/Kover). XML parsers strip declarations and DOCTYPEs before parsing (no DTD/entity resolution).
 
 ## Frontend
 
-HTMX + Askama 0.16 templates with Chart.js for trend graphs — all JS assets are vendored under `crates/omnivore-server/static/vendor/` (`htmx.min.js`, `chart.umd.min.js`) with zero external CDN requests.
+HTMX + Askama 0.16 templates with Chart.js for trend graphs — all JS assets are self-hosted under `crates/omnivore-server/static/` (`theme-init.js`, `app.js`, `projects.js`, `project_detail.js`, `file_coverage.js`, plus vendored `vendor/htmx.min.js` and `vendor/chart.umd.min.js`) with zero external CDN requests and zero inline scripts or `on*=` event handlers.
 
 **Pages:**
 | Path | Template | Description |
@@ -162,6 +162,6 @@ HTMX + Askama 0.16 templates with Chart.js for trend graphs — all JS assets ar
 
 **Escaping invariants:**
 - Use `routes::pages::html_escape` for manually constructed HTML text and attributes (escapes `'`, `&`, `<`, `>`, `"`).
-- Use `routes::pages::json_for_script` for any JSON embedded in an inline `<script>` (`all_trends_json`), escaping `<`, `>`, and `&` so attacker-controlled strings cannot close a `<script>` tag.
-- `routes::embed` XML-escapes project names in `image/svg+xml` responses.
-- A CSP (`script-src 'self' 'unsafe-inline'`) and `X-Content-Type-Options: nosniff` are set globally in `build_router`.
+- Use `routes::pages::json_for_script` for JSON data blocks embedded in `<script type="application/json" id="trend-data">` (`all_trends_json`), escaping `<`, `>`, and `&` so attacker-controlled strings cannot break out of the data element.
+- `routes::embed` and `routes::badge` XML-escape text and strip XML 1.0 illegal control/noncharacter code points in `image/svg+xml` responses.
+- A strict CSP (`script-src 'self'`, zero `'unsafe-inline'`) and `X-Content-Type-Options: nosniff` are set globally in `build_router`.

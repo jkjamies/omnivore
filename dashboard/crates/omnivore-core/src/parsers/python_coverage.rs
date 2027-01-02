@@ -68,6 +68,7 @@ pub fn parse(
     input: &str,
     meta: &PythonCoverageMeta,
 ) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
+    let input = input.trim_start_matches('\u{feff}');
     let cov: CoverageJson = serde_json::from_str(input)
         .map_err(|e| ParseError::PythonCoverage(format!("Invalid JSON: {e}")))?;
 

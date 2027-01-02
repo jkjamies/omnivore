@@ -22,13 +22,13 @@ Omnivore replaces heavy coverage stacks with a lightweight Rust + SQLite server:
 ```sh
 docker run -d \
   --name omnivore \
-  -p 3000:3000 \
+  -p 127.0.0.1:3000:3000 \
   -v omnivore-data:/data \
   ghcr.io/jkjamies/omnivore:latest
 # Dashboard at http://localhost:3000 | MCP at http://localhost:3000/mcp
 ```
 
-Or use the included [docker-compose.yml](docker-compose.yml):
+Or use the included [docker-compose.yml](docker-compose.yml) (binds `127.0.0.1:3000` by default; set `OMNIVORE_BIND_IP=0.0.0.0` with auth enabled to expose remotely):
 
 ```sh
 docker compose up -d
@@ -48,12 +48,13 @@ DATABASE_URL="sqlite:omnivore.db?mode=rwc" cargo run
 Generate coverage with your ecosystem's native tool and upload via `omnivore-dashboard upload`, the [GitHub Action](.github/actions/upload-coverage/action.yml), or `curl`:
 
 ```sh
-# Built-in CLI uploader (works in any CI: GitLab, Buildkite, Jenkins, CircleCI, local)
+# Built-in CLI uploader (works in any CI: GitLab, Buildkite, Jenkins, CircleCI, local;
+# reads OMNIVORE_API_KEY from the environment so secrets never appear in argv)
+export OMNIVORE_API_KEY="omni_your_key_here"
 omnivore-dashboard upload \
   --server https://coverage.example.com \
   --project my-app \
   --file build/reports/kover/report.xml:JVM_UNIT \
-  --api-key "$OMNIVORE_API_KEY" \
   --fail-on-gate
 
 # Kotlin / KMP / JVM (Kover XML)
@@ -134,7 +135,8 @@ Non-MCP scripts can also fetch Markdown hotspots directly at `GET /api/v1/projec
 | `GITHUB_CLIENT_ID` | No | GitHub OAuth App client ID (enables login) |
 | `GITHUB_CLIENT_SECRET` | No | GitHub OAuth App client secret |
 | `OMNIVORE_ADMIN_USERS` | No | Comma-separated GitHub usernames granted dashboard admin |
-| `OMNIVORE_GITHUB_ORG` | No | GitHub org for admin resolution (org owners = dashboard admins) |
+| `OMNIVORE_ALLOWED_USERS` | No | Comma-separated GitHub usernames allowed interactive OAuth access |
+| `OMNIVORE_GITHUB_ORG` | No | GitHub org for admin resolution (org owners = admins) and viewer scoping (only active org members may log in) |
 | `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS` | No | Set `true` to permit private/LAN HTTP webhook destinations (default: `false`) |
 | `OMNIVORE_STATIC_DIR` | No | Path to static assets (auto-detected; set explicitly in Docker) |
 

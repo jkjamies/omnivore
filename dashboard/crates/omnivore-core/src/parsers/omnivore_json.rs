@@ -16,6 +16,7 @@ pub fn parse_with_target(
     json: &str,
     target_override: Option<&str>,
 ) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
+    let json = json.trim_start_matches('\u{feff}');
     let mut report: OmnivoreReport = serde_json::from_str(json)?;
     if let Some(t) = target_override {
         report.project.target = t.to_string();

@@ -39,6 +39,10 @@ inputs:
     description: 'Fail the workflow step if the dashboard reports gate_passed: false (ratchet or patch coverage threshold violation)'
     required: false
     default: 'false'
+  base_branch:
+    description: 'Base branch to compare PR coverage against (defaults to PR base branch or main)'
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
@@ -55,6 +59,7 @@ runs:
         INPUT_API_KEY: ${{ inputs.api_key }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github_token }}
         INPUT_FAIL_ON_GATE: ${{ inputs.fail_on_gate }}
+        INPUT_BASE_BRANCH: ${{ inputs.base_branch }}
       run: |
         # Sanitize untrusted text before emitting GitHub workflow commands so
         # embedded CR/LF cannot inject additional ::commands::.
@@ -67,9 +72,14 @@ runs:
           echo "::error::Server URL contains illegal newline characters: $(sanitize_annotation "$INPUT_SERVER")"
           exit 1
         fi
-        # Trim leading/trailing horizontal whitespace
+        # Trim leading/trailing horizontal whitespace, accidental query/fragment,
+        # and all trailing slashes so joined API paths are always well-formed.
         INPUT_SERVER="${INPUT_SERVER#"${INPUT_SERVER%%[![:blank:]]*}"}"
         INPUT_SERVER="${INPUT_SERVER%"${INPUT_SERVER##*[![:blank:]]}"}"
+        INPUT_SERVER="${INPUT_SERVER%%[?#]*}"
+        while [[ "$INPUT_SERVER" == */ ]]; do
+          INPUT_SERVER="${INPUT_SERVER%/}"
+        done
 
         # Credentials are about to be sent to $INPUT_SERVER. Require an explicit
         # http(s):// URL and refuse to hand an API key or GitHub token to a
@@ -117,9 +127,13 @@ runs:
         # Build base query parameters
         BASE_PARAMS="project_id=$(uri_encode "$INPUT_PROJECT_ID")"
 
+        INPUT_PROJECT_NAME="${INPUT_PROJECT_NAME#"${INPUT_PROJECT_NAME%%[![:space:]]*}"}"
+        INPUT_PROJECT_NAME="${INPUT_PROJECT_NAME%"${INPUT_PROJECT_NAME##*[![:space:]]}"}"
         PROJECT_NAME="${INPUT_PROJECT_NAME:-$INPUT_PROJECT_ID}"
         BASE_PARAMS="${BASE_PARAMS}&project_name=$(uri_encode "$PROJECT_NAME")"
 
+        INPUT_FORMAT="${INPUT_FORMAT#"${INPUT_FORMAT%%[![:space:]]*}"}"
+        INPUT_FORMAT="${INPUT_FORMAT%"${INPUT_FORMAT##*[![:space:]]}"}"
         if [ -n "$INPUT_FORMAT" ]; then
           BASE_PARAMS="${BASE_PARAMS}&format=$(uri_encode "$INPUT_FORMAT")"
         fi
@@ -154,13 +168,17 @@ runs:
         if [ -n "$PR_NUMBER" ]; then
           BASE_PARAMS="${BASE_PARAMS}&pr_number=$(uri_encode "$PR_NUMBER")"
         fi
-        BASE_BRANCH="${GITHUB_BASE_REF:-$PR_BASE_REF}"
+        INPUT_BASE_BRANCH="${INPUT_BASE_BRANCH#"${INPUT_BASE_BRANCH%%[![:space:]]*}"}"
+        INPUT_BASE_BRANCH="${INPUT_BASE_BRANCH%"${INPUT_BASE_BRANCH##*[![:space:]]}"}"
+        BASE_BRANCH="${INPUT_BASE_BRANCH:-${GITHUB_BASE_REF:-$PR_BASE_REF}}"
         if [ -n "$BASE_BRANCH" ]; then
           BASE_PARAMS="${BASE_PARAMS}&base_branch=$(uri_encode "$BASE_BRANCH")"
         fi
         if [ -n "${GITHUB_REPOSITORY:-}" ]; then
           BASE_PARAMS="${BASE_PARAMS}&github_repo=$(uri_encode "$GITHUB_REPOSITORY")"
         fi
+
+        FAIL_ON_GATE_NORM=$(printf '%s' "$INPUT_FAIL_ON_GATE" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
 
         # Keep credentials out of curl argv (/proc/<pid>/cmdline) via a mode-600 config file
         TMP_BODY=$(mktemp)
@@ -210,7 +228,7 @@ runs:
             PARAMS="${PARAMS}&target=$(uri_encode "$TARGET")"
           fi
 
-          URL="${INPUT_SERVER%/}/api/v1/ingest/coverage?${PARAMS}"
+          URL="${INPUT_SERVER}/api/v1/ingest/coverage?${PARAMS}"
 
           echo "Uploading: $FILE${TARGET:+ (target: $TARGET)}"
 
@@ -237,6 +255,16 @@ runs:
           fi
 
           if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
+            # Always validate the response is an Omnivore ingest JSON object so
+            # reverse-proxy SSO login pages or HTML 200 responses fail closed
+            # even when fail_on_gate is false.
+            if ! jq -er 'type == "object" and (.id | type == "string" and length > 0)' "$TMP_BODY" >/dev/null 2>&1; then
+              HTTP_BODY=$(head -c 2048 "$TMP_BODY" | tr '\r\n' '  ')
+              echo "::error::Upload failed for $(sanitize_annotation "$FILE") (HTTP ${HTTP_STATUS}): server returned unexpected non-Omnivore response: ${HTTP_BODY}"
+              FAILED=1
+              continue
+            fi
+
             echo "  OK (HTTP ${HTTP_STATUS})"
             UPLOADED=$((UPLOADED + 1))
 
@@ -245,15 +273,15 @@ runs:
             if [ -n "$WARNINGS" ]; then
               while IFS= read -r warn; do
                 SAFE_WARN=$(sanitize_annotation "$warn")
-                [ -n "$SAFE_WARN" ] && echo "::warning::${SAFE_WARN}"
+                if [ -n "$SAFE_WARN" ]; then
+                  echo "::warning::${SAFE_WARN}"
+                fi
               done <<< "$WARNINGS"
             fi
 
-            if [ "$INPUT_FAIL_ON_GATE" = "true" ]; then
-              if ! GATE_PASSED=$(jq -er 'if type == "object" then (if has("gate_passed") then (.gate_passed | tostring) else "true" end) else error("non-object JSON") end' "$TMP_BODY" 2>/dev/null); then
-                echo "::error::Coverage gate check failed for $(sanitize_annotation "$FILE"): server returned non-JSON or unexpected HTTP ${HTTP_STATUS} response"
-                FAILED=1
-              elif [ "$GATE_PASSED" = "false" ]; then
+            if [ "$FAIL_ON_GATE_NORM" = "true" ]; then
+              GATE_PASSED=$(jq -r 'if has("gate_passed") then (.gate_passed | tostring) else "true" end' "$TMP_BODY" 2>/dev/null || echo "false")
+              if [ "$GATE_PASSED" != "true" ]; then
                 echo "::error::Coverage gate failed for $(sanitize_annotation "$FILE")"
                 FAILED=1
               fi

@@ -70,11 +70,23 @@ UPLOAD OPTIONS:
   --fail-on-gate           Exit with code 1 if the server reports gate_passed: false
 ";
 
-/// Parse CLI arguments (excluding argv[0]).
+/// Parse CLI arguments (excluding argv[0]), reading CI defaults from the
+/// current process environment.
 pub fn parse_args<I, S>(args: I) -> Result<Command>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
+{
+    parse_args_with_env(args, env_non_empty)
+}
+
+/// Parse CLI arguments (excluding argv[0]) using a caller-supplied environment
+/// lookup function for CI default fallback.
+pub fn parse_args_with_env<I, S, F>(args: I, get_env: F) -> Result<Command>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: Fn(&str) -> Option<String>,
 {
     let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     if raw.is_empty() {
@@ -99,12 +111,15 @@ where
                 bail!("Unexpected argument '{other}' for 'healthcheck'. Run with --help.")
             }
         },
-        "upload" => parse_upload_args(&raw[1..]),
+        "upload" => parse_upload_args(&raw[1..], get_env),
         other => bail!("Unknown subcommand '{other}'. Run with --help for usage."),
     }
 }
 
-fn parse_upload_args(args: &[String]) -> Result<Command> {
+fn parse_upload_args<F>(args: &[String], get_env: F) -> Result<Command>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut out = UploadArgs::default();
     let mut i = 0;
 
@@ -125,6 +140,15 @@ fn parse_upload_args(args: &[String]) -> Result<Command> {
                 .with_context(|| format!("Missing value for {name}"))
         };
 
+        let non_empty = |val: String| -> Option<String> {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
         match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "--server" | "-s" => out.server = next(&mut i, inline_val, "--server")?,
@@ -132,36 +156,41 @@ fn parse_upload_args(args: &[String]) -> Result<Command> {
                 out.project_id = next(&mut i, inline_val, "--project")?;
             }
             "--project-name" => {
-                out.project_name = Some(next(&mut i, inline_val, "--project-name")?);
+                out.project_name = non_empty(next(&mut i, inline_val, "--project-name")?);
             }
             "--file" | "-f" => {
                 let val = next(&mut i, inline_val, "--file")?;
                 out.files.push(split_file_and_target(&val));
             }
-            "--format" => out.format = Some(next(&mut i, inline_val, "--format")?),
-            "--api-key" => out.api_key = Some(next(&mut i, inline_val, "--api-key")?),
+            "--format" => out.format = non_empty(next(&mut i, inline_val, "--format")?),
+            "--api-key" => out.api_key = non_empty(next(&mut i, inline_val, "--api-key")?),
             "--github-token" => {
-                out.github_token = Some(next(&mut i, inline_val, "--github-token")?);
+                out.github_token = non_empty(next(&mut i, inline_val, "--github-token")?);
             }
-            "--branch" => out.branch = Some(next(&mut i, inline_val, "--branch")?),
+            "--branch" => out.branch = non_empty(next(&mut i, inline_val, "--branch")?),
             "--commit" | "--commit-sha" => {
-                out.commit_sha = Some(next(&mut i, inline_val, "--commit")?);
+                out.commit_sha = non_empty(next(&mut i, inline_val, "--commit")?);
             }
             "--github-repo" => {
-                out.github_repo = Some(next(&mut i, inline_val, "--github-repo")?);
+                out.github_repo = non_empty(next(&mut i, inline_val, "--github-repo")?);
             }
             "--pr" | "--pr-number" => {
                 let v = next(&mut i, inline_val, "--pr")?;
-                let parsed = v
-                    .parse::<u64>()
-                    .with_context(|| format!("Invalid --pr value '{v}'"))?;
-                if parsed == 0 || i64::try_from(parsed).is_err() {
-                    bail!("--pr must be a positive integer");
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    out.pr_number = None;
+                } else {
+                    let parsed = trimmed
+                        .parse::<u64>()
+                        .with_context(|| format!("Invalid --pr value '{v}'"))?;
+                    if parsed == 0 || i64::try_from(parsed).is_err() {
+                        bail!("--pr must be a positive integer");
+                    }
+                    out.pr_number = Some(parsed);
                 }
-                out.pr_number = Some(parsed);
             }
             "--base-branch" => {
-                out.base_branch = Some(next(&mut i, inline_val, "--base-branch")?);
+                out.base_branch = non_empty(next(&mut i, inline_val, "--base-branch")?);
             }
             "--fail-on-gate" => {
                 if inline_val.is_some() {
@@ -177,7 +206,7 @@ fn parse_upload_args(args: &[String]) -> Result<Command> {
     out.server = out.server.trim().to_string();
     out.project_id = out.project_id.trim().to_string();
 
-    apply_ci_defaults(&mut out, env_non_empty);
+    apply_ci_defaults(&mut out, get_env);
 
     if out.server.is_empty() {
         bail!("--server (or OMNIVORE_SERVER) is required");
