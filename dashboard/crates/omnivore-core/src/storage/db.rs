@@ -2621,6 +2621,67 @@ impl Database {
         })
     }
 
+    /// Atomically insert a webhook only if the scope (global when `project_id`
+    /// is `None`, or that specific project) currently has fewer than
+    /// `max_per_scope` webhooks. Returns `Ok(None)` when at capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_webhook_capped(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+        url: &str,
+        format: &str,
+        secret: Option<&str>,
+        events: &str,
+        max_per_scope: usize,
+    ) -> Result<Option<crate::model::webhook::Webhook>, sqlx::Error> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let raw_secret = secret.filter(|s| !s.is_empty());
+        let stored_secret = raw_secret.map(crate::crypto::encrypt);
+        let has_secret = stored_secret.is_some();
+        let limit = i64::try_from(max_per_scope).unwrap_or(i64::MAX);
+
+        let res = sqlx::query(
+            "INSERT INTO webhooks (id, project_id, name, url, format, secret, events, enabled, created_at)
+             SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?
+             WHERE (
+                 SELECT COUNT(*) FROM webhooks
+                 WHERE (? IS NULL AND project_id IS NULL) OR project_id = ?
+             ) < ?",
+        )
+        .bind(&id)
+        .bind(project_id)
+        .bind(name)
+        .bind(url)
+        .bind(format)
+        .bind(&stored_secret)
+        .bind(events)
+        .bind(now.to_rfc3339())
+        .bind(project_id)
+        .bind(project_id)
+        .bind(limit)
+        .execute(&self.pool)
+        .await?;
+
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+
+        Ok(Some(crate::model::webhook::Webhook {
+            id,
+            project_id: project_id.map(String::from),
+            name: name.to_string(),
+            url: url.to_string(),
+            format: format.to_string(),
+            secret: raw_secret.map(String::from),
+            has_secret,
+            events: events.to_string(),
+            enabled: true,
+            created_at: now,
+        }))
+    }
+
     pub async fn list_webhooks(
         &self,
         project_id: Option<&str>,

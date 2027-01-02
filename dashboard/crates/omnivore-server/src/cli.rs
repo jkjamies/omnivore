@@ -286,11 +286,50 @@ fn default_true() -> bool {
     true
 }
 
+/// Maximum response bytes read by the CLI uploader for server JSON/error bodies.
+const MAX_CLI_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_UPLOAD_ATTEMPTS: usize = 3;
+
+async fn read_cli_body_capped(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_CLI_RESPONSE_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if buf.len() >= MAX_CLI_RESPONSE_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 /// Execute `omnivore-dashboard upload`.
 pub async fn run_upload(args: UploadArgs) -> Result<()> {
     let server = args.server.trim();
-    let has_creds = args.api_key.is_some() || args.github_token.is_some();
+    let api_key = args
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let github_token = args
+        .github_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_creds = api_key.is_some() || github_token.is_some();
     validate_upload_transport(server, has_creds)?;
+
+    // Normalize server base URL, stripping any accidental query/fragment.
+    let mut parsed_base =
+        reqwest::Url::parse(server).with_context(|| format!("Invalid --server URL '{server}'"))?;
+    parsed_base.set_query(None);
+    parsed_base.set_fragment(None);
+    let base_url = format!(
+        "{}/api/v1/ingest/coverage",
+        parsed_base.as_str().trim_end_matches('/')
+    );
 
     // Disable redirect following so custom auth headers (X-API-Key, X-GitHub-Token)
     // can never be forwarded across origins or downgraded to plaintext HTTP.
@@ -301,7 +340,6 @@ pub async fn run_upload(args: UploadArgs) -> Result<()> {
         .timeout(Duration::from_secs(60))
         .build()?;
 
-    let base_url = format!("{}/api/v1/ingest/coverage", server.trim_end_matches('/'));
     let project_name = args.project_name.as_deref().unwrap_or(&args.project_id);
 
     let mut failed = false;
@@ -337,25 +375,58 @@ pub async fn run_upload(args: UploadArgs) -> Result<()> {
             query.push(("base_branch", base.clone()));
         }
 
-        let mut req = client.post(&base_url).query(&query).body(body);
-        if let Some(ref key) = args.api_key {
-            req = req.header("X-API-Key", key);
-        }
-        if let Some(ref token) = args.github_token {
-            req = req.header("X-GitHub-Token", token);
-        }
+        let mut attempt = 0;
+        let resp = loop {
+            attempt += 1;
+            let mut req = client.post(&base_url).query(&query).body(body.clone());
+            if let Some(key) = api_key {
+                req = req.header("X-API-Key", key);
+            }
+            if let Some(token) = github_token {
+                req = req.header("X-GitHub-Token", token);
+            }
 
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("Failed to upload '{}'", path.display()))?;
+            match req.send().await {
+                Ok(r)
+                    if (r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || r.status().is_server_error())
+                        && attempt < MAX_UPLOAD_ATTEMPTS =>
+                {
+                    let backoff = Duration::from_millis(250 * (1u64 << (attempt - 1)));
+                    eprintln!(
+                        "WARN: transient HTTP {} uploading '{}', retrying ({}/{})...",
+                        r.status().as_u16(),
+                        path.display(),
+                        attempt,
+                        MAX_UPLOAD_ATTEMPTS
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
+                Ok(r) => break r,
+                Err(e) if attempt < MAX_UPLOAD_ATTEMPTS => {
+                    let backoff = Duration::from_millis(250 * (1u64 << (attempt - 1)));
+                    eprintln!(
+                        "WARN: transport error uploading '{}': {e}, retrying ({}/{})...",
+                        path.display(),
+                        attempt,
+                        MAX_UPLOAD_ATTEMPTS
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Failed to upload '{}'", path.display()));
+                }
+            }
+        };
+
         let status = resp.status();
         let location = resp
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(String::from);
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_cli_body_capped(resp).await;
 
         if status.is_redirection() {
             let dest = location.unwrap_or_else(|| "<unknown>".to_string());

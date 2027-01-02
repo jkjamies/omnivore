@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::model::coverage::{CoverageSnapshot, FileCoverage};
+use crate::model::coverage::CoverageSnapshot;
 use crate::model::project::Project;
 
 /// A complete export report for a project — mirrors the project detail page summary.
@@ -101,7 +101,7 @@ fn status_label(rate: f64, thresholds: ReportThresholds) -> &'static str {
     }
 }
 
-fn parse_files(snap: &CoverageSnapshot) -> Vec<FileCoverage> {
+fn parse_file_rates(snap: &CoverageSnapshot) -> Vec<crate::model::coverage::FileRateSummary> {
     snap.files_json
         .as_ref()
         .and_then(|json| serde_json::from_str(json).ok())
@@ -157,13 +157,38 @@ pub fn build_export_report_with_thresholds(
     let mut total_branches: i64 = 0;
     let mut total_branches_covered: i64 = 0;
     let mut total_files: i64 = 0;
-    let mut all_files: Vec<FileCoverage> = Vec::new();
+
+    let mut matched_cur_lines: i64 = 0;
+    let mut matched_cur_covered: i64 = 0;
+    let mut matched_cur_branches: i64 = 0;
+    let mut matched_cur_br_covered: i64 = 0;
+    let mut matched_bl_lines: i64 = 0;
+    let mut matched_bl_covered: i64 = 0;
+    let mut matched_bl_branches: i64 = 0;
+    let mut matched_bl_br_covered: i64 = 0;
+    let mut has_matched_baseline = false;
+
+    let mut files_with_zero_coverage: usize = 0;
+    let mut files_below_50_pct: usize = 0;
+    let mut files_above_80_pct: usize = 0;
 
     for (i, snap) in current_snapshots.iter().enumerate() {
         let baseline = baseline_snapshots.get(i).and_then(|b| b.as_ref());
 
         let line_delta = baseline.map(|b| snap.line_rate - b.line_rate);
         let branch_delta = baseline.map(|b| snap.branch_rate - b.branch_rate);
+
+        if let Some(b) = baseline {
+            has_matched_baseline = true;
+            matched_cur_lines = matched_cur_lines.saturating_add(snap.lines_total);
+            matched_cur_covered = matched_cur_covered.saturating_add(snap.lines_covered);
+            matched_cur_branches = matched_cur_branches.saturating_add(snap.branches_total);
+            matched_cur_br_covered = matched_cur_br_covered.saturating_add(snap.branches_covered);
+            matched_bl_lines = matched_bl_lines.saturating_add(b.lines_total);
+            matched_bl_covered = matched_bl_covered.saturating_add(b.lines_covered);
+            matched_bl_branches = matched_bl_branches.saturating_add(b.branches_total);
+            matched_bl_br_covered = matched_bl_br_covered.saturating_add(b.branches_covered);
+        }
 
         targets.push(TargetReport {
             target: snap.target.clone(),
@@ -186,7 +211,17 @@ pub fn build_export_report_with_thresholds(
         total_branches_covered = total_branches_covered.saturating_add(snap.branches_covered);
         total_files = total_files.saturating_add(snap.file_count);
 
-        all_files.extend(parse_files(snap));
+        for f in parse_file_rates(snap) {
+            if f.line_rate < 0.005 {
+                files_with_zero_coverage += 1;
+            }
+            if f.line_rate < 0.5 {
+                files_below_50_pct += 1;
+            }
+            if f.line_rate >= 0.8 {
+                files_above_80_pct += 1;
+            }
+        }
     }
 
     let overall_line_rate = if total_lines > 0 {
@@ -200,41 +235,33 @@ pub fn build_export_report_with_thresholds(
         0.0
     };
 
-    // Compute overall deltas from baseline
-    let (overall_line_delta, overall_branch_delta) =
-        if baseline_snapshots.iter().any(|b| b.is_some()) {
-            let mut bl_lines: i64 = 0;
-            let mut bl_covered: i64 = 0;
-            let mut bl_branches: i64 = 0;
-            let mut bl_br_covered: i64 = 0;
-            for b in baseline_snapshots.iter().flatten() {
-                bl_lines = bl_lines.saturating_add(b.lines_total);
-                bl_covered = bl_covered.saturating_add(b.lines_covered);
-                bl_branches = bl_branches.saturating_add(b.branches_total);
-                bl_br_covered = bl_br_covered.saturating_add(b.branches_covered);
-            }
-            let bl_line_rate = if bl_lines > 0 {
-                bl_covered as f64 / bl_lines as f64
-            } else {
-                0.0
-            };
-            let bl_branch_rate = if bl_branches > 0 {
-                bl_br_covered as f64 / bl_branches as f64
-            } else {
-                0.0
-            };
-            (
-                Some(overall_line_rate - bl_line_rate),
-                Some(overall_branch_rate - bl_branch_rate),
-            )
+    // Compute overall deltas strictly over targets that have a matched baseline
+    // so adding a brand-new series doesn't skew the delta apples-to-oranges.
+    let (overall_line_delta, overall_branch_delta) = if has_matched_baseline {
+        let cur_line = if matched_cur_lines > 0 {
+            matched_cur_covered as f64 / matched_cur_lines as f64
         } else {
-            (None, None)
+            0.0
         };
-
-    // File distribution counts
-    let files_with_zero_coverage = all_files.iter().filter(|f| f.line_rate < 0.005).count();
-    let files_below_50_pct = all_files.iter().filter(|f| f.line_rate < 0.5).count();
-    let files_above_80_pct = all_files.iter().filter(|f| f.line_rate >= 0.8).count();
+        let bl_line = if matched_bl_lines > 0 {
+            matched_bl_covered as f64 / matched_bl_lines as f64
+        } else {
+            0.0
+        };
+        let cur_br = if matched_cur_branches > 0 {
+            matched_cur_br_covered as f64 / matched_cur_branches as f64
+        } else {
+            0.0
+        };
+        let bl_br = if matched_bl_branches > 0 {
+            matched_bl_br_covered as f64 / matched_bl_branches as f64
+        } else {
+            0.0
+        };
+        (Some(cur_line - bl_line), Some(cur_br - bl_br))
+    } else {
+        (None, None)
+    };
 
     ExportReport {
         project_name: project.name.clone(),

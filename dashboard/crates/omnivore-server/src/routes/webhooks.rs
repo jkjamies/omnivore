@@ -18,6 +18,7 @@ use omnivore_core::webhooks::{
 use serde::Deserialize;
 
 const MAX_WEBHOOK_SECRET_LEN: usize = 512;
+const MAX_WEBHOOKS_PER_SCOPE: usize = 20;
 
 fn resolve_policy(policy: Option<axum::Extension<AuthPolicy>>) -> AuthPolicy {
     policy
@@ -152,13 +153,14 @@ pub async fn api_create_webhook(
     .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
     let webhook = db
-        .create_webhook(
+        .create_webhook_capped(
             project_id,
             name,
             &url,
             format,
             input.secret.as_deref(),
             &events,
+            MAX_WEBHOOKS_PER_SCOPE,
         )
         .await
         .map_err(|e| {
@@ -166,6 +168,12 @@ pub async fn api_create_webhook(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to create webhook".to_string(),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Maximum of {MAX_WEBHOOKS_PER_SCOPE} webhooks allowed per scope"),
             )
         })?;
 
@@ -281,12 +289,18 @@ async fn handle_create_webhook_form(
     let url = validate_webhook_url(&form.url, allow_private_webhooks())
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
 
-    let format = form
-        .format
-        .as_deref()
-        .and_then(WebhookFormat::from_str_loose)
-        .unwrap_or(WebhookFormat::Generic)
-        .as_str();
+    let format = match form.format.as_deref() {
+        Some(f) if !f.trim().is_empty() => WebhookFormat::from_str_loose(f)
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Unknown webhook format '{f}'. Use generic, slack, or discord"),
+                )
+                    .into_response()
+            })?
+            .as_str(),
+        _ => WebhookFormat::Generic.as_str(),
+    };
 
     let events = normalize_events(
         form.events
@@ -296,16 +310,25 @@ async fn handle_create_webhook_form(
     )
     .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
 
-    db.create_webhook(
-        project_id,
-        name,
-        &url,
-        format,
-        form.secret.as_deref(),
-        &events,
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    let created = db
+        .create_webhook_capped(
+            project_id,
+            name,
+            &url,
+            format,
+            form.secret.as_deref(),
+            &events,
+            MAX_WEBHOOKS_PER_SCOPE,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    if created.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Maximum of {MAX_WEBHOOKS_PER_SCOPE} webhooks allowed per scope"),
+        )
+            .into_response());
+    }
 
     Ok(Redirect::to(redirect_to))
 }

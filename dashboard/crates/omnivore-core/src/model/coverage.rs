@@ -139,6 +139,22 @@ pub struct FileCoverage {
     pub source_content: Option<String>,
 }
 
+/// Maximum size (in bytes) of an embedded `FileCoverage::source_content` field
+/// accepted from an Omnivore JSON report (matches `github::source::MAX_SOURCE_BYTES`).
+pub const MAX_EMBEDDED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Lightweight projection of [`FileCoverage`] for hot paths that only need
+/// per-file rates (deltas, export distributions) without allocating per-line
+/// vectors or embedded source text during JSON deserialization.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRateSummary {
+    pub path: String,
+    pub line_rate: f64,
+    #[serde(default)]
+    pub branch_rate: f64,
+}
+
 impl FileCoverage {
     /// Whether this file carries real branch counts.
     ///
@@ -150,16 +166,20 @@ impl FileCoverage {
         self.branches_total > 0
     }
 
-    /// Sum `(covered, total)` branch edges across files.
+    /// Sum `(covered, total)` branch edges across files using saturating arithmetic.
     ///
     /// Returns `None` when no file reports any branches, which means the
     /// producer predates per-file branch counts — callers should then fall back
     /// to the snapshot-level totals rather than silently reporting 0%.
     pub fn branch_totals(files: &[FileCoverage]) -> Option<(i64, i64)> {
-        let covered: i64 = files.iter().map(|f| f.branches_covered).sum();
-        let total: i64 = files.iter().map(|f| f.branches_total).sum();
+        let covered: i64 = files
+            .iter()
+            .fold(0i64, |acc, f| acc.saturating_add(f.branches_covered.max(0)));
+        let total: i64 = files
+            .iter()
+            .fold(0i64, |acc, f| acc.saturating_add(f.branches_total.max(0)));
         if total > 0 {
-            Some((covered, total))
+            Some((covered.min(total), total))
         } else {
             None
         }
@@ -206,12 +226,13 @@ impl OmnivoreReport {
             // summary can't be trusted, so derive the line totals from the
             // records that survived — the same lines the file page will show.
             let c = &mut self.coverage;
-            c.lines_total = self.files.iter().map(|f| f.lines.len() as i64).sum();
-            c.lines_covered = self
+            c.lines_total = self
                 .files
                 .iter()
-                .map(|f| f.lines.iter().filter(|l| l.hit_count > 0).count() as i64)
-                .sum();
+                .fold(0i64, |acc, f| acc.saturating_add(f.lines.len() as i64));
+            c.lines_covered = self.files.iter().fold(0i64, |acc, f| {
+                acc.saturating_add(f.lines.iter().filter(|l| l.hit_count > 0).count() as i64)
+            });
             c.line_rate = if c.lines_total > 0 {
                 c.lines_covered as f64 / c.lines_total as f64
             } else {
@@ -226,9 +247,10 @@ impl OmnivoreReport {
         dropped
     }
 
-    /// Normalize non-finite rates and negative counts so untrusted reports
-    /// (especially Omnivore JSON) cannot persist `NaN`, `Infinity`, or negative
-    /// hit counts into SQLite or SVG/HTML templates.
+    /// Normalize non-finite rates, negative counts, and oversized embedded
+    /// source blobs so untrusted reports (especially Omnivore JSON) cannot
+    /// persist `NaN`, `Infinity`, negative hit counts, or multi-megabyte
+    /// newline payloads into SQLite or SVG/HTML templates.
     pub fn sanitize_values(&mut self) {
         let clean_rate = |r: f64| {
             if r.is_finite() {
@@ -248,6 +270,17 @@ impl OmnivoreReport {
             file.branch_rate = clean_rate(file.branch_rate);
             file.branches_total = file.branches_total.max(0);
             file.branches_covered = file.branches_covered.clamp(0, file.branches_total);
+            if let Some(ref src) = file.source_content
+                && src.len() > MAX_EMBEDDED_SOURCE_BYTES
+            {
+                tracing::warn!(
+                    path = %file.path,
+                    bytes = src.len(),
+                    limit = MAX_EMBEDDED_SOURCE_BYTES,
+                    "Dropped oversized embedded source_content from coverage report"
+                );
+                file.source_content = None;
+            }
         }
 
         let c = &mut self.coverage;

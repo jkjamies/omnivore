@@ -30,45 +30,80 @@ pub struct PatchFileUncovered {
 /// `patch` string (the per-file patch returned by `/pulls/{number}/files`).
 pub fn parse_added_lines_from_patch(patch: &str) -> Vec<i32> {
     let mut added = BTreeSet::new();
-    let mut current_line: Option<i32> = None;
+    // (next_new_line, old_lines_remaining, new_lines_remaining)
+    let mut hunk: Option<(i32, usize, usize)> = None;
 
     for raw_line in patch.lines() {
-        if let Some(start) = parse_hunk_new_start(raw_line) {
-            current_line = Some(start);
+        if raw_line.starts_with("diff --git ") {
+            hunk = None;
+            continue;
+        }
+        if let Some((start, old_cnt, new_cnt)) = parse_hunk_header(raw_line) {
+            hunk = if old_cnt == 0 && new_cnt == 0 {
+                None
+            } else {
+                Some((start, old_cnt, new_cnt))
+            };
             continue;
         }
 
-        let Some(line_no) = current_line else {
+        let Some((line_no, old_rem, new_rem)) = hunk else {
             continue;
         };
 
-        if raw_line.starts_with('+') && !raw_line.starts_with("+++") {
+        // Inside an active hunk, file headers (`--- a/...`, `+++ b/...`) never
+        // appear; a line starting with `+++` or `---` is a real added `++...`
+        // or deleted `--...` source line (e.g. `++i;`, `-- SQL comment`, YAML `---`).
+        let (next_line, next_old, next_new) = if raw_line.starts_with('+') {
             if line_no > 0 {
                 added.insert(line_no);
             }
-            current_line = line_no.checked_add(1);
-        } else if raw_line.starts_with('-') && !raw_line.starts_with("---") {
+            (line_no.checked_add(1), old_rem, new_rem.saturating_sub(1))
+        } else if raw_line.starts_with('-') {
             // Deletion from old file does not advance the new-file line counter.
+            (Some(line_no), old_rem.saturating_sub(1), new_rem)
         } else if raw_line.starts_with('\\') {
-            // "\ No newline at end of file" does not advance line numbers.
+            // "\ No newline at end of file" does not advance line numbers or counts.
+            (Some(line_no), old_rem, new_rem)
         } else {
-            // Context line (starts with space or empty context line) advances new-file counter.
-            current_line = line_no.checked_add(1);
-        }
+            // Context line (starts with space or empty context line) advances both.
+            (
+                line_no.checked_add(1),
+                old_rem.saturating_sub(1),
+                new_rem.saturating_sub(1),
+            )
+        };
+
+        hunk = match next_line {
+            Some(nl) if next_old > 0 || next_new > 0 => Some((nl, next_old, next_new)),
+            _ => None,
+        };
     }
 
     added.into_iter().collect()
 }
 
-/// Parse the `+start[,count]` section of a unified diff hunk header:
-/// `@@ -10,5 +20,7 @@ fn foo()` -> `Some(20)`.
-fn parse_hunk_new_start(line: &str) -> Option<i32> {
+/// Parse `@@ -old_start[,old_count] +new_start[,new_count] @@ ...` into
+/// `(new_start, old_count, new_count)` (defaulting omitted counts to `1` per
+/// the unified diff specification).
+fn parse_hunk_header(line: &str) -> Option<(i32, usize, usize)> {
     let rest = line.strip_prefix("@@ ")?;
     let header_end = rest.find(" @@")?;
     let header = &rest[..header_end];
-    let plus_part = header.split_whitespace().find(|tok| tok.starts_with('+'))?;
-    let start_str = plus_part.trim_start_matches('+').split(',').next()?;
-    start_str.parse::<i32>().ok()
+    let mut parts = header.split_whitespace();
+    let minus_part = parts.next()?.strip_prefix('-')?;
+    let plus_part = parts.next()?.strip_prefix('+')?;
+
+    let old_count = match minus_part.split_once(',') {
+        Some((_, c)) => c.parse::<usize>().ok()?,
+        None => 1,
+    };
+    let (new_start_str, new_count) = match plus_part.split_once(',') {
+        Some((s, c)) => (s, c.parse::<usize>().ok()?),
+        None => (plus_part, 1),
+    };
+    let new_start = new_start_str.parse::<i32>().ok()?;
+    Some((new_start, old_count, new_count))
 }
 
 /// Pre-indexed coverage file lookup table so PR patch intersection runs in

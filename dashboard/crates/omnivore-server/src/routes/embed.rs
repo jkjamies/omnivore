@@ -61,47 +61,51 @@ pub async fn trend_embed(
         })
         .collect();
 
-    // Resolve thresholds for color zones
-    let project = db.get_project(&project_id).await.ok().flatten();
-    let global = db.get_global_settings().await.unwrap_or_default();
-    let (threshold, warn_threshold) = match metric {
-        "branch" => (
-            project
-                .as_ref()
-                .and_then(|p| p.branch_threshold)
-                .unwrap_or(global.default_branch_threshold),
-            project
-                .as_ref()
-                .and_then(|p| p.branch_warn_threshold)
-                .unwrap_or(global.default_branch_warn_threshold),
-        ),
-        _ => (
-            project
-                .as_ref()
-                .and_then(|p| p.line_threshold)
-                .unwrap_or(global.default_line_threshold),
-            project
-                .as_ref()
-                .and_then(|p| p.line_warn_threshold)
-                .unwrap_or(global.default_line_warn_threshold),
-        ),
+    let svg = if rates.is_empty() {
+        render_trend_svg(&rates, &project_id, metric, 0.8, 0.5, width, height, dark)
+    } else {
+        // Resolve thresholds for color zones only when chart points exist.
+        let project = db.get_project(&project_id).await.ok().flatten();
+        let global = db.get_global_settings().await.unwrap_or_default();
+        let (threshold, warn_threshold) = match metric {
+            "branch" => (
+                project
+                    .as_ref()
+                    .and_then(|p| p.branch_threshold)
+                    .unwrap_or(global.default_branch_threshold),
+                project
+                    .as_ref()
+                    .and_then(|p| p.branch_warn_threshold)
+                    .unwrap_or(global.default_branch_warn_threshold),
+            ),
+            _ => (
+                project
+                    .as_ref()
+                    .and_then(|p| p.line_threshold)
+                    .unwrap_or(global.default_line_threshold),
+                project
+                    .as_ref()
+                    .and_then(|p| p.line_warn_threshold)
+                    .unwrap_or(global.default_line_warn_threshold),
+            ),
+        };
+
+        let project_name = project
+            .as_ref()
+            .map(|p| p.name.as_str())
+            .unwrap_or(&project_id);
+
+        render_trend_svg(
+            &rates,
+            project_name,
+            metric,
+            threshold,
+            warn_threshold,
+            width,
+            height,
+            dark,
+        )
     };
-
-    let project_name = project
-        .as_ref()
-        .map(|p| p.name.as_str())
-        .unwrap_or(&project_id);
-
-    let svg = render_trend_svg(
-        &rates,
-        project_name,
-        metric,
-        threshold,
-        warn_threshold,
-        width,
-        height,
-        dark,
-    );
 
     (
         [
@@ -268,14 +272,29 @@ fn render_trend_svg(
         "branch" => "Branch",
         _ => "Line",
     };
+    // Truncate long project names proportionally to SVG width so the title
+    // cannot overlap `{current_pct}` on narrow embeds (at ~6.5px per char).
+    let raw_title = format!("{project_name} — {metric_label} Coverage");
+    let avail_px = (width - padding_left - padding_right - 56.0).max(24.0);
+    let max_chars = (avail_px / 6.5).floor().max(6.0) as usize;
+    let display_title: String = if raw_title.chars().count() > max_chars {
+        let mut s: String = raw_title
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        s.push('…');
+        s
+    } else {
+        raw_title
+    };
     // The only free-form text in the document; everything else is a number or
     // an internal constant.
-    let project_name = xml_escape(project_name);
+    let safe_title = xml_escape(&display_title);
 
     let mut svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
   <rect width="{width}" height="{height}" fill="{bg}" rx="6"/>
-  <text x="{title_x}" y="16" fill="{text_color}" font-family="system-ui,sans-serif" font-size="11" font-weight="600">{project_name} — {metric_label} Coverage</text>
+  <text x="{title_x}" y="16" fill="{text_color}" font-family="system-ui,sans-serif" font-size="11" font-weight="600">{safe_title}</text>
   <text x="{value_x}" y="16" fill="{current_color}" font-family="system-ui,sans-serif" font-size="11" font-weight="700" text-anchor="end">{current_pct}</text>
 "#,
         title_x = padding_left,

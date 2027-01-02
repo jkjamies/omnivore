@@ -31,28 +31,28 @@ pub async fn badge(
     // project's coverage.
     let snapshot = resolve_badge_snapshot(&db, &project_id, &params).await;
 
-    // Resolve effective thresholds for badge colors
-    let project = db.get_project(&project_id).await.ok().flatten();
-    let global = db.get_global_settings().await.unwrap_or_default();
-    let line_thresh = project
-        .as_ref()
-        .and_then(|p| p.line_threshold)
-        .unwrap_or(global.default_line_threshold);
-    let branch_thresh = project
-        .as_ref()
-        .and_then(|p| p.branch_threshold)
-        .unwrap_or(global.default_branch_threshold);
-    let line_warn = project
-        .as_ref()
-        .and_then(|p| p.line_warn_threshold)
-        .unwrap_or(global.default_line_warn_threshold);
-    let branch_warn = project
-        .as_ref()
-        .and_then(|p| p.branch_warn_threshold)
-        .unwrap_or(global.default_branch_warn_threshold);
-
     let (label, pct, color) = match snapshot {
         Some(snap) => {
+            // Resolve effective thresholds for badge colors only when a snapshot exists.
+            let project = db.get_project(&project_id).await.ok().flatten();
+            let global = db.get_global_settings().await.unwrap_or_default();
+            let line_thresh = project
+                .as_ref()
+                .and_then(|p| p.line_threshold)
+                .unwrap_or(global.default_line_threshold);
+            let branch_thresh = project
+                .as_ref()
+                .and_then(|p| p.branch_threshold)
+                .unwrap_or(global.default_branch_threshold);
+            let line_warn = project
+                .as_ref()
+                .and_then(|p| p.line_warn_threshold)
+                .unwrap_or(global.default_line_warn_threshold);
+            let branch_warn = project
+                .as_ref()
+                .and_then(|p| p.branch_warn_threshold)
+                .unwrap_or(global.default_branch_warn_threshold);
+
             let (label, raw_rate, threshold, warn) = match metric {
                 "branch" => (
                     "branch coverage",

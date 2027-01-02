@@ -50,10 +50,16 @@ pub fn parse(
         let Some(colon_idx) = line.rfind(':') else {
             continue;
         };
-        let file_name = &line[..colon_idx];
-        if file_name.is_empty() {
+        let raw_file_name = &line[..colon_idx];
+        if raw_file_name.is_empty() {
             continue;
         }
+        let file_name_cow: std::borrow::Cow<'_, str> = if raw_file_name.contains('\\') {
+            std::borrow::Cow::Owned(raw_file_name.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(raw_file_name)
+        };
+        let file_name = file_name_cow.as_ref();
         let rest = &line[colon_idx + 1..];
 
         let mut parts = rest.split_whitespace();
@@ -223,44 +229,60 @@ fn parse_line_num(s: &str) -> i32 {
 fn find_common_prefix(
     files: &std::collections::BTreeMap<String, std::collections::HashMap<i32, i64>>,
 ) -> String {
-    let names: Vec<&str> = files.keys().map(|s| s.as_str()).collect();
-    if names.is_empty() {
+    let Some(first) = files.keys().next().map(String::as_str) else {
         return String::new();
-    }
+    };
+    let Some(last) = files.keys().next_back().map(String::as_str) else {
+        return String::new();
+    };
 
     // If only a single file is present, never strip its local package path —
     // only strip a standard `host.tld/owner/repo/` Go module prefix if present.
-    if names.len() == 1 {
-        let parts: Vec<&str> = names[0].split('/').collect();
+    if files.len() == 1 {
+        let parts: Vec<&str> = first.split('/').collect();
         if parts.len() > 3 && parts[0].contains('.') {
             return format!("{}/{}/{}/", parts[0], parts[1], parts[2]);
         }
         return String::new();
     }
 
-    let first = names[0];
+    // Because `BTreeMap` keys are sorted lexicographically, the longest common
+    // directory prefix across all keys equals the common directory prefix of
+    // just the first and last keys (O(depth) instead of O(N * depth)).
     let mut last_valid = 0;
     for (i, ch) in first.char_indices() {
         if ch != '/' {
             continue;
         }
         let prefix = &first[..=i];
-        if names.iter().all(|n| n.starts_with(prefix)) {
+        if last.starts_with(prefix) {
             last_valid = i + 1;
         } else {
             break;
         }
     }
 
-    // Avoid stripping every file down to a bare filename if all files share one
-    // subdirectory inside a standard Go module (`host/owner/repo/pkg/a.go`,
-    // `host/owner/repo/pkg/b.go`): cap at `host/owner/repo/`.
+    if last_valid == 0 {
+        return String::new();
+    }
+
     let prefix = &first[..last_valid];
-    let segs: Vec<&str> = prefix.trim_end_matches('/').split('/').collect();
-    if segs.len() > 3 && segs[0].contains('.') {
-        let all_bare = names.iter().all(|n| !n[last_valid..].contains('/'));
-        if all_bare {
+    let all_bare = files.keys().all(|n| !n[last_valid..].contains('/'));
+    if all_bare {
+        let segs: Vec<&str> = prefix.trim_end_matches('/').split('/').collect();
+        if segs.len() > 3 && segs[0].contains('.') {
+            // Standard `host.tld/owner/repo/pkg/{a,b}.go`: cap at `host.tld/owner/repo/`.
             return format!("{}/{}/{}/", segs[0], segs[1], segs[2]);
+        }
+        if !(segs.len() == 3 && segs[0].contains('.')) {
+            // For non-domain modules (`myapp/pkg/{a,b}.go`), 2-segment domain
+            // prefixes (`example.com/pkg/{a,b}.go`), or single-dir layouts
+            // (`pkg/{a,b}.go`), back up one segment so files keep their package
+            // directory instead of collapsing to bare filenames.
+            if segs.len() <= 1 {
+                return String::new();
+            }
+            return format!("{}/", segs[..segs.len() - 1].join("/"));
         }
     }
 

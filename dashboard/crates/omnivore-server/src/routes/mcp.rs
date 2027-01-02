@@ -189,10 +189,8 @@ pub async fn mcp_post(
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(addr)| addr.ip());
-    if let Err((status, msg)) = rate_limit::check(&format!(
-        "mcp:{}",
-        rate_limit::client_key(&headers, peer_ip)
-    )) {
+    let rl_key = format!("mcp:{}", rate_limit::client_key(&headers, peer_ip));
+    if let Err((status, msg)) = rate_limit::check(&rl_key) {
         return (status, msg).into_response();
     }
 
@@ -249,6 +247,14 @@ pub async fn mcp_post(
                     )),
                 )
                     .into_response();
+            }
+            // Account for the remaining items in the batch against the client's
+            // rate-limit quota so a 20-item batch cannot amplify work 20x.
+            let extra_cost = items.len().saturating_sub(1) as u32;
+            if extra_cost > 0
+                && let Err((status, msg)) = rate_limit::check_n(&rl_key, extra_cost)
+            {
+                return (status, msg).into_response();
             }
             let mut responses = Vec::with_capacity(items.len());
             for item in items {
@@ -1121,27 +1127,49 @@ async fn tool_get_pr_patch_gaps(db: &Database, key: Option<&ApiKey>, args: &Valu
         ));
     }
 
+    const MAX_PR_UNCOVERED_FILES: usize = 50;
+
     let mut sections = Vec::new();
     let mut json_records = Vec::new();
 
     for rec in records {
+        let total_uncovered_files = rec.uncovered_files.len();
+        let files_truncated = total_uncovered_files > MAX_PR_UNCOVERED_FILES;
         let mut file_lines = Vec::new();
         let mut file_items = Vec::new();
-        for f in &rec.uncovered_files {
-            let ranges = compact_line_ranges(&f.uncovered_lines);
+        for f in rec.uncovered_files.iter().take(MAX_PR_UNCOVERED_FILES) {
+            let all_ranges = compact_line_ranges(&f.uncovered_lines);
+            let lines_truncated = f.uncovered_lines.len() > MAX_UNCOVERED_LINES_RETURNED;
+            let ranges_truncated = all_ranges.len() > MAX_UNCOVERED_RANGES_RETURNED;
+            let shown_lines: Vec<i32> = f
+                .uncovered_lines
+                .iter()
+                .copied()
+                .take(MAX_UNCOVERED_LINES_RETURNED)
+                .collect();
+            let shown_ranges: Vec<String> = all_ranges
+                .into_iter()
+                .take(MAX_UNCOVERED_RANGES_RETURNED)
+                .collect();
+            let suffix = if ranges_truncated || lines_truncated {
+                " (truncated)"
+            } else {
+                ""
+            };
             file_lines.push(format!(
-                "  - `{}` ({}/{} changed lines covered; uncovered: {})",
+                "  - `{}` ({}/{} changed lines covered; uncovered: {}{suffix})",
                 f.path,
                 f.lines_covered,
                 f.lines_total,
-                ranges.join(", ")
+                shown_ranges.join(", ")
             ));
             file_items.push(json!({
                 "path": f.path,
                 "lines_covered": f.lines_covered,
                 "lines_total": f.lines_total,
-                "uncovered_lines": f.uncovered_lines,
-                "uncovered_ranges": ranges,
+                "uncovered_lines": shown_lines,
+                "uncovered_ranges": shown_ranges,
+                "truncated": lines_truncated || ranges_truncated,
             }));
         }
 
@@ -1159,7 +1187,13 @@ async fn tool_get_pr_patch_gaps(db: &Database, key: Option<&ApiKey>, args: &Valu
                 "{header}\n  All changed executable lines are covered."
             ));
         } else {
-            sections.push(format!("{header}\n{}", file_lines.join("\n")));
+            let mut block = format!("{header}\n{}", file_lines.join("\n"));
+            if files_truncated {
+                block.push_str(&format!(
+                    "\n  … showing {MAX_PR_UNCOVERED_FILES} of {total_uncovered_files} files with uncovered lines."
+                ));
+            }
+            sections.push(block);
         }
 
         json_records.push(json!({
@@ -1174,6 +1208,8 @@ async fn tool_get_pr_patch_gaps(db: &Database, key: Option<&ApiKey>, args: &Valu
             "lines_total": rec.lines_total,
             "updated_at": rec.updated_at.to_rfc3339(),
             "uncovered_files": file_items,
+            "uncovered_files_total": total_uncovered_files,
+            "files_truncated": files_truncated,
         }));
     }
 

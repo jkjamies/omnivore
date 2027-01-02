@@ -234,6 +234,39 @@ pub async fn resolve_file_path(
     resolve_file_path_in_tree(&tree, coverage_path, source_root)
 }
 
+/// Cap recursive Git Trees API responses at 16 MiB so an unexpectedly huge
+/// repository tree cannot OOM the dashboard process.
+const MAX_TREE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Per-repo async lock map used to coalesce concurrent cold-cache Git Trees
+/// API fetches (singleflight) so parallel file views don't stampede GitHub.
+static TREE_INFLIGHT: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lookup_cached_tree(github_repo: &str) -> Option<Arc<TreeIndex>> {
+    let mut cache = TREE_CACHE.lock().ok()?;
+    // Drop anything past its TTL while we hold the lock — cheap, and it
+    // keeps the map from growing with repos nobody looks at any more.
+    cache.retain(|_, entry| entry.fetched_at.elapsed() < TREE_TTL);
+    cache.get(github_repo).map(|entry| Arc::clone(&entry.index))
+}
+
+async fn read_response_capped(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
 async fn get_or_fetch_tree(
     github_repo: &str,
     github_token: Option<&str>,
@@ -243,15 +276,28 @@ async fn get_or_fetch_tree(
         return None;
     }
 
-    // Check cache
-    {
-        let mut cache = TREE_CACHE.lock().ok()?;
-        // Drop anything past its TTL while we hold the lock — cheap, and it
-        // keeps the map from growing with repos nobody looks at any more.
-        cache.retain(|_, entry| entry.fetched_at.elapsed() < TREE_TTL);
-        if let Some(entry) = cache.get(github_repo) {
-            return Some(Arc::clone(&entry.index));
-        }
+    // Fast path: cache hit without acquiring per-repo inflight lock.
+    if let Some(hit) = lookup_cached_tree(github_repo) {
+        return Some(hit);
+    }
+
+    // Acquire per-repo singleflight lock so concurrent cold requests wait
+    // instead of firing duplicate GitHub API calls.
+    let repo_lock = {
+        let mut inflight = TREE_INFLIGHT.lock().ok()?;
+        inflight.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(
+            inflight
+                .entry(github_repo.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let _guard = repo_lock.lock().await;
+
+    // Re-check cache after acquiring singleflight lock — an earlier caller may
+    // have just populated it.
+    if let Some(hit) = lookup_cached_tree(github_repo) {
+        return Some(hit);
     }
 
     // Fetch from GitHub Git Trees API (recursive, single call)
@@ -276,7 +322,18 @@ async fn get_or_fetch_tree(
         return None;
     }
 
-    let tree_resp: TreeResponse = resp.json().await.ok()?;
+    let bytes = match read_response_capped(resp, MAX_TREE_RESPONSE_BYTES).await {
+        Some(b) => b,
+        None => {
+            tracing::warn!(
+                repo = %github_repo,
+                limit = MAX_TREE_RESPONSE_BYTES,
+                "Skipped repo tree response exceeding byte ceiling"
+            );
+            return None;
+        }
+    };
+    let tree_resp: TreeResponse = serde_json::from_slice(&bytes).ok()?;
 
     // Build filename → [full_paths] index (only blobs, not directories)
     let mut index: TreeIndex = HashMap::new();
