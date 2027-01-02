@@ -2,6 +2,10 @@
 
 {% block title %}Projects — Omnivore{% endblock %}
 
+{% block head %}
+<script src="/static/projects.js" defer></script>
+{% endblock %}
+
 {% block content %}
 <div class="page-header">
   <h1>Dashboard</h1>
@@ -50,8 +54,9 @@
   <div class="projects-header">
     <h2 class="section-title" style="margin-bottom:0;">Projects</h2>
     <div class="project-search-wrapper">
-      <input type="text" id="project-search" class="project-search" placeholder="Filter projects..." oninput="filterProjects(this)">
-      <button type="button" class="project-search-clear" onclick="clearProjectFilter()" aria-label="Clear filter">&times;</button>
+      <label for="project-search" class="sr-only">Filter projects</label>
+      <input type="text" id="project-search" class="project-search" placeholder="Filter projects...">
+      <button type="button" class="project-search-clear" aria-label="Clear filter">&times;</button>
     </div>
   </div>
   <div id="tag-filter-bar" class="tag-filter-bar" style="display:none;"></div>
@@ -62,7 +67,7 @@
   {% for item in projects %}
   <div class="card project-card project-entry" data-name="{{ item.project.name|lower }}" data-id="{{ item.project.id|lower }}" data-tags="{{ item.project.tags.as_deref().unwrap_or_default()|lower }}">
     <div class="project-row">
-      <button type="button" class="pin-btn" data-project="{{ item.project.id }}" onclick="togglePin(event, this)" aria-label="Pin project"></button>
+      <button type="button" class="pin-btn" data-project="{{ item.project.id }}" aria-label="Pin {{ item.project.name }}" aria-pressed="false"></button>
       <a href="/projects/{{ self.encode_seg(item.project.id) }}" class="card-link project-row-link">
         <div class="project-info">
           <div class="project-name">{{ item.project.name }}</div>
@@ -82,7 +87,7 @@
         </div>
         {% if item.sparkline.contains(',') %}
         <div class="project-sparkline">
-          <svg class="sparkline" viewBox="0 0 240 48" preserveAspectRatio="none" data-values="{{ item.sparkline }}"></svg>
+          <svg class="sparkline" viewBox="0 0 240 48" preserveAspectRatio="none" aria-hidden="true" data-values="{{ item.sparkline }}"></svg>
         </div>
         {% endif %}
         <div class="project-coverage">
@@ -120,153 +125,33 @@
   {% if !activity.is_empty() %}
   <h2 class="section-title" style="margin-top:32px;">Recent Activity</h2>
   <div class="card">
-    <table class="activity-table">
-      <thead>
-        <tr>
-          <th>Time</th>
-          <th>Project</th>
-          <th>Target</th>
-          <th>Commit</th>
-          <th>Line Coverage</th>
-          <th>Lines</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for a in activity %}
-        <tr>
-          <td class="activity-time">{{ self.fmt_activity_time(a.created_at) }}</td>
-          <td><a href="/projects/{{ self.encode_seg(a.project_id) }}">{{ a.project_name }}</a></td>
-          <td>{{ a.target }}</td>
-          <td class="mono">{{ self.short_sha(a.commit_sha) }}</td>
-          <td><span style="font-weight:600;">{{ self.fmt_pct(a.line_rate) }}%</span></td>
-          <td>{{ a.lines_covered }}/{{ a.lines_total }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    <div class="table-wrap">
+      <table class="activity-table">
+        <thead>
+          <tr>
+            <th scope="col">Time</th>
+            <th scope="col">Project</th>
+            <th scope="col">Target</th>
+            <th scope="col">Commit</th>
+            <th scope="col">Line Coverage</th>
+            <th scope="col">Lines</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for a in activity %}
+          <tr>
+            <td class="activity-time">{{ self.fmt_activity_time(a.created_at) }}</td>
+            <td><a href="/projects/{{ self.encode_seg(a.project_id) }}">{{ a.project_name }}</a></td>
+            <td>{{ a.target }}</td>
+            <td class="mono">{{ self.short_sha(a.commit_sha) }}</td>
+            <td><span style="font-weight:600;">{{ self.fmt_pct(a.line_rate) }}%</span></td>
+            <td>{{ a.lines_covered }}/{{ a.lines_total }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
   </div>
   {% endif %}
 {% endif %}
-
-<script>
-// Project pinning
-var PINNED_KEY = 'omnivore-pinned';
-function getPinned() {
-  try { return JSON.parse(localStorage.getItem(PINNED_KEY)) || []; } catch(e) { return []; }
-}
-function savePinned(pins) {
-  try { localStorage.setItem(PINNED_KEY, JSON.stringify(pins)); } catch(e) {}
-}
-function togglePin(e, btn) {
-  e.preventDefault();
-  e.stopPropagation();
-  var id = btn.dataset.project;
-  var pins = getPinned();
-  var idx = pins.indexOf(id);
-  if (idx >= 0) { pins.splice(idx, 1); } else { pins.push(id); }
-  savePinned(pins);
-  applyPins();
-}
-function applyPins() {
-  var pins = getPinned();
-  var container = document.getElementById('project-list');
-  if (!container) return;
-  var entries = Array.from(container.querySelectorAll('.project-entry'));
-  // Update pin button states
-  entries.forEach(function(el) {
-    var btn = el.querySelector('.pin-btn');
-    var id = btn?.dataset.project;
-    var pinned = id && pins.indexOf(id) >= 0;
-    if (btn) btn.classList.toggle('pinned', pinned);
-  });
-  // Sort: pinned first, preserve original order within each group
-  var pinned = entries.filter(function(el) { return pins.indexOf(el.querySelector('.pin-btn')?.dataset.project) >= 0; });
-  var unpinned = entries.filter(function(el) { return pins.indexOf(el.querySelector('.pin-btn')?.dataset.project) < 0; });
-  pinned.concat(unpinned).forEach(function(el) { container.appendChild(el); });
-}
-applyPins();
-
-// Sparkline rendering
-document.querySelectorAll('.sparkline').forEach(function(svg) {
-  var raw = svg.dataset.values;
-  if (!raw) return;
-  var vals = raw.split(',').map(Number);
-  if (vals.length < 2) return;
-  var w = 240, h = 48, pad = 2;
-  var min = Math.min.apply(null, vals);
-  var max = Math.max.apply(null, vals);
-  var range = max - min || 0.01;
-  var points = vals.map(function(v, i) {
-    var x = pad + (i / (vals.length - 1)) * (w - pad * 2);
-    var y = pad + (1 - (v - min) / range) * (h - pad * 2);
-    return x.toFixed(1) + ',' + y.toFixed(1);
-  }).join(' ');
-  var line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
-  line.setAttribute('points', points);
-  line.setAttribute('fill', 'none');
-  line.setAttribute('stroke', 'var(--accent)');
-  line.setAttribute('stroke-width', '1.25');
-  line.setAttribute('stroke-linecap', 'round');
-  line.setAttribute('stroke-linejoin', 'round');
-  svg.appendChild(line);
-});
-
-// Tag filter
-var activeTag = null;
-(function buildTagBar() {
-  var entries = document.querySelectorAll('.project-entry');
-  var tagSet = {};
-  entries.forEach(function(el) {
-    var tags = el.dataset.tags;
-    if (tags) tags.split(',').forEach(function(t) { t = t.trim(); if (t) tagSet[t] = true; });
-  });
-  var tags = Object.keys(tagSet).sort();
-  if (tags.length === 0) return;
-  var bar = document.getElementById('tag-filter-bar');
-  bar.style.display = '';
-  var allBtn = document.createElement('button');
-  allBtn.className = 'tag-filter-btn active';
-  allBtn.textContent = 'All';
-  allBtn.onclick = function() { activeTag = null; applyFilters(); updateTagBtns(); };
-  bar.appendChild(allBtn);
-  tags.forEach(function(tag) {
-    var btn = document.createElement('button');
-    btn.className = 'tag-filter-btn';
-    btn.textContent = tag;
-    btn.dataset.tag = tag;
-    btn.onclick = function() { activeTag = (activeTag === tag) ? null : tag; applyFilters(); updateTagBtns(); };
-    bar.appendChild(btn);
-  });
-})();
-function updateTagBtns() {
-  document.querySelectorAll('.tag-filter-btn').forEach(function(btn) {
-    var isAll = !btn.dataset.tag;
-    btn.classList.toggle('active', isAll ? !activeTag : btn.dataset.tag === activeTag);
-  });
-}
-function applyFilters() {
-  var query = document.getElementById('project-search').value.toLowerCase().trim();
-  var entries = document.querySelectorAll('.project-entry');
-  var clearBtn = document.querySelector('.project-search-clear');
-  var visible = 0;
-  clearBtn.style.display = query ? 'block' : 'none';
-  entries.forEach(function(el) {
-    var textMatch = !query || el.dataset.name.indexOf(query) !== -1 || el.dataset.id.indexOf(query) !== -1;
-    var tagMatch = !activeTag || (el.dataset.tags && el.dataset.tags.split(',').some(function(t) { return t.trim() === activeTag; }));
-    var show = textMatch && tagMatch;
-    el.style.display = show ? '' : 'none';
-    if (show) visible++;
-  });
-  document.getElementById('no-match-msg').style.display = ((query || activeTag) && visible === 0) ? '' : 'none';
-}
-function filterProjects(input) { applyFilters(); }
-function clearProjectFilter() {
-  var input = document.getElementById('project-search');
-  input.value = '';
-  activeTag = null;
-  updateTagBtns();
-  applyFilters();
-  input.focus();
-}
-</script>
 {% endblock %}

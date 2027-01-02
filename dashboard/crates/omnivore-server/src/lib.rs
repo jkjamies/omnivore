@@ -232,7 +232,7 @@ pub fn build_router_with_policy(db: Database, policy: AuthPolicy) -> Router {
         )
         .route(
             "/projects/{project_id}/export/report",
-            routing::get(routes::export::export_report),
+            routing::get(routes::export::export_report).layer(no_store()),
         )
         .route(
             "/projects/{project_id}/files/{*file_path}",
@@ -368,17 +368,15 @@ pub fn build_router_with_policy(db: Database, policy: AuthPolicy) -> Router {
         .layer(axum::Extension(policy))
         .layer(cors_layer())
         .layer(tower_http::compression::CompressionLayer::new())
-        // A CSP is the backstop for the HTML views: templates escape their
-        // inputs, but coverage reports are attacker-supplied on an open
-        // instance, so a missed spot should not become script execution.
-        // 'unsafe-inline' is still required — the pages carry inline
-        // <script> blocks and style attributes — so this bounds *where*
-        // script may come from rather than eliminating injection risk.
+        // Strict `script-src 'self'` CSP backstop for HTML views: all dashboard
+        // JavaScript is served from external `/static/*.js` files with zero
+        // inline `<script>` blocks or `on*=` event attributes, blocking inline
+        // script execution even if an escaping bug were ever introduced.
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
                 "default-src 'self'; \
-                 script-src 'self' 'unsafe-inline'; \
+                 script-src 'self'; \
                  style-src 'self' 'unsafe-inline'; \
                  img-src 'self' data: https://avatars.githubusercontent.com; \
                  connect-src 'self'; \

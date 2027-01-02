@@ -212,23 +212,28 @@ impl ProjectDetailPage {
                 } else {
                     " style=\"display:none;\""
                 };
+                let file_word = if node.file_count == 1 {
+                    "file"
+                } else {
+                    "files"
+                };
                 html.push_str(&format!(
-                    r#"<tr class="tree-dir" data-depth="{depth}" data-dir="{dir_id}" data-parent="{parent_id}"{hidden} onclick="toggleDir(this)">"#,
+                    r#"<tr class="tree-dir" data-depth="{depth}" data-dir="{dir_id}" data-parent="{parent_id}"{hidden}>"#,
                 ));
                 html.push_str(&format!(
-                    r#"<td style="padding-left:{}px;cursor:pointer;"><span class="tree-arrow" data-dir="{dir_id}">&#x25B6;</span> <span class="tree-icon">&#x1F4C1;</span> <strong>{}</strong> <span class="tree-count">({} files)</span></td>"#,
+                    r#"<td style="padding-left:{}px;"><button type="button" class="tree-dir-btn" aria-expanded="false"><span class="tree-arrow" aria-hidden="true">&#x25B6;</span> <span class="tree-icon" aria-hidden="true">&#x1F4C1;</span> <strong>{}</strong> <span class="tree-count">({} {file_word})</span></button></td>"#,
                     indent_px,
                     html_escape(&node.name),
                     node.file_count,
                 ));
                 html.push_str(&format!(
-                    r#"<td><span style="font-weight:600;color:{}">{}</span> {}</td>"#,
+                    r#"<td><span style="font-weight:600;color:{}">{}%</span> {}</td>"#,
                     line_color,
                     fmt_pct_val(node.line_rate),
                     delta_html,
                 ));
                 html.push_str(&format!(
-                    r#"<td><span style="font-weight:600;color:{}">{}</span> {}</td>"#,
+                    r#"<td><span style="font-weight:600;color:{}">{}%</span> {}</td>"#,
                     branch_color,
                     fmt_pct_val(node.branch_rate),
                     branch_delta_html,
@@ -273,13 +278,13 @@ impl ProjectDetailPage {
                     ));
                 }
                 html.push_str(&format!(
-                    r#"<td><span style="font-weight:600;color:{}">{}</span> {}</td>"#,
+                    r#"<td><span style="font-weight:600;color:{}">{}%</span> {}</td>"#,
                     line_color,
                     fmt_pct_val(node.line_rate),
                     delta_html,
                 ));
                 html.push_str(&format!(
-                    r#"<td><span style="font-weight:600;color:{}">{}</span> {}</td>"#,
+                    r#"<td><span style="font-weight:600;color:{}">{}%</span> {}</td>"#,
                     branch_color,
                     fmt_pct_val(node.branch_rate),
                     branch_delta_html,

@@ -21,7 +21,7 @@ Tracks implemented and planned capabilities in Omnivore. All built features are 
 | Dashboard | Configurable global and per-project thresholds, retention limits, and Markdown/JSON report & comparison exports |
 | Embeds & Health | SVG coverage badges (`/badge/{project_id}`), SVG trend embeds (`/embed/{project_id}/trend`), `/health` & container `healthcheck` subcommand |
 | Security | GitHub OAuth login, repo-derived permissions, explicit admin resolution (`OMNIVORE_ADMIN_USERS` / `OMNIVORE_GITHUB_ORG`), global & project-scoped API keys |
-| Security | Opt-in ChaCha20-Poly1305 session & webhook secret encryption (`OMNIVORE_SECRET_KEY`), CSRF protection, CSP/HSTS/`X-Frame-Options`/`Permissions-Policy`/`COOP`/CORS headers, fail-closed rate limiting, startup posture banner |
+| Security | Opt-in ChaCha20-Poly1305 session & webhook secret encryption (`OMNIVORE_SECRET_KEY`), CSRF protection, strict `script-src 'self'` CSP / HSTS / `X-Frame-Options` / `Permissions-Policy` / `COOP` / CORS headers, fail-closed rate limiting, startup posture banner |
 | Packaging | Multi-arch GHCR Docker image (`ghcr.io/jkjamies/omnivore`), root `docker-compose.yml`, release binary tarballs + SHA256SUMS |
 
 ## Planned / Backlog

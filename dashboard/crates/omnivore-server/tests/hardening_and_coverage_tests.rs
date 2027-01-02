@@ -362,7 +362,7 @@ async fn settings_forms_reject_non_finite_floats_and_mask_webhook_urls_in_html()
 
 #[tokio::test]
 async fn templates_percent_encode_special_project_ids_and_file_paths() {
-    let (app, _) = setup().await;
+    let (app, db) = setup().await;
 
     let special_id = "team#1 100%";
     let encoded_id = "team%231%20100%25";
@@ -438,6 +438,10 @@ async fn templates_percent_encode_special_project_ids_and_file_paths() {
     let settings_html = body_text(settings).await;
     assert!(settings_html.contains(&format!("/badge/{encoded_id}")));
     assert!(settings_html.contains(&format!("action=\"/projects/{encoded_id}/thresholds\"")));
+
+    db.set_project_repository(special_id, Some("acme/special"), None)
+        .await
+        .unwrap();
 
     let file_resp = app
         .clone()
@@ -691,7 +695,8 @@ async fn badge_embed_and_export_enforce_csp_thresholds_and_unicode_sha() {
     let dark_svg = body_text(dark_embed).await;
     assert!(dark_svg.contains("#1a1d27"));
     assert!(dark_svg.contains("Branch Coverage"));
-    assert!(dark_svg.contains("1 points"));
+    assert!(dark_svg.contains("1 point"));
+    assert!(!dark_svg.contains("1 points"));
     assert!(!dark_svg.contains("NaN"));
 
     // Export honors project line_threshold=0.60 -> status "Passing", handles emoji SHA.

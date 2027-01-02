@@ -24,7 +24,7 @@
     <p><strong>Copy your API key now.</strong> It will not be shown again.</p>
     <div class="api-key-box">
       <code id="apiKeyValue">{{ key.key }}</code>
-      <button type="button" class="btn-copy" onclick="copyKey()" title="Copy to clipboard">&#x2398;</button>
+      <button type="button" class="btn-copy" data-copy-target="apiKeyValue" title="Copy to clipboard" aria-label="Copy API key to clipboard">&#x2398;</button>
     </div>
     <p class="settings-hint">Prefix: <code>{{ key.key_prefix }}...</code></p>
   </div>
@@ -48,12 +48,4 @@
     {% endmatch %}
   </div>
 </div>
-
-<script>
-function copyKey() {
-  var el = document.getElementById('apiKeyValue');
-  if (!el) return;
-  window.omnivoreCopyText(el.textContent, el.parentElement.querySelector('.btn-copy'));
-}
-</script>
 {% endblock %}

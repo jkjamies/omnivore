@@ -140,7 +140,7 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            c if c.is_control() => {}
+            c if c.is_control() || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {}
             c => out.push(c),
         }
     }
@@ -185,4 +185,22 @@ fn render_badge(label: &str, value: &str, color: &str) -> String {
         label_x = (label_width / 2.0) as u32,
         value_x = (label_width + value_width / 2.0) as u32,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_escape_strips_control_chars_and_xml_noncharacters() {
+        let escaped = xml_escape("cov\u{FFFE}test\u{FFFF}\x00\x07<&>\"'");
+        assert_eq!(escaped, "covtest&lt;&amp;&gt;&quot;&apos;");
+        assert!(!escaped.contains('\u{FFFE}'));
+        assert!(!escaped.contains('\u{FFFF}'));
+
+        let svg = render_badge("cov\u{FFFE}age", "85.0%\u{FFFF}", "#4c1");
+        assert!(!svg.contains('\u{FFFE}'));
+        assert!(!svg.contains('\u{FFFF}'));
+        assert!(svg.contains("<title>covage: 85.0%</title>"));
+    }
 }

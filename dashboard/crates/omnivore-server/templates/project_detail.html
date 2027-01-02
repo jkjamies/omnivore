@@ -3,7 +3,10 @@
 {% block title %}{{ project.name }} — Omnivore{% endblock %}
 
 {% block head %}
-<script src="/static/vendor/chart.umd.min.js"></script>
+{% if self.has_trend() %}
+<script src="/static/vendor/chart.umd.min.js" defer></script>
+{% endif %}
+<script src="/static/project_detail.js" defer></script>
 {% endblock %}
 
 {% block content %}
@@ -12,11 +15,11 @@
 </div>
 
 <div class="page-header">
-  <h1>{{ project.name }}<a href="/projects/{{ self.encoded_project_id() }}/settings" class="settings-gear" title="Project settings">&#9881;</a></h1>
+  <h1>{{ project.name }}<a href="/projects/{{ self.encoded_project_id() }}/settings" class="settings-gear" title="Project settings" aria-label="Project settings">&#9881;</a></h1>
   {% if branches.len() > 1 %}
   <form method="get" action="/projects/{{ self.encoded_project_id() }}" style="margin-top:8px;display:inline-flex;align-items:center;gap:8px;">
     <label for="branchFilter" style="font-size:13px;color:var(--text-muted);">Branch:</label>
-    <select id="branchFilter" name="branch" onchange="this.form.submit()" style="padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg-card);color:var(--text);font-size:13px;">
+    <select id="branchFilter" name="branch" data-auto-submit style="padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg-card);color:var(--text);font-size:13px;">
       <option value="">All branches</option>
       {% for b in branches %}
       <option value="{{ b }}"{% if self.is_selected_branch(b) %} selected{% endif %}>{{ b }}</option>
@@ -154,17 +157,17 @@
   <details class="file-breakdown" open>
     <summary>File Breakdown ({{ t.files.len() }} files)</summary>
     <div class="file-search-wrap">
-      <input type="text" class="file-search" placeholder="Filter files..." oninput="filterTree(this)">
-      <button type="button" class="file-search-clear" onclick="clearFilter(this)" aria-label="Clear filter">&times;</button>
+      <input type="text" class="file-search" placeholder="Filter files..." aria-label="Filter files">
+      <button type="button" class="file-search-clear" aria-label="Clear filter">&times;</button>
     </div>
     <div class="table-wrap">
       <table class="file-tree-table">
         <thead>
           <tr>
-            <th>File</th>
-            <th style="width:120px;" class="sortable-th" onclick="sortTreeCol(this, 'line')">Lines <span class="sort-indicator"></span></th>
-            <th style="width:120px;" class="sortable-th" onclick="sortTreeCol(this, 'branch')">Branches <span class="sort-indicator"></span></th>
-            <th style="width:160px;"></th>
+            <th scope="col">File</th>
+            <th scope="col" style="width:120px;" class="sortable-th" aria-sort="none"><button type="button" class="sort-btn" data-sort-col="line">Lines <span class="sort-indicator" aria-hidden="true"></span></button></th>
+            <th scope="col" style="width:120px;" class="sortable-th" aria-sort="none"><button type="button" class="sort-btn" data-sort-col="branch">Branches <span class="sort-indicator" aria-hidden="true"></span></button></th>
+            <th scope="col" style="width:160px;"><span class="sr-only">Coverage bar</span></th>
           </tr>
         </thead>
         <tbody>
@@ -186,6 +189,7 @@
   <div class="chart-container">
     <canvas id="trendChart"></canvas>
   </div>
+  <script type="application/json" id="trend-data">{{ self.all_trends_json()|safe }}</script>
 </div>
 {% endif %}
 
@@ -201,10 +205,10 @@
     <table class="hotspot-table">
       <thead>
         <tr>
-          <th>File</th>
-          <th style="width:100px;">Uncovered</th>
-          <th style="width:100px;">Coverage</th>
-          <th style="width:160px;"></th>
+          <th scope="col">File</th>
+          <th scope="col" style="width:100px;">Uncovered</th>
+          <th scope="col" style="width:100px;">Coverage</th>
+          <th scope="col" style="width:160px;"><span class="sr-only">Coverage bar</span></th>
         </tr>
       </thead>
       <tbody>
@@ -224,22 +228,22 @@
 
 {% if !export_snapshots.is_empty() %}
 <div style="margin-bottom:16px;display:flex;gap:8px;">
-  <button type="button" class="btn" onclick="document.getElementById('exportModal').style.display='flex'">Export Report</button>
+  <button type="button" class="btn" data-modal-open="exportModal">Export Report</button>
 </div>
 {% endif %}
 
 {# -- Export modal -- #}
 {% if !export_snapshots.is_empty() %}
-<div id="exportModal" class="modal-overlay" style="display:none;" onclick="if(event.target===this)this.style.display='none'">
+<div id="exportModal" class="modal-overlay" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="exportModalTitle">
   <div class="modal">
     <div class="modal-header">
-      <h2>Export Coverage Report</h2>
-      <button type="button" class="modal-close" onclick="document.getElementById('exportModal').style.display='none'">&times;</button>
+      <h2 id="exportModalTitle">Export Coverage Report</h2>
+      <button type="button" class="modal-close" data-modal-close aria-label="Close">&times;</button>
     </div>
     <form class="export-form" action="/projects/{{ self.encoded_project_id() }}/export/report" method="get">
       <div class="export-field">
         <label for="current">Snapshot</label>
-        <select id="current" name="current" onchange="updateBaseline()">
+        <select id="current" name="current">
           <option value="">Latest</option>
           {% for snap in export_snapshots %}
           <option value="{{ snap.id }}" data-idx="{{ loop.index0 }}">
@@ -283,414 +287,33 @@
 </div>
 {% endif %}
 
-<script>
-// Close any open modal on Escape key
-document.addEventListener('keydown', function(e) {
-  if (e.key === 'Escape') {
-    var modals = document.querySelectorAll('.modal-overlay');
-    for (var i = 0; i < modals.length; i++) {
-      if (modals[i].style.display !== 'none') modals[i].style.display = 'none';
-    }
-  }
-});
-
-// Export modal: filter baseline options based on selected snapshot
-function updateBaseline() {
-  var currentSel = document.getElementById('current');
-  var baselineSel = document.getElementById('baseline');
-  if (!currentSel || !baselineSel) return;
-  var currentIdx = currentSel.selectedIndex;
-  var currentDataIdx = currentIdx === 0 ? 0 : parseInt(currentSel.options[currentIdx].getAttribute('data-idx'));
-  var prevValue = baselineSel.value;
-  baselineSel.value = '';
-  for (var i = 1; i < baselineSel.options.length; i++) {
-    var opt = baselineSel.options[i];
-    var idx = parseInt(opt.getAttribute('data-idx'));
-    if (idx > currentDataIdx) {
-      opt.style.display = '';
-      opt.disabled = false;
-    } else {
-      opt.style.display = 'none';
-      opt.disabled = true;
-    }
-  }
-  if (prevValue) {
-    for (var i = 1; i < baselineSel.options.length; i++) {
-      var opt = baselineSel.options[i];
-      if (!opt.disabled && opt.value === prevValue) {
-        baselineSel.value = prevValue;
-        break;
-      }
-    }
-  }
-}
-document.addEventListener('DOMContentLoaded', updateBaseline);
-
-function childRows(scope, dirId) {
-  var rows = scope.querySelectorAll('tbody tr[data-parent]');
-  var out = [];
-  for (var i = 0; i < rows.length; i++) {
-    if (rows[i].getAttribute('data-parent') === dirId) out.push(rows[i]);
-  }
-  return out;
-}
-function toggleDir(row) {
-  var dirId = row.getAttribute('data-dir');
-  if (dirId === null) return;
-  var scope = row.closest('table') || document;
-  var arrow = row.querySelector('.tree-arrow');
-  var isOpen = arrow.classList.contains('open');
-  if (isOpen) {
-    arrow.classList.remove('open');
-    collapseDir(dirId, scope);
-  } else {
-    arrow.classList.add('open');
-    expandDir(dirId, scope);
-  }
-}
-function expandDir(dirId, scope) {
-  var rows = childRows(scope || document, dirId);
-  for (var i = 0; i < rows.length; i++) {
-    rows[i].style.display = '';
-  }
-}
-function collapseDir(dirId, scope) {
-  var container = scope || document;
-  var rows = childRows(container, dirId);
-  for (var i = 0; i < rows.length; i++) {
-    rows[i].style.display = 'none';
-    // Also collapse any open sub-directories
-    var subDirId = rows[i].getAttribute('data-dir');
-    if (subDirId) {
-      var arrow = rows[i].querySelector('.tree-arrow');
-      if (arrow) arrow.classList.remove('open');
-      collapseDir(subDirId, container);
-    }
-  }
-}
-// Stamp original DOM order synchronously (tables are already parsed above)
-// and auto-expand top-level directories so early clicks before deferred scripts
-// finish cannot corrupt the recorded tree order.
-(function initFileTrees() {
-  var tables = document.querySelectorAll('.file-tree-table');
-  for (var t = 0; t < tables.length; t++) {
-    var rows = tables[t].querySelectorAll('tbody tr');
-    for (var r = 0; r < rows.length; r++) {
-      rows[r].setAttribute('data-orig-idx', String(r));
-    }
-  }
-  var topDirs = document.querySelectorAll('tr.tree-dir[data-depth="0"]');
-  for (var i = 0; i < topDirs.length; i++) {
-    var dirId = topDirs[i].getAttribute('data-dir');
-    var arrow = topDirs[i].querySelector('.tree-arrow');
-    if (arrow) arrow.classList.add('open');
-    expandDir(dirId, topDirs[i].closest('table') || document);
-  }
-})();
-
-// File search/filter
-function filterTree(input) {
-  var query = input.value.toLowerCase().trim();
-  var table = input.closest('.file-breakdown').querySelector('.file-tree-table');
-
-  // If the table is currently flat-sorted by a column, restore tree hierarchy
-  // and clear sort indicators before applying or clearing a filter so directory
-  // rows and file rows never interleave out of order.
-  if (table.querySelector('.sortable-th[data-sort]')) {
-    var allTh = table.querySelectorAll('.sortable-th');
-    for (var j = 0; j < allTh.length; j++) {
-      allTh[j].removeAttribute('data-sort');
-      allTh[j].querySelector('.sort-indicator').textContent = '';
-    }
-    restoreTree(table);
-  }
-
-  var rows = table.querySelectorAll('tbody tr');
-
-  if (!query) {
-    // Reset: hide nested rows and collapse arrow state, then restore root items
-    // (both top-level directories and root-level files) and re-expand top-level dirs.
-    for (var i = 0; i < rows.length; i++) {
-      var depth = parseInt(rows[i].getAttribute('data-depth'), 10);
-      rows[i].style.display = depth === 0 ? '' : 'none';
-      rows[i].classList.remove('filter-match');
-      var rowArrow = rows[i].querySelector('.tree-arrow');
-      if (rowArrow) rowArrow.classList.remove('open');
-    }
-    var topDirs = table.querySelectorAll('tr.tree-dir[data-depth="0"]');
-    for (var i = 0; i < topDirs.length; i++) {
-      topDirs[i].style.display = '';
-      var dirId = topDirs[i].getAttribute('data-dir');
-      var arrow = topDirs[i].querySelector('.tree-arrow');
-      if (arrow) arrow.classList.add('open');
-      expandDir(dirId, table);
-    }
-    return;
-  }
-
-  // Precompute directory lookup once per filter pass instead of querying the DOM per file.
-  var byDir = Object.create(null);
-  for (var i = 0; i < rows.length; i++) {
-    var d = rows[i].getAttribute('data-dir');
-    if (d !== null) byDir[d] = rows[i];
-  }
-
-  // First pass: find matching files
-  var matchedParents = Object.create(null);
-  for (var i = 0; i < rows.length; i++) {
-    var row = rows[i];
-    var path = row.getAttribute('data-path');
-    if (path && path.toLowerCase().indexOf(query) !== -1) {
-      row.style.display = '';
-      row.classList.add('filter-match');
-      // Show all ancestor directories
-      collectParents(row, byDir, matchedParents);
-    } else if (row.classList.contains('tree-file')) {
-      row.style.display = 'none';
-      row.classList.remove('filter-match');
-    }
-  }
-
-  // Second pass: show/hide directories based on whether they have matching descendants
-  for (var i = 0; i < rows.length; i++) {
-    var row = rows[i];
-    if (row.classList.contains('tree-dir')) {
-      var dirId = row.getAttribute('data-dir');
-      if (matchedParents[dirId]) {
-        row.style.display = '';
-        var arrow = row.querySelector('.tree-arrow');
-        if (arrow) arrow.classList.add('open');
-      } else {
-        row.style.display = 'none';
-        var arrow = row.querySelector('.tree-arrow');
-        if (arrow) arrow.classList.remove('open');
-      }
-    }
-  }
-}
-
-function clearFilter(btn) {
-  var input = btn.parentElement.querySelector('.file-search');
-  input.value = '';
-  filterTree(input);
-  input.focus();
-}
-
-function collectParents(row, byDir, parentSet) {
-  var parentId = row.getAttribute('data-parent');
-  while (parentId) {
-    if (parentSet[parentId]) break;
-    parentSet[parentId] = true;
-    var parentRow = byDir[parentId];
-    if (!parentRow) break;
-    parentId = parentRow.getAttribute('data-parent');
-  }
-}
-
-// Column sorting for file tree
-function sortTreeCol(th, col) {
-  var table = th.closest('table');
-  var tbody = table.querySelector('tbody');
-  var rows = Array.from(tbody.querySelectorAll('tr'));
-  var fileRows = rows.filter(function(r) { return r.classList.contains('tree-file'); });
-  var dirRows = rows.filter(function(r) { return r.classList.contains('tree-dir'); });
-
-  // Determine sort direction
-  var current = th.getAttribute('data-sort');
-  // Clear all sort indicators in this table
-  var allTh = table.querySelectorAll('.sortable-th');
-  for (var i = 0; i < allTh.length; i++) {
-    allTh[i].removeAttribute('data-sort');
-    allTh[i].querySelector('.sort-indicator').textContent = '';
-  }
-
-  if (current === 'asc') {
-    // Already ascending → go descending
-    th.setAttribute('data-sort', 'desc');
-    th.querySelector('.sort-indicator').textContent = ' ▼';
-  } else if (current === 'desc') {
-    // Already descending → restore tree view
-    restoreTree(table);
-    return;
-  } else {
-    // Not sorted → sort ascending (worst first)
-    th.setAttribute('data-sort', 'asc');
-    th.querySelector('.sort-indicator').textContent = ' ▲';
-  }
-
-  var attr = col === 'line' ? 'data-line-rate' : 'data-branch-rate';
-  var dir = th.getAttribute('data-sort') === 'asc' ? 1 : -1;
-
-  fileRows.sort(function(a, b) {
-    var va = parseFloat(a.getAttribute(attr)) || 0;
-    var vb = parseFloat(b.getAttribute(attr)) || 0;
-    return (va - vb) * dir;
-  });
-
-  // Hide directory rows, show sorted file rows flat
-  for (var i = 0; i < dirRows.length; i++) {
-    dirRows[i].style.display = 'none';
-  }
-  for (var i = 0; i < fileRows.length; i++) {
-    fileRows[i].style.display = '';
-    fileRows[i].style.paddingLeft = '';
-    // Reset indent to flat
-    var td = fileRows[i].querySelector('td');
-    if (td) td.style.paddingLeft = '12px';
-    tbody.appendChild(fileRows[i]);
-  }
-}
-
-function restoreTree(table) {
-  var tbody = table.querySelector('tbody');
-  var rows = Array.from(tbody.querySelectorAll('tr'));
-
-  // Restore original tree hierarchy order recorded at initial render
-  rows.sort(function(a, b) {
-    var ia = parseInt(a.getAttribute('data-orig-idx'), 10) || 0;
-    var ib = parseInt(b.getAttribute('data-orig-idx'), 10) || 0;
-    return ia - ib;
-  });
-
-  for (var i = 0; i < rows.length; i++) {
-    var row = rows[i];
-    var depth = parseInt(row.getAttribute('data-depth'), 10);
-    if (row.classList.contains('tree-dir')) {
-      row.style.display = depth === 0 ? '' : 'none';
-      var arrow = row.querySelector('.tree-arrow');
-      if (arrow) {
-        if (depth === 0) {
-          arrow.classList.add('open');
-        } else {
-          arrow.classList.remove('open');
-        }
-      }
-    } else {
-      // File rows: re-apply original indent and keep root-level files visible
-      var td = row.querySelector('td');
-      if (td) td.style.paddingLeft = (depth * 20 + 12) + 'px';
-      row.style.display = depth === 0 ? '' : 'none';
-    }
-    tbody.appendChild(row);
-  }
-
-  // Re-expand top-level directories
-  var topDirs = table.querySelectorAll('tr.tree-dir[data-depth="0"]');
-  for (var i = 0; i < topDirs.length; i++) {
-    var dirId = topDirs[i].getAttribute('data-dir');
-    expandDir(dirId, table);
-  }
-}
-</script>
-
 {% if !activity.is_empty() %}
 <h2 class="section-title" style="margin-top:32px;">Recent Activity</h2>
 <div class="card">
-  <table class="activity-table">
-    <thead>
-      <tr>
-        <th>Time</th>
-        <th>Target</th>
-        <th>Commit</th>
-        <th>Line Coverage</th>
-        <th>Lines</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for a in activity %}
-      <tr>
-        <td class="activity-time">{{ self.fmt_activity_time(a.created_at) }}</td>
-        <td>{{ a.target }}</td>
-        <td class="mono">{{ self.activity_short_sha(a.commit_sha) }}</td>
-        <td><span style="font-weight:600;">{{ self.fmt_pct(a.line_rate) }}%</span></td>
-        <td>{{ a.lines_covered }}/{{ a.lines_total }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table class="activity-table">
+      <thead>
+        <tr>
+          <th scope="col">Time</th>
+          <th scope="col">Target</th>
+          <th scope="col">Commit</th>
+          <th scope="col">Line Coverage</th>
+          <th scope="col">Lines</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for a in activity %}
+        <tr>
+          <td class="activity-time">{{ self.fmt_activity_time(a.created_at) }}</td>
+          <td>{{ a.target }}</td>
+          <td class="mono">{{ self.activity_short_sha(a.commit_sha) }}</td>
+          <td><span style="font-weight:600;">{{ self.fmt_pct(a.line_rate) }}%</span></td>
+          <td>{{ a.lines_covered }}/{{ a.lines_total }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </div>
-{% endif %}
-
-{% if self.has_trend() %}
-<script>
-(function() {
-  const allTrends = {{ self.all_trends_json()|safe }};
-  function chartPalette() {
-    var t = document.documentElement.getAttribute('data-theme');
-    var dark = t === 'dark' || (t !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    return {
-      grid: dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)',
-      text: dark ? '#8b8fa3' : '#6c757d',
-    };
-  }
-  const palette = chartPalette();
-
-  const colors = [
-    { line: '#4361ee', bg: 'rgba(67,97,238,0.1)' },
-    { line: '#e74c3c', bg: 'rgba(231,76,60,0.1)' },
-    { line: '#2ecc71', bg: 'rgba(46,204,113,0.1)' },
-    { line: '#f39c12', bg: 'rgba(243,156,18,0.1)' },
-  ];
-
-  // Build datasets: one line per target
-  const datasets = [];
-  let labels = [];
-
-  allTrends.forEach(function(t, i) {
-    const color = colors[i % colors.length];
-    const trendData = t.data;
-    if (trendData.length > labels.length) {
-      labels = trendData.map(function(p) {
-        var d = new Date(p.created_at);
-        return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-      });
-    }
-    datasets.push({
-      label: t.label + ' (Line %)',
-      data: trendData.map(function(p) { return (p.line_rate * 100).toFixed(1); }),
-      borderColor: color.line,
-      backgroundColor: color.bg,
-      fill: true,
-      tension: 0.3,
-      pointRadius: 3,
-      pointHoverRadius: 5,
-    });
-  });
-
-  const chart = new Chart(document.getElementById('trendChart'), {
-    type: 'line',
-    data: { labels: labels, datasets: datasets },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      interaction: { intersect: false, mode: 'index' },
-      plugins: {
-        legend: { labels: { color: palette.text, usePointStyle: true, pointStyle: 'circle' } }
-      },
-      scales: {
-        y: {
-          min: 0,
-          max: 100,
-          grid: { color: palette.grid },
-          ticks: { color: palette.text, callback: function(v) { return v + '%'; } }
-        },
-        x: {
-          grid: { display: false },
-          ticks: { color: palette.text }
-        }
-      }
-    }
-  });
-
-  document.addEventListener('omnivore-theme-change', function() {
-    var next = chartPalette();
-    chart.options.plugins.legend.labels.color = next.text;
-    chart.options.scales.y.grid.color = next.grid;
-    chart.options.scales.y.ticks.color = next.text;
-    chart.options.scales.x.ticks.color = next.text;
-    chart.update('none');
-  });
-})();
-</script>
 {% endif %}
 {% endblock %}
