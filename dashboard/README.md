@@ -29,19 +29,22 @@ All configuration is via environment variables:
 | `GITHUB_CLIENT_SECRET` | — | GitHub OAuth App client secret |
 | `OMNIVORE_GITHUB_SCOPES` | `read:user,read:org` | OAuth scopes requested at login. Add `repo` only if you need the source view for private repositories |
 | `OMNIVORE_ADMIN_USERS` | — | Comma-separated GitHub usernames who are dashboard admins |
-| `OMNIVORE_GITHUB_ORG` | — | GitHub org for admin resolution (org owners = dashboard admins) |
+| `OMNIVORE_ALLOWED_USERS` | — | Comma-separated GitHub usernames allowed interactive OAuth access (restricts logins alongside `OMNIVORE_GITHUB_ORG` and `OMNIVORE_ADMIN_USERS`) |
+| `OMNIVORE_GITHUB_ORG` | — | GitHub org for admin resolution (org owners = dashboard admins) and viewer restriction (only active org members may log in) |
 | `OMNIVORE_COOKIE_SECURE` | *(auto)* | Force the `Secure` flag on auth cookies (and enable `Strict-Transport-Security` HSTS). Defaults to on when `OMNIVORE_DASHBOARD_URL` is `https://` |
 | `OMNIVORE_REQUIRE_API_KEY` | `false` | Require `X-API-Key` or `Authorization: Bearer` on all write endpoints and `/mcp`, even before any key exists |
 | `OMNIVORE_CORS_ORIGINS` | *(same-origin)* | Comma-separated allowed origins (or `*` for any); also checked by `POST /mcp` `Origin` validation |
-| `OMNIVORE_MAX_UPLOAD_BYTES` | `33554432` | Maximum accepted ingest body (32 MiB) |
+| `OMNIVORE_MAX_UPLOAD_BYTES` | `33554432` | Maximum accepted ingest body (server default: 32 MiB; CLI `upload` default: 128 MiB) |
 | `OMNIVORE_RATCHET_BRANCHES` | `main,master` | Branches whose snapshots may raise a project's ratchet floor |
 | `OMNIVORE_RATCHET_REQUIRE_BRANCH` | `false` | When `true`, uploads with no branch never raise a project's ratchet floor |
-| `OMNIVORE_SECRET_KEY` | — | Encrypts session GitHub tokens and webhook secrets at rest, and signs CSRF tokens so they survive a restart (use a high-entropy key such as `openssl rand -hex 32`) |
-| `OMNIVORE_SECRET_KEY_PREVIOUS` | — | Comma-separated previous `OMNIVORE_SECRET_KEY` values tried during decryption for zero-downtime key rotation (use comma-free keys) |
+| `OMNIVORE_SECRET_KEY` | — | Encrypts session GitHub tokens and webhook secrets at rest, and signs CSRF / OAuth state cookies so they survive a restart (use a high-entropy key such as `openssl rand -hex 32`) |
+| `OMNIVORE_SECRET_KEY_PREVIOUS` | — | Comma-separated previous `OMNIVORE_SECRET_KEY` values tried during decryption and CSRF / OAuth state verification for zero-downtime key rotation (use comma-free keys) |
 | `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require login to browse coverage, an API key for write endpoints & `/mcp`, and an API key or browser session for `hotspots.md` (fails closed `503`/`401` if OAuth is not configured) |
 | `OMNIVORE_ALLOW_PROJECT_AUTOCREATE` | `true` | Let ingest create a project it has not seen before |
 | `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS` | `false` | Allow private/LAN HTTP webhook destinations (blocked by default as an SSRF guard) |
-| `OMNIVORE_INGEST_RATE_LIMIT` | `60` | Requests per minute per client for ingest, `/mcp` (counted per batch item), `hotspots.md`, and webhook test buttons (`0` disables; fails closed `429` at 10,000 tracked clients) |
+| `OMNIVORE_INGEST_RATE_LIMIT` | `60` | Requests per minute per client for ingest (`0` disables ingest throttling only; non-zero values also serve as fallback for `/mcp`; fails closed `429` at 10,000 tracked clients). Webhook test buttons and `/auth/*` use a fixed `30`/min cap |
+| `OMNIVORE_MCP_RATE_LIMIT` | `60` | Requests per minute per client for `/mcp` (counted per batch item; falls back to non-zero `OMNIVORE_INGEST_RATE_LIMIT` if unset) |
+| `OMNIVORE_HOTSPOTS_RATE_LIMIT` | `60` | Requests per minute per client for `hotspots.md` (`0` disables) |
 | `OMNIVORE_TRUST_PROXY` | `false` | Honor the rightmost valid IP in `X-Forwarded-For` for rate limiting behind a trusted reverse proxy (ignored by default to prevent header spoofing) |
 | `OMNIVORE_DB_MAX_CONNECTIONS` | `8` | Maximum SQLite connection pool size for file-backed databases (clamped `2`–`32`; `:memory:` always uses `1`) |
 | `OMNIVORE_STATIC_DIR` | *(auto)* | Path to static assets directory (auto-detected beside binary, `./static`, or compile-time path) |
@@ -60,9 +63,13 @@ server **fails closed** (`503 Service Unavailable` on UI/read/settings routes,
 
 Once OAuth is on:
 
+- **Viewer scoping:** When `OMNIVORE_GITHUB_ORG` or `OMNIVORE_ALLOWED_USERS` is
+  configured, interactive OAuth sign-ins, view sessions, source reads, and
+  project writes are restricted to active members of `OMNIVORE_GITHUB_ORG`,
+  users in `OMNIVORE_ALLOWED_USERS`, or dashboard admins (`OMNIVORE_ADMIN_USERS`).
 - Project settings, deletion, webhooks, and API-key management require **write access to
-  the project's linked GitHub repository** (admin/maintain/write), or dashboard
-  admin. A project with no linked repository is admin-only. Re-pointing a
+  the project's linked GitHub repository** (admin/maintain/write) plus viewer-policy
+  scoping, or dashboard admin. A project with no linked repository is admin-only. Re-pointing a
   project's linked `github_repo` to a different repository requires **dashboard
   admin** (or a global API key via `PATCH /api/v1/projects/{id}`), preventing a
   single-repo collaborator or project-scoped key from hijacking repository
@@ -71,8 +78,11 @@ Once OAuth is on:
   from `OMNIVORE_ADMIN_USERS` or `OMNIVORE_GITHUB_ORG`. If neither is set, no
   one is an admin.
 - The on-demand source view (`/api/v1/source/...`) requires a login and verifies
-  **GitHub repository read permission** (or dashboard admin) before serving
-  GitHub-fetched, cached, or embedded `source_content`.
+  **GitHub repository read permission** (or dashboard admin; unlinked projects
+  with embedded source require dashboard admin when no org/allowlist is set)
+  before serving GitHub-fetched, cached, or embedded `source_content`.
+  `GET /api/v1/coverage/{project_id}/latest` always strips embedded
+  `sourceContent` from `files_json`.
 - By default coverage *numbers* remain readable without logging in; set
   `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` to require login for browsing coverage
   pages, an API key for `/mcp`, and an API key or browser session for `hotspots.md`.
@@ -96,20 +106,21 @@ open mode (malformed, empty, or revoked headers are rejected with `401`). Set
 last key can never reopen a non-OAuth deployment.
 
 **Serving over HTTPS.** Set `OMNIVORE_DASHBOARD_URL` to your `https://` URL so
-auth cookies are issued with the `Secure` flag and responses include
-`Strict-Transport-Security: max-age=31536000; includeSubDomains`, or set
-`OMNIVORE_COOKIE_SECURE=true` explicitly. Session cookies are `HttpOnly` and
-`SameSite=Lax`. Responses also carry CSP, `X-Content-Type-Options: nosniff`,
-`X-Frame-Options: DENY` (omitted on `/embed/{project_id}/trend`, which sets
-`frame-ancestors *; sandbox`), `Referrer-Policy`, `Permissions-Policy`, and
-`Cross-Origin-Opener-Policy`, plus automatic gzip/brotli compression.
+auth cookies are issued with the `Secure` flag (`__Host-` OAuth state cookie)
+and responses include `Strict-Transport-Security: max-age=31536000; includeSubDomains`,
+or set `OMNIVORE_COOKIE_SECURE=true` explicitly. Session cookies are `HttpOnly`
+and `SameSite=Lax`. Responses also carry strict `script-src 'self'` CSP,
+`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` (omitted on
+`/embed/{project_id}/trend`, which sets `frame-ancestors *; sandbox`),
+`Referrer-Policy`, `Permissions-Policy`, and `Cross-Origin-Opener-Policy`, plus
+automatic gzip/brotli compression.
 
 **GitHub tokens & webhook secrets.** Set `OMNIVORE_SECRET_KEY` (a high-entropy
 random value such as `openssl rand -hex 32`) to encrypt stored session tokens
-and webhook HMAC secrets at rest (ChaCha20-Poly1305) and persist CSRF signing
-keys across restarts. Without it they are stored in plaintext and the database
-file is a credential store. To rotate keys without invalidating existing
-encrypted rows, move the old key(s) into `OMNIVORE_SECRET_KEY_PREVIOUS`
+and webhook HMAC secrets at rest (ChaCha20-Poly1305) and persist CSRF / OAuth
+state signing keys across restarts. Without it they are stored in plaintext and
+the database file is a credential store. To rotate keys without invalidating
+existing encrypted rows, move the old key(s) into `OMNIVORE_SECRET_KEY_PREVIOUS`
 (comma-separated) while setting the new `OMNIVORE_SECRET_KEY`.
 
 Keep `OMNIVORE_GITHUB_SCOPES` as narrow as your use requires; adding `repo`
@@ -127,6 +138,7 @@ OMNIVORE_ALLOW_PROJECT_AUTOCREATE=false # projects must be created deliberately
 OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true    # coverage is not world-readable
 OMNIVORE_SECRET_KEY=...                # encrypt session tokens & webhook secrets
 OMNIVORE_ADMIN_USERS=you               # someone must be able to administer it
+OMNIVORE_GITHUB_ORG=your-org           # or OMNIVORE_ALLOWED_USERS=alice,bob
 GITHUB_CLIENT_ID=... GITHUB_CLIENT_SECRET=...
 OMNIVORE_DASHBOARD_URL=https://...     # implies Secure cookies + HSTS
 # OMNIVORE_TRUST_PROXY=true            # only when behind a trusted reverse proxy
@@ -363,7 +375,7 @@ See [Docker Deployment](../docs/docker-deployment.md) for full Docker/Docker Com
 
 ```sh
 docker build -t omnivore-dashboard .
-docker run -d -p 3000:3000 -v omnivore-data:/data omnivore-dashboard
+docker run -d -p 127.0.0.1:3000:3000 -v omnivore-data:/data omnivore-dashboard
 ```
 
 ### Fly.io / Railway / Render

@@ -11,6 +11,12 @@ use omnivore_core::parsers::{
 };
 use omnivore_core::storage::Database;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
+use tokio::sync::Semaphore;
+
+/// Bound concurrent outbound GitHub API integration sequences triggered by
+/// ingest bursts so slow or throttled GitHub responses cannot exhaust sockets.
+static GITHUB_API_CONCURRENCY: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(16));
 
 /// Query parameters for the universal ingest endpoint.
 #[derive(Deserialize, Default)]
@@ -21,13 +27,13 @@ pub struct IngestParams {
     /// Optional coverage target/flag override (e.g. "unit", "integration",
     /// "JVM_UNIT", "ANDROID_INSTRUMENTED"). Supported across all formats.
     pub target: Option<String>,
-    /// Project ID (required for lcov/llvm-cov, ignored for omnivore).
+    /// Project ID (required for non-Omnivore formats, ignored for omnivore JSON).
     pub project_id: Option<String>,
-    /// Project name (required for lcov/llvm-cov, ignored for omnivore).
+    /// Project name (optional; defaults to project_id for non-Omnivore formats).
     pub project_name: Option<String>,
-    /// Commit SHA (optional, for lcov/llvm-cov).
+    /// Commit SHA (optional, for non-Omnivore formats).
     pub commit_sha: Option<String>,
-    /// Branch name (optional, for lcov/llvm-cov).
+    /// Branch name (optional, for non-Omnivore formats).
     pub branch: Option<String>,
     /// GitHub repo slug for PR comments (e.g., "owner/repo").
     pub github_repo: Option<String>,
@@ -37,10 +43,12 @@ pub struct IngestParams {
     pub base_branch: Option<String>,
 }
 
-/// Ingest a coverage report. Supports omnivore JSON, lcov, and llvm-cov export JSON.
+/// Ingest a coverage report in any supported format: Omnivore JSON, lcov,
+/// llvm-cov export JSON, Go coverprofile, Python coverage.py JSON, Kover XML,
+/// JaCoCo XML, or Cobertura XML.
 ///
 /// Format is auto-detected from content, or can be specified via `?format=` query param.
-/// For lcov and llvm-cov formats, project metadata should be provided via query params:
+/// For external formats, project metadata should be provided via query params:
 /// `?format=lcov&project_id=my-app&project_name=My+App&commit_sha=abc123&branch=main`
 ///
 /// PR comments: pass `github_repo`, `pr_number`, and optionally `base_branch` as query params.
@@ -108,18 +116,33 @@ async fn ingest_coverage_inner(
             )
         }
     })?;
-    let body = String::from_utf8(bytes.to_vec()).map_err(|_| {
+    let body = std::str::from_utf8(&bytes).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
             "Request body must be valid UTF-8".to_string(),
         )
     })?;
 
-    let format = match &params.format {
-        Some(f) => CoverageFormat::from_str_loose(f)
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("Unknown format: {f}. Use omnivore, lcov, llvm-cov, go, python, kover, jacoco, or cobertura")))?,
-        None => CoverageFormat::detect(&body)
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Could not detect format. Specify ?format= query parameter".into()))?,
+    let format = match params
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(f) => CoverageFormat::from_str_loose(f).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Unknown format: {f}. Use omnivore, lcov, llvm-cov, go, python, kover, jacoco, or cobertura"
+                ),
+            )
+        })?,
+        None => CoverageFormat::detect(body).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Could not detect format. Specify ?format= query parameter".into(),
+            )
+        })?,
     };
 
     // Validate optional target/flag override across all formats.
@@ -147,28 +170,28 @@ async fn ingest_coverage_inner(
 
     let (report, mut snapshot) = match format {
         CoverageFormat::Omnivore => {
-            omnivore_json::parse_with_target(&body, target_override.as_deref()).map_err(|e| {
+            omnivore_json::parse_with_target(body, target_override.as_deref()).map_err(|e| {
                 (
                     StatusCode::BAD_REQUEST,
                     format!("Invalid omnivore JSON: {e}"),
                 )
             })?
         }
-        CoverageFormat::Lcov => lcov::parse(&body, &meta)
+        CoverageFormat::Lcov => lcov::parse(body, &meta)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid lcov: {e}")))?,
-        CoverageFormat::LlvmCov => llvm_cov::parse(&body, &meta).map_err(|e| {
+        CoverageFormat::LlvmCov => llvm_cov::parse(body, &meta).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 format!("Invalid llvm-cov export: {e}"),
             )
         })?,
-        CoverageFormat::GoCoverprofile => go_coverprofile::parse(&body, &meta).map_err(|e| {
+        CoverageFormat::GoCoverprofile => go_coverprofile::parse(body, &meta).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 format!("Invalid Go coverprofile: {e}"),
             )
         })?,
-        CoverageFormat::PythonCoverage => python_coverage::parse(&body, &meta).map_err(|e| {
+        CoverageFormat::PythonCoverage => python_coverage::parse(body, &meta).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 format!("Invalid Python coverage.py JSON: {e}"),
@@ -181,20 +204,23 @@ async fn ingest_coverage_inner(
             let target = target_override
                 .as_deref()
                 .unwrap_or(coverage_target::JVM_UNIT);
-            jacoco_xml::parse(&body, &meta, target, format.source()).map_err(|e| {
+            jacoco_xml::parse(body, &meta, target, format.source()).map_err(|e| {
                 (
                     StatusCode::BAD_REQUEST,
                     format!("Invalid JaCoCo/Kover XML: {e}"),
                 )
             })?
         }
-        CoverageFormat::Cobertura => cobertura_xml::parse(&body, &meta).map_err(|e| {
+        CoverageFormat::Cobertura => cobertura_xml::parse(body, &meta).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 format!("Invalid Cobertura XML: {e}"),
             )
         })?,
     };
+    // Release the raw upload buffer (up to 32+ MiB) immediately after parsing
+    // before SQLite writes and outbound GitHub calls.
+    drop(bytes);
 
     // Validate & normalize metadata across ALL formats (including embedded
     // fields in Omnivore JSON) before scope checks or autocreate so malformed
@@ -322,6 +348,19 @@ async fn ingest_coverage_inner(
     };
 
     let project_name = report.project.name.trim().to_string();
+    // Free the full parsed CoverageReport (including any embedded source
+    // content) before DB ingest and outbound GitHub I/O; keep only `files`
+    // when a PR diff will be computed against them.
+    let mut report_files = {
+        let keep_files = params.pr_number.is_some()
+            && params
+                .github_repo
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+        let r = report;
+        if keep_files { Some(r.files) } else { None }
+    };
     let ratchet = db.ingest_snapshot(&snapshot, Some(&project_name))
         .await
         .map_err(|e| {
@@ -410,154 +449,214 @@ async fn ingest_coverage_inner(
             }
         };
 
-        if let Some(token) = github_token {
-            let client = github::GitHubClient::new(token, None);
-            let dashboard_url = omnivore_core::webhooks::public_dashboard_url();
+        let has_github_work = params.pr_number.is_some()
+            || snapshot
+                .commit_sha
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
 
-            // Compute PR diff / patch coverage when a PR number is provided.
-            let mut pr_diff_fetched = false;
-            let patch_coverage = if let Some(pr_number) = params.pr_number {
-                match client.get_pr_changed_lines(repo, pr_number).await {
-                    Ok(changed_files) => {
-                        pr_diff_fetched = true;
-                        let source_root = project_record
-                            .as_ref()
-                            .and_then(|p| p.source_root.as_deref());
-                        github::compute_patch_coverage(&changed_files, &report.files, source_root)
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to fetch PR diff for {repo}#{pr_number}: {e}");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            if let Some(ref patch) = patch_coverage {
-                patch_line_rate = Some(patch.line_rate);
-                if let Some(pr_number) = params.pr_number
-                    && let Err(e) = db
-                        .upsert_pr_patch_coverage(
-                            &snapshot.project_id,
-                            pr_number,
-                            &snapshot.target,
-                            &snapshot.source,
-                            snapshot.commit_sha.as_deref(),
-                            snapshot.branch.as_deref(),
-                            patch,
-                        )
-                        .await
-                {
-                    tracing::warn!(error = %e, "Failed to persist PR patch coverage");
-                }
-                if let Some(min_patch) = project_record.as_ref().and_then(|p| p.patch_threshold)
-                    && patch.line_rate < min_patch
-                {
-                    gate_passed = false;
-                    warnings.push(format!(
-                        "Patch coverage {:.1}% ({}/{}) is below minimum threshold {:.1}%",
-                        patch.line_rate * 100.0,
-                        patch.lines_covered,
-                        patch.lines_total,
-                        min_patch * 100.0,
-                    ));
-                }
-            } else if pr_diff_fetched
-                && let Some(pr_number) = params.pr_number
-                && let Err(e) = db
-                    .delete_pr_patch_coverage(
-                        &snapshot.project_id,
-                        pr_number,
-                        &snapshot.target,
-                        &snapshot.source,
-                    )
-                    .await
+        if let Some(token) = github_token
+            && has_github_work
+        {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                GITHUB_API_CONCURRENCY.acquire(),
+            )
+            .await
             {
-                tracing::warn!(error = %e, "Failed to clear stale PR patch coverage");
-            }
+                Ok(Ok(_gh_permit)) => {
+                    let client = github::GitHubClient::new(token, None);
+                    let dashboard_url = omnivore_core::webhooks::public_dashboard_url();
 
-            // Post or update the series-scoped PR comment.
-            if let Some(pr_number) = params.pr_number {
-                let base_branch = params
-                    .base_branch
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("main");
-                let baseline = db
-                    .get_latest_snapshot_for_branch_and_series(
-                        &snapshot.project_id,
-                        base_branch,
-                        &snapshot.target,
-                        &snapshot.source,
-                    )
-                    .await
-                    .unwrap_or(None);
+                    // Compute PR diff / patch coverage when a PR number is provided.
+                    let mut pr_diff_fetched = false;
+                    let patch_coverage = if let Some(pr_number) = params.pr_number {
+                        match client.get_pr_changed_lines(repo, pr_number).await {
+                            Ok(changed_files) => {
+                                pr_diff_fetched = true;
+                                let source_root = project_record
+                                    .as_ref()
+                                    .and_then(|p| p.source_root.as_deref());
+                                report_files.take().and_then(|files| {
+                                    github::compute_patch_coverage(
+                                        &changed_files,
+                                        &files,
+                                        source_root,
+                                    )
+                                })
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Failed to fetch PR diff for {repo}#{pr_number}: {e}"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    // Drop any remaining parsed file list before outbound comment/status calls.
+                    drop(report_files.take());
 
-                let global_settings = db.get_global_settings().await.unwrap_or_default();
-                let thresholds = github::CommentThresholds {
-                    line_good: project_record
-                        .as_ref()
-                        .and_then(|p| p.line_threshold)
-                        .unwrap_or(global_settings.default_line_threshold),
-                    line_warn: project_record
-                        .as_ref()
-                        .and_then(|p| p.line_warn_threshold)
-                        .unwrap_or(global_settings.default_line_warn_threshold),
-                };
+                    if let Some(ref patch) = patch_coverage {
+                        patch_line_rate = Some(patch.line_rate);
+                        if let Some(pr_number) = params.pr_number
+                            && let Err(e) = db
+                                .upsert_pr_patch_coverage(
+                                    &snapshot.project_id,
+                                    pr_number,
+                                    &snapshot.target,
+                                    &snapshot.source,
+                                    snapshot.commit_sha.as_deref(),
+                                    snapshot.branch.as_deref(),
+                                    patch,
+                                )
+                                .await
+                        {
+                            tracing::warn!(error = %e, "Failed to persist PR patch coverage");
+                        }
+                        if let Some(min_patch) =
+                            project_record.as_ref().and_then(|p| p.patch_threshold)
+                            && patch.line_rate < min_patch
+                        {
+                            gate_passed = false;
+                            warnings.push(format!(
+                                "Patch coverage {:.1}% ({}/{}) is below minimum threshold {:.1}%",
+                                patch.line_rate * 100.0,
+                                patch.lines_covered,
+                                patch.lines_total,
+                                min_patch * 100.0,
+                            ));
+                        }
+                    } else if pr_diff_fetched
+                        && let Some(pr_number) = params.pr_number
+                        && let Err(e) = db
+                            .delete_pr_patch_coverage(
+                                &snapshot.project_id,
+                                pr_number,
+                                &snapshot.target,
+                                &snapshot.source,
+                            )
+                            .await
+                    {
+                        tracing::warn!(error = %e, "Failed to clear stale PR patch coverage");
+                    }
 
-                let comment_body = github::generate_comment_full(
-                    &snapshot,
-                    baseline.as_ref(),
-                    patch_coverage.as_ref(),
-                    dashboard_url.as_deref(),
-                    thresholds,
-                );
-                let marker = github::comment_marker(
-                    &snapshot.project_id,
-                    &snapshot.target,
-                    &snapshot.source,
-                );
+                    // Post or update the series-scoped PR comment and commit status concurrently.
+                    let comment_fut = async {
+                        if let Some(pr_number) = params.pr_number {
+                            let base_branch = params
+                                .base_branch
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("main");
+                            let baseline = db
+                                .get_latest_snapshot_for_branch_and_series(
+                                    &snapshot.project_id,
+                                    base_branch,
+                                    &snapshot.target,
+                                    &snapshot.source,
+                                )
+                                .await
+                                .unwrap_or(None);
 
-                if let Err(e) = client
-                    .post_or_update_comment_with_marker(repo, pr_number, &comment_body, &marker)
-                    .await
-                {
-                    tracing::warn!("Failed to post PR comment to {repo}#{pr_number}: {e}");
+                            let global_settings =
+                                db.get_global_settings().await.unwrap_or_default();
+                            let thresholds = github::CommentThresholds {
+                                line_good: project_record
+                                    .as_ref()
+                                    .and_then(|p| p.line_threshold)
+                                    .unwrap_or(global_settings.default_line_threshold),
+                                line_warn: project_record
+                                    .as_ref()
+                                    .and_then(|p| p.line_warn_threshold)
+                                    .unwrap_or(global_settings.default_line_warn_threshold),
+                            };
+
+                            let comment_body = github::generate_comment_full(
+                                &snapshot,
+                                baseline.as_ref(),
+                                patch_coverage.as_ref(),
+                                dashboard_url.as_deref(),
+                                thresholds,
+                            );
+                            let marker = github::comment_marker(
+                                &snapshot.project_id,
+                                &snapshot.target,
+                                &snapshot.source,
+                            );
+
+                            if let Err(e) = client
+                                .post_or_update_comment_with_marker(
+                                    repo,
+                                    pr_number,
+                                    &comment_body,
+                                    &marker,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    "Failed to post PR comment to {repo}#{pr_number}: {e}"
+                                );
+                            }
+                        }
+                    };
+
+                    let status_fut = async {
+                        if let Some(sha) = snapshot.commit_sha.as_deref().filter(|s| !s.is_empty())
+                        {
+                            let state = if gate_passed { "success" } else { "failure" };
+                            let context = format!("omnivore/coverage ({})", snapshot.target);
+                            let mut desc = format!("Line {:.1}%", snapshot.line_rate * 100.0);
+                            if let Some(ref patch) = patch_coverage {
+                                desc.push_str(&format!(
+                                    " | Patch {:.1}% ({}/{})",
+                                    patch.line_rate * 100.0,
+                                    patch.lines_covered,
+                                    patch.lines_total,
+                                ));
+                            }
+                            if !gate_passed && let Some(first_warn) = warnings.first() {
+                                desc.push_str(&format!(" — {first_warn}"));
+                            }
+                            let target_url = dashboard_url.as_deref().map(|u| {
+                                format!(
+                                    "{}/projects/{}",
+                                    u.trim_end_matches('/'),
+                                    omnivore_core::validation::percent_encode_path_segment(
+                                        &snapshot.project_id
+                                    )
+                                )
+                            });
+                            if let Err(e) = client
+                                .post_commit_status(
+                                    repo,
+                                    sha,
+                                    state,
+                                    &desc,
+                                    target_url.as_deref(),
+                                    &context,
+                                )
+                                .await
+                            {
+                                tracing::warn!("Failed to post commit status to {repo}@{sha}: {e}");
+                            }
+                        }
+                    };
+
+                    tokio::join!(comment_fut, status_fut);
                 }
-            }
-
-            // Post GitHub Commit Status check when a commit SHA is recorded.
-            if let Some(sha) = snapshot.commit_sha.as_deref().filter(|s| !s.is_empty()) {
-                let state = if gate_passed { "success" } else { "failure" };
-                let context = format!("omnivore/coverage ({})", snapshot.target);
-                let mut desc = format!("Line {:.1}%", snapshot.line_rate * 100.0);
-                if let Some(ref patch) = patch_coverage {
-                    desc.push_str(&format!(
-                        " | Patch {:.1}% ({}/{})",
-                        patch.line_rate * 100.0,
-                        patch.lines_covered,
-                        patch.lines_total,
-                    ));
-                }
-                if !gate_passed && let Some(first_warn) = warnings.first() {
-                    desc.push_str(&format!(" — {first_warn}"));
-                }
-                let target_url = dashboard_url.as_deref().map(|u| {
-                    format!(
-                        "{}/projects/{}",
-                        u.trim_end_matches('/'),
-                        omnivore_core::validation::percent_encode_path_segment(
-                            &snapshot.project_id
-                        )
-                    )
-                });
-                if let Err(e) = client
-                    .post_commit_status(repo, sha, state, &desc, target_url.as_deref(), &context)
-                    .await
-                {
-                    tracing::warn!("Failed to post commit status to {repo}@{sha}: {e}");
+                _ => {
+                    tracing::warn!(
+                        %repo,
+                        project_id = %snapshot.project_id,
+                        "GitHub API concurrency queue saturated; skipping PR comment/status for this upload"
+                    );
+                    warnings.push(
+                        "GitHub API queue saturated; PR patch coverage, comment, and commit status were skipped"
+                            .to_string(),
+                    );
                 }
             }
         } else if params.pr_number.is_some() {

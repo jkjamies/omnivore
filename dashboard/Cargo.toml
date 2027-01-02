@@ -19,7 +19,7 @@ repository = "https://github.com/jkjamies/omnivore"
 
 [workspace.dependencies]
 # Async runtime
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "io-util"] }
 
 # Web framework
 axum = { version = "0.8", features = ["json"] }
@@ -61,3 +61,4 @@ anyhow = "1"
 [profile.release]
 strip = true
 lto = true
+codegen-units = 1

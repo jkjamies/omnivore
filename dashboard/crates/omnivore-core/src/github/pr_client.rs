@@ -231,6 +231,13 @@ impl GitHubClient {
             if count < 100 {
                 break;
             }
+            if page == 5 {
+                tracing::warn!(
+                    %repo,
+                    pr_number,
+                    "PR has 500 or more changed files; patch coverage may be truncated at the 500-file pagination ceiling"
+                );
+            }
         }
 
         Ok(changed)

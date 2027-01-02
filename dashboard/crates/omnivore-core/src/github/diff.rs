@@ -193,8 +193,15 @@ pub fn compute_patch_coverage(
     }
 
     let normalized_root = source_root
-        .map(|r| r.trim().replace('\\', "/").trim_matches('/').to_string())
-        .filter(|r| !r.is_empty());
+        .map(|r| {
+            let unified = r.trim().replace('\\', "/");
+            let mut s = unified.as_str();
+            while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix('/')) {
+                s = rest;
+            }
+            s.trim_end_matches('/').to_string()
+        })
+        .filter(|r| !r.is_empty() && r != ".");
 
     let index = CoverageFileIndex::build(coverage_files);
 
