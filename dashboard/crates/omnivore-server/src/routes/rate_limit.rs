@@ -11,7 +11,8 @@
 //! and the goal is to bound accidental or casual abuse, not to survive a
 //! determined attacker with many source addresses.
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -19,9 +20,12 @@ use std::time::{Duration, Instant};
 
 /// Requests allowed per window, per client.
 const DEFAULT_MAX_REQUESTS: u32 = 60;
+const DEFAULT_AUTH_MAX_REQUESTS: u32 = 30;
+const DEFAULT_WEBHOOK_TEST_MAX_REQUESTS: u32 = 30;
 const WINDOW: Duration = Duration::from_secs(60);
 
-/// Cap on tracked clients, so the limiter cannot itself become the memory leak.
+/// Cap on tracked clients per subsystem limiter, so a flood on one endpoint
+/// cannot exhaust memory or starve another subsystem's client table.
 const MAX_TRACKED_CLIENTS: usize = 10_000;
 /// Cap on stored client-key length to prevent memory bloat from long headers.
 const MAX_CLIENT_KEY_LEN: usize = 64;
@@ -29,6 +33,37 @@ const MAX_CLIENT_KEY_LEN: usize = 64;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum interval between repeated capacity-warning log lines.
 const CAPACITY_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Ready-to-return `429 Too Many Requests` error with an RFC 9110 `Retry-After`
+/// delay in seconds.
+#[derive(Debug, Clone)]
+pub struct RateLimitExceeded {
+    pub retry_after_secs: u64,
+    pub message: String,
+}
+
+impl IntoResponse for RateLimitExceeded {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, self.retry_after_secs.to_string())],
+            self.message,
+        )
+            .into_response()
+    }
+}
+
+/// Independent rate-limiter namespaces so a flood on an unauthenticated endpoint
+/// (e.g. `hotspots.md` or `/auth/callback`) cannot fill the client table and
+/// lock out CI uploads or `/mcp` requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitBucket {
+    Ingest,
+    Mcp,
+    Hotspots,
+    WebhookTest,
+    Auth,
+}
 
 struct RateLimiterState {
     buckets: HashMap<String, Bucket>,
@@ -55,6 +90,16 @@ impl RateLimiter {
     }
 
     pub fn check_n(&self, client: &str, limit: u32, cost: u32) -> Result<(), (StatusCode, String)> {
+        self.check_n_detailed(client, limit, cost)
+            .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e.message))
+    }
+
+    pub fn check_n_detailed(
+        &self,
+        client: &str,
+        limit: u32,
+        cost: u32,
+    ) -> Result<(), RateLimitExceeded> {
         if limit == 0 || cost == 0 {
             return Ok(());
         }
@@ -82,14 +127,19 @@ impl RateLimiter {
                 bucket.window_started = now;
                 bucket.count = 0;
             }
-            bucket.count = bucket.count.saturating_add(cost);
-            if bucket.count > limit {
-                tracing::warn!(client = %key, count = bucket.count, "Rate limit exceeded");
-                return Err((
-                    StatusCode::TOO_MANY_REQUESTS,
-                    format!("Rate limit exceeded: more than {limit} requests per minute"),
-                ));
+            let next = bucket.count.saturating_add(cost);
+            if next > limit {
+                let remaining = WINDOW
+                    .saturating_sub(now.duration_since(bucket.window_started))
+                    .as_secs()
+                    .max(1);
+                tracing::warn!(client = %key, count = next, "Rate limit exceeded");
+                return Err(RateLimitExceeded {
+                    retry_after_secs: remaining,
+                    message: format!("Rate limit exceeded: more than {limit} requests per minute"),
+                });
             }
+            bucket.count = next;
             return Ok(());
         }
 
@@ -106,24 +156,17 @@ impl RateLimiter {
                     "Rate limiter at capacity; rejecting unseen clients until window expires"
                 );
             }
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                "Rate limiter is temporarily at capacity; retry shortly".to_string(),
-            ));
+            return Err(RateLimitExceeded {
+                retry_after_secs: 10,
+                message: "Rate limiter is temporarily at capacity; retry shortly".to_string(),
+            });
         }
 
         if cost > limit {
-            state.buckets.insert(
-                key.to_string(),
-                Bucket {
-                    window_started: now,
-                    count: cost,
-                },
-            );
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("Rate limit exceeded: more than {limit} requests per minute"),
-            ));
+            return Err(RateLimitExceeded {
+                retry_after_secs: WINDOW.as_secs(),
+                message: format!("Rate limit exceeded: more than {limit} requests per minute"),
+            });
         }
 
         state.buckets.insert(
@@ -138,7 +181,15 @@ impl RateLimiter {
     }
 }
 
-static GLOBAL: std::sync::LazyLock<RateLimiter> =
+static INGEST_LIMITER: std::sync::LazyLock<RateLimiter> =
+    std::sync::LazyLock::new(|| RateLimiter::new(MAX_TRACKED_CLIENTS));
+static MCP_LIMITER: std::sync::LazyLock<RateLimiter> =
+    std::sync::LazyLock::new(|| RateLimiter::new(MAX_TRACKED_CLIENTS));
+static HOTSPOTS_LIMITER: std::sync::LazyLock<RateLimiter> =
+    std::sync::LazyLock::new(|| RateLimiter::new(MAX_TRACKED_CLIENTS));
+static WEBHOOK_TEST_LIMITER: std::sync::LazyLock<RateLimiter> =
+    std::sync::LazyLock::new(|| RateLimiter::new(MAX_TRACKED_CLIENTS));
+static AUTH_LIMITER: std::sync::LazyLock<RateLimiter> =
     std::sync::LazyLock::new(|| RateLimiter::new(MAX_TRACKED_CLIENTS));
 
 struct Bucket {
@@ -157,11 +208,38 @@ fn truncate_client_key(client: &str) -> &str {
     &client[..end]
 }
 
-fn max_requests() -> u32 {
-    std::env::var("OMNIVORE_INGEST_RATE_LIMIT")
+fn env_u32(name: &str) -> Option<u32> {
+    std::env::var(name)
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(DEFAULT_MAX_REQUESTS)
+}
+
+fn max_requests_for(bucket: RateLimitBucket) -> u32 {
+    match bucket {
+        // `OMNIVORE_INGEST_RATE_LIMIT=0` disables ingest throttling ONLY;
+        // other subsystems stay bounded independently.
+        RateLimitBucket::Ingest => {
+            env_u32("OMNIVORE_INGEST_RATE_LIMIT").unwrap_or(DEFAULT_MAX_REQUESTS)
+        }
+        RateLimitBucket::Mcp => env_u32("OMNIVORE_MCP_RATE_LIMIT")
+            .or_else(|| env_u32("OMNIVORE_INGEST_RATE_LIMIT").filter(|&v| v > 0))
+            .unwrap_or(DEFAULT_MAX_REQUESTS),
+        RateLimitBucket::Hotspots => {
+            env_u32("OMNIVORE_HOTSPOTS_RATE_LIMIT").unwrap_or(DEFAULT_MAX_REQUESTS)
+        }
+        RateLimitBucket::WebhookTest => DEFAULT_WEBHOOK_TEST_MAX_REQUESTS,
+        RateLimitBucket::Auth => DEFAULT_AUTH_MAX_REQUESTS,
+    }
+}
+
+fn limiter_for(bucket: RateLimitBucket) -> &'static RateLimiter {
+    match bucket {
+        RateLimitBucket::Ingest => &INGEST_LIMITER,
+        RateLimitBucket::Mcp => &MCP_LIMITER,
+        RateLimitBucket::Hotspots => &HOTSPOTS_LIMITER,
+        RateLimitBucket::WebhookTest => &WEBHOOK_TEST_LIMITER,
+        RateLimitBucket::Auth => &AUTH_LIMITER,
+    }
 }
 
 /// Whether `X-Forwarded-For` should be trusted when deriving client identity.
@@ -177,22 +255,29 @@ pub fn trust_proxy() -> bool {
     )
 }
 
-/// Check and record a single request from `client` against the configured env limit.
-///
-/// `Ok(())` to proceed; `Err` carries a ready-to-return 429. A limit of 0
-/// disables the check entirely.
+/// Check and record `cost` request units against an isolated subsystem limiter,
+/// returning a `429` error carrying a `Retry-After` delay on overflow.
+pub fn check_bucket(
+    bucket: RateLimitBucket,
+    client: &str,
+    cost: u32,
+) -> Result<(), RateLimitExceeded> {
+    limiter_for(bucket).check_n_detailed(client, max_requests_for(bucket), cost)
+}
+
+/// Check and record a single ingest request from `client`.
 pub fn check(client: &str) -> Result<(), (StatusCode, String)> {
     check_n(client, 1)
 }
 
-/// Check and record `cost` request units (e.g. JSON-RPC batch size) from `client`.
+/// Check and record `cost` ingest request units from `client`.
 pub fn check_n(client: &str, cost: u32) -> Result<(), (StatusCode, String)> {
-    GLOBAL.check_n(client, max_requests(), cost)
+    INGEST_LIMITER.check_n(client, max_requests_for(RateLimitBucket::Ingest), cost)
 }
 
 /// Check and record a request from `client` against an explicit per-window limit.
 pub fn check_with_limit(client: &str, limit: u32) -> Result<(), (StatusCode, String)> {
-    GLOBAL.check_n(client, limit, 1)
+    INGEST_LIMITER.check_n(client, limit, 1)
 }
 
 /// Derive client identity for rate limiting.

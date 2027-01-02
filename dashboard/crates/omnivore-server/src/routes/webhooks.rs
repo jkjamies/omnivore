@@ -376,10 +376,11 @@ pub async fn test_global_webhook(
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(addr)| addr.ip());
-    rate_limit::check(&format!(
-        "wh-test:{}",
-        rate_limit::client_key(&headers, peer_ip)
-    ))
+    rate_limit::check_bucket(
+        rate_limit::RateLimitBucket::WebhookTest,
+        &rate_limit::client_key(&headers, peer_ip),
+        1,
+    )
     .map_err(IntoResponse::into_response)?;
 
     let Some(webhook) = db
@@ -456,10 +457,11 @@ pub async fn test_project_webhook(
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(addr)| addr.ip());
-    rate_limit::check(&format!(
-        "wh-test:{}",
-        rate_limit::client_key(&headers, peer_ip)
-    ))
+    rate_limit::check_bucket(
+        rate_limit::RateLimitBucket::WebhookTest,
+        &rate_limit::client_key(&headers, peer_ip),
+        1,
+    )
     .map_err(IntoResponse::into_response)?;
 
     let Some(webhook) = db

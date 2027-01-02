@@ -194,6 +194,14 @@ pub async fn mcp_post(
         return (status, msg).into_response();
     }
 
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip());
+    let rl_key = rate_limit::client_key(&headers, peer_ip);
+    if let Err(err) = rate_limit::check_bucket(rate_limit::RateLimitBucket::Mcp, &rl_key, 1) {
+        return err.into_response();
+    }
+
     let policy = extensions
         .get::<auth::AuthPolicy>()
         .cloned()
@@ -202,14 +210,6 @@ pub async fn mcp_post(
         Ok(key) => key,
         Err((status, msg)) => return (status, msg).into_response(),
     };
-
-    let peer_ip = extensions
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|axum::extract::ConnectInfo(addr)| addr.ip());
-    let rl_key = format!("mcp:{}", rate_limit::client_key(&headers, peer_ip));
-    if let Err((status, msg)) = rate_limit::check(&rl_key) {
-        return (status, msg).into_response();
-    }
 
     let body = match axum::body::to_bytes(body, MAX_MCP_BODY_BYTES).await {
         Ok(b) => b,
@@ -273,9 +273,10 @@ pub async fn mcp_post(
             // rate-limit quota so a 20-item batch cannot amplify work 20x.
             let extra_cost = items.len().saturating_sub(1) as u32;
             if extra_cost > 0
-                && let Err((status, msg)) = rate_limit::check_n(&rl_key, extra_cost)
+                && let Err(err) =
+                    rate_limit::check_bucket(rate_limit::RateLimitBucket::Mcp, &rl_key, extra_cost)
             {
-                return (status, msg).into_response();
+                return err.into_response();
             }
             let mut responses = Vec::with_capacity(items.len());
             for item in items {
@@ -562,9 +563,9 @@ async fn tool_list_projects(db: &Database, key: Option<&ApiKey>, args: &Value) -
     };
 
     let limit = match args.get("limit") {
-        None | Some(Value::Null) => None,
+        None | Some(Value::Null) => MAX_LIST_PROJECTS_LIMIT,
         Some(v) => match v.as_u64() {
-            Some(n) if (1..=MAX_LIST_PROJECTS_LIMIT as u64).contains(&n) => Some(n as usize),
+            Some(n) if (1..=MAX_LIST_PROJECTS_LIMIT as u64).contains(&n) => n as usize,
             _ => {
                 return tool_err(format!(
                     "limit must be an integer between 1 and {MAX_LIST_PROJECTS_LIMIT}"
@@ -629,9 +630,7 @@ async fn tool_list_projects(db: &Database, key: Option<&ApiKey>, args: &Value) -
     let mut lines = Vec::new();
 
     for project in projects {
-        if let Some(max) = limit
-            && items.len() >= max
-        {
+        if items.len() >= limit {
             break;
         }
         if let Some(ref want_tag) = tag_filter {
@@ -988,7 +987,11 @@ async fn load_latest_files_cached(
         LoadFilesError::Internal
     })?;
 
+    const MAX_BATCH_FILES_CACHE_ENTRIES: usize = 8;
     let loaded = Arc::new((resolved_target, resolved_source, files));
+    if cache.len() >= MAX_BATCH_FILES_CACHE_ENTRIES {
+        cache.clear();
+    }
     cache.insert(resolved_key, Arc::clone(&loaded));
     cache.insert(req_key, Arc::clone(&loaded));
     Ok(loaded)
@@ -1518,15 +1521,32 @@ pub async fn hotspots_markdown(
     jar: CookieJar,
     Path(project_id): Path<String>,
     Query(query): Query<HotspotsQuery>,
-) -> Result<([(header::HeaderName, &'static str); 1], String), (StatusCode, String)> {
+) -> Response {
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(addr)| addr.ip());
-    rate_limit::check(&format!(
-        "hotspots-md:{}",
-        rate_limit::client_key(&headers, peer_ip)
-    ))?;
+    if let Err(err) = rate_limit::check_bucket(
+        rate_limit::RateLimitBucket::Hotspots,
+        &rate_limit::client_key(&headers, peer_ip),
+        1,
+    ) {
+        return err.into_response();
+    }
 
+    match hotspots_markdown_inner(db, extensions, headers, jar, project_id, query).await {
+        Ok(ok) => ok.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn hotspots_markdown_inner(
+    db: Database,
+    extensions: Extensions,
+    headers: HeaderMap,
+    jar: CookieJar,
+    project_id: String,
+    query: HotspotsQuery,
+) -> Result<([(header::HeaderName, &'static str); 1], String), (StatusCode, String)> {
     // Check API key first (machine clients), else fall back to session cookie if OAuth is on.
     let policy = extensions
         .get::<auth::AuthPolicy>()
@@ -1535,8 +1555,13 @@ pub async fn hotspots_markdown(
     if api_auth::extract_api_key_strict(&headers)?.is_some() {
         let key = api_auth::authenticate_mcp_with_policy(&db, &policy, &headers).await?;
         api_auth::enforce_project_scope(key.as_ref(), &project_id)?;
-    } else if policy.oauth_enabled() && auth::extract_user(&db, &jar).await.is_some() {
-        // Logged-in browser user may read hotspots.
+    } else if policy.oauth_enabled()
+        && let Some(user) = auth::extract_user(&db, &jar).await
+    {
+        // Logged-in browser user may read hotspots only if authorized for this instance.
+        if !auth::is_authorized_viewer_with_policy(&db, &policy, &user).await {
+            return Err((StatusCode::FORBIDDEN, "Forbidden".to_string()));
+        }
     } else {
         // Enforce same fail-closed rule as `/mcp` (handles REQUIRE_LOGIN_TO_VIEW even without OAuth).
         let _ = api_auth::authenticate_mcp_with_policy(&db, &policy, &headers).await?;

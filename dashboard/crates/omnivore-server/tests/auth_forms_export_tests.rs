@@ -27,6 +27,7 @@ fn oauth_policy() -> AuthPolicy {
         require_api_key: false,
         admin_users: vec!["Alice".into()],
         github_org: None,
+        allowed_users: vec![],
     }
 }
 
@@ -286,6 +287,7 @@ async fn require_login_to_view_fails_closed_without_oauth_and_enforces_with_oaut
             require_api_key: false,
             admin_users: vec![],
             github_org: None,
+            allowed_users: vec![],
         },
     );
     for (method, uri) in [
@@ -617,14 +619,15 @@ async fn admin_project_write_org_cache_and_csrf_guards() {
             require_api_key: false,
             admin_users: vec![],
             github_org: Some("acme".into()),
+            allowed_users: vec![],
         },
     );
     let carol = db.create_session("carol", "tok", None).await.unwrap();
     let dave = db.create_session("dave", "tok", None).await.unwrap();
-    db.cache_permission("carol", "org:acme", "admin")
+    db.cache_permission("carol", "org-v2:acme", "admin")
         .await
         .unwrap();
-    db.cache_permission("dave", "org:acme", "member")
+    db.cache_permission("dave", "org-v2:acme", "member")
         .await
         .unwrap();
 
@@ -668,6 +671,7 @@ async fn api_auth_enforces_require_api_key_strict_authorization_and_oauth_webhoo
             require_api_key: true,
             admin_users: vec![],
             github_org: None,
+            allowed_users: vec![],
         },
     );
     let ingest_req = Request::builder()

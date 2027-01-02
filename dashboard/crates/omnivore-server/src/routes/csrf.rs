@@ -37,15 +37,16 @@ pub const FIELD_NAME: &str = "csrf_token";
 /// requires the page to read it. It carries no authority on its own — it
 /// authorises nothing without the session cookie, which stays `HttpOnly`.
 pub fn issue(jar: CookieJar) -> (CookieJar, String) {
-    // Reuse an existing valid token so multiple forms on a page, and multiple
-    // tabs, all agree.
+    let session_id = session_binding(&jar);
+    // Reuse an existing valid token bound to the current session so multiple
+    // forms on a page, and multiple tabs, all agree.
     if let Some(existing) = jar.get(COOKIE_NAME).map(|c| c.value().to_string())
-        && verify_signature(&existing)
+        && verify_signature(&existing, session_id)
     {
         return (jar, existing);
     }
 
-    let token = mint();
+    let token = mint(session_id);
     let cookie = Cookie::build((COOKIE_NAME, token.clone()))
         .path("/")
         .http_only(false)
@@ -76,6 +77,10 @@ pub fn verify(jar: &CookieJar, submitted: Option<&str>) -> Result<(), (StatusCod
 
 /// Validate the token submitted with a form against the cookie when `enforced`
 /// is true.
+///
+/// The token's HMAC is bound to the caller's `omnivore_session` cookie so a
+/// valid CSRF token obtained by another user (e.g. via `/auth/me`) and tossed
+/// from a sibling subdomain cannot authorize a victim's destructive form POST.
 pub fn verify_with_enforced(
     jar: &CookieJar,
     submitted: Option<&str>,
@@ -85,16 +90,30 @@ pub fn verify_with_enforced(
         return Ok(());
     }
 
+    let Some(session_id) = jar
+        .get(super::auth::SESSION_COOKIE)
+        .map(|c| c.value())
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(csrf_error());
+    };
+
     let cookie = jar.get(COOKIE_NAME).map(|c| c.value().to_string());
     let (Some(cookie), Some(submitted)) = (cookie, submitted) else {
         return Err(csrf_error());
     };
 
-    if !verify_signature(&cookie) || !constant_time_eq(&cookie, submitted) {
+    if !verify_signature(&cookie, session_id) || !constant_time_eq(&cookie, submitted) {
         return Err(csrf_error());
     }
 
     Ok(())
+}
+
+fn session_binding(jar: &CookieJar) -> &str {
+    jar.get(super::auth::SESSION_COOKIE)
+        .map(|c| c.value())
+        .unwrap_or("")
 }
 
 fn csrf_error() -> (StatusCode, String) {
@@ -104,39 +123,45 @@ fn csrf_error() -> (StatusCode, String) {
     )
 }
 
-fn mint() -> String {
+fn mint(session_id: &str) -> String {
     let random = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let signature = sign(&random);
+    let signature = sign(session_id, &random);
     format!("{random}.{signature}")
 }
 
-fn verify_signature(token: &str) -> bool {
+fn verify_signature(token: &str, session_id: &str) -> bool {
     let Some((random, signature)) = token.split_once('.') else {
         return false;
     };
-    constant_time_eq(&sign(random), signature)
+    verification_keys()
+        .iter()
+        .any(|key| constant_time_eq(&sign_with_key(key, session_id, random), signature))
 }
 
 /// RFC 2104 HMAC-SHA256 tag (truncated to 128 bits / 32 hex chars) over the
-/// random half with domain separation.
+/// session binding and random half with domain separation.
 ///
 /// Keyed by `OMNIVORE_SECRET_KEY` when set, so tokens survive a restart. With
 /// no key configured we fall back to a per-process key: tokens are then
 /// invalidated by a restart, which costs a page reload and is preferable to a
 /// predictable constant.
-fn sign(value: &str) -> String {
+fn sign(session_id: &str, value: &str) -> String {
     let key = signing_key();
-    let msg = format!("omnivore-csrf-v2:{value}");
-    let mac = omnivore_core::webhooks::sign_hmac_sha256(&key, msg.as_bytes());
+    sign_with_key(&key, session_id, value)
+}
+
+fn sign_with_key(key: &str, session_id: &str, value: &str) -> String {
+    let msg = format!("omnivore-csrf-v3:{}:{session_id}:{value}", session_id.len());
+    let mac = omnivore_core::webhooks::sign_hmac_sha256(key, msg.as_bytes());
     let hex_digest = mac.strip_prefix("sha256=").unwrap_or(&mac);
     hex_digest[..32.min(hex_digest.len())].to_string()
 }
 
-fn signing_key() -> String {
+pub(crate) fn signing_key() -> String {
     static PROCESS_KEY: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
 
@@ -145,6 +170,21 @@ fn signing_key() -> String {
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
         .unwrap_or_else(|| PROCESS_KEY.clone())
+}
+
+/// Keys accepted when verifying signed CSRF and OAuth state tokens: the active
+/// primary key followed by any non-empty `OMNIVORE_SECRET_KEY_PREVIOUS` keys
+/// for zero-downtime key rotation.
+pub(crate) fn verification_keys() -> Vec<String> {
+    let mut keys = vec![signing_key()];
+    if let Ok(prev) = std::env::var("OMNIVORE_SECRET_KEY_PREVIOUS") {
+        for part in prev.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !keys.iter().any(|k| k == part) {
+                keys.push(part.to_string());
+            }
+        }
+    }
+    keys
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -160,26 +200,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_minted_token_verifies() {
-        let token = mint();
-        assert!(verify_signature(&token));
+    fn a_minted_token_verifies_only_for_its_bound_session() {
+        let token = mint("sess-alice");
+        assert!(verify_signature(&token, "sess-alice"));
+        assert!(!verify_signature(&token, "sess-bob"));
+        assert!(!verify_signature(&token, ""));
     }
 
     #[test]
     fn a_forged_token_does_not_verify() {
         // An attacker who can guess the random half still cannot sign it.
         assert!(!verify_signature(
-            "deadbeef.0000000000000000000000000000000"
+            "deadbeef.0000000000000000000000000000000",
+            "sess-alice"
         ));
-        assert!(!verify_signature("no-separator"));
-        assert!(!verify_signature(""));
+        assert!(!verify_signature("no-separator", "sess-alice"));
+        assert!(!verify_signature("", "sess-alice"));
     }
 
     #[test]
     fn a_tampered_token_does_not_verify() {
-        let token = mint();
+        let token = mint("sess-alice");
         let (random, signature) = token.split_once('.').unwrap();
         let tampered = format!("{random}x.{signature}");
-        assert!(!verify_signature(&tampered));
+        assert!(!verify_signature(&tampered, "sess-alice"));
     }
 }
