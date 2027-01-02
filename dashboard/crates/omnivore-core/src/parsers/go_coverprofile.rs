@@ -2,14 +2,7 @@ use crate::model::coverage::{
     CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, MAX_LINE_NUMBER, OmnivoreReport,
     ProjectInfo, source,
 };
-use crate::parsers::{IngestMeta, ParseError};
-
-/// Ceiling on the total number of covered lines one profile may expand to.
-///
-/// Bounds the aggregate the way `MAX_LINE_NUMBER` bounds a single block: many
-/// individually plausible blocks still add up. Comfortably above any real Go
-/// codebase — the Go standard library is well under a million lines.
-const MAX_TOTAL_LINES: usize = 2_000_000;
+use crate::parsers::{IngestMeta, MAX_TOTAL_LINES, ParseError};
 
 /// Metadata not present in Go coverprofile — must be supplied externally.
 pub type GoCoverprofileMeta = IngestMeta;

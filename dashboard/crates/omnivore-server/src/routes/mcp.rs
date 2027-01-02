@@ -12,21 +12,29 @@ use crate::routes::coverage::{SeriesParams, resolve_series_or_newest};
 use crate::routes::{api_auth, auth, rate_limit};
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{Extensions, HeaderMap, StatusCode, header};
+use axum::http::{Extensions, HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
 use omnivore_core::model::api_key::ApiKey;
-use omnivore_core::model::coverage::FileCoverage;
+use omnivore_core::model::coverage::{FileCoverage, LineCoverage, target as coverage_target};
 use omnivore_core::model::pr_patch::compact_line_ranges;
 use omnivore_core::storage::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_BATCH_SIZE: usize = 20;
 const MAX_MCP_BODY_BYTES: usize = 64 * 1024;
 const MAX_UNCOVERED_LINES_RETURNED: usize = 500;
 const MAX_UNCOVERED_RANGES_RETURNED: usize = 100;
+const MAX_MCP_PATH_BYTES: usize = 1024;
+const MAX_LIST_PROJECTS_LIMIT: usize = 500;
+
+type BatchFilesKey = (String, Option<String>, Option<String>);
+type CachedSeriesFiles = Arc<(String, String, Vec<FileCoverage>)>;
+type BatchFilesCache = HashMap<BatchFilesKey, CachedSeriesFiles>;
 
 #[derive(Serialize)]
 struct JsonRpcResponse {
@@ -70,9 +78,10 @@ impl JsonRpcResponse {
 /// Validate `Origin` header per MCP Streamable HTTP DNS-rebinding guidance.
 ///
 /// Requests with no `Origin` header (CLI / server-to-server MCP clients) are
-/// allowed. Browser requests carrying `Origin` must match `Host`,
-/// `OMNIVORE_DASHBOARD_URL`, or `OMNIVORE_CORS_ORIGINS`.
-fn validate_mcp_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+/// allowed. Browser requests carrying `Origin` must use `http`/`https` and match
+/// `OMNIVORE_CORS_ORIGINS`, `OMNIVORE_DASHBOARD_URL`, or explicit loopback on
+/// both `Origin` and `Host` (or HTTP/2 `:authority`).
+fn validate_mcp_origin(headers: &HeaderMap, uri: &Uri) -> Result<(), (StatusCode, String)> {
     let Some(origin_raw) = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
@@ -85,6 +94,12 @@ fn validate_mcp_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> 
     let Ok(origin_url) = reqwest::Url::parse(origin_raw) else {
         return Err((StatusCode::FORBIDDEN, "Malformed Origin header".to_string()));
     };
+    if !matches!(origin_url.scheme(), "http" | "https") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Origin header must use http or https scheme".to_string(),
+        ));
+    }
 
     // Match against configured OMNIVORE_CORS_ORIGINS
     let cors = std::env::var("OMNIVORE_CORS_ORIGINS").unwrap_or_default();
@@ -107,8 +122,8 @@ fn validate_mcp_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> 
     }
 
     // Allow explicit local development origins ONLY when both Origin and Host
-    // are loopback (blocking DNS rebinding where attacker.example resolves to
-    // 127.0.0.1 and sends Host: attacker.example + Origin: http://attacker.example).
+    // (or HTTP/2 `:authority`) are loopback (blocking DNS rebinding where
+    // attacker.example resolves to 127.0.0.1 and sends Host: attacker.example).
     let is_loopback_host = |h: &str| {
         let lower = h.trim().trim_end_matches('.').to_ascii_lowercase();
         if lower == "localhost" {
@@ -119,26 +134,27 @@ fn validate_mcp_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> 
             .is_ok_and(|ip| ip.is_loopback())
     };
     if origin_url.host_str().is_some_and(is_loopback_host) {
-        let host_ok = match headers.get(header::HOST) {
-            None => true,
-            Some(raw_host) => raw_host
-                .to_str()
-                .ok()
-                .and_then(|host_hdr| {
-                    // Parse via synthetic URL so IPv6 brackets and optional ports are handled safely,
-                    // while rejecting userinfo/paths/queries/fragments smuggled in Host.
-                    reqwest::Url::parse(&format!("http://{host_hdr}")).ok()
-                })
-                .filter(|u| {
-                    u.username().is_empty()
-                        && u.password().is_none()
-                        && u.path() == "/"
-                        && u.query().is_none()
-                        && u.fragment().is_none()
-                })
-                .and_then(|u| u.host_str().map(str::to_string))
-                .is_some_and(|h| is_loopback_host(&h)),
+        // Resolve effective host from `Host` header (HTTP/1.1) or `:authority`
+        // (HTTP/2). Fail closed when neither is present or `Host` is malformed.
+        let effective_host = match headers.get(header::HOST) {
+            Some(raw_host) => raw_host.to_str().ok(),
+            None => uri.authority().map(|a| a.as_str()),
         };
+        let host_ok = effective_host
+            .and_then(|host_hdr| {
+                // Parse via synthetic URL so IPv6 brackets and optional ports are handled safely,
+                // while rejecting userinfo/paths/queries/fragments smuggled in Host.
+                reqwest::Url::parse(&format!("http://{host_hdr}")).ok()
+            })
+            .filter(|u| {
+                u.username().is_empty()
+                    && u.password().is_none()
+                    && u.path() == "/"
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+            })
+            .and_then(|u| u.host_str().map(str::to_string))
+            .is_some_and(|h| is_loopback_host(&h));
         if host_ok {
             return Ok(());
         }
@@ -169,11 +185,12 @@ pub async fn mcp_get() -> Response {
 /// `-32600` / `-32601` / `-32602`) and supporting single or bounded batch requests.
 pub async fn mcp_post(
     State(db): State<Database>,
+    uri: Uri,
     extensions: Extensions,
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    if let Err((status, msg)) = validate_mcp_origin(&headers) {
+    if let Err((status, msg)) = validate_mcp_origin(&headers, &uri) {
         return (status, msg).into_response();
     }
 
@@ -231,11 +248,15 @@ pub async fn mcp_post(
         }
     };
 
+    let mut batch_cache: BatchFilesCache = HashMap::new();
+
     match parsed {
-        Value::Object(obj) => match process_single_rpc(&db, validated_key.as_ref(), obj).await {
-            Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
-            None => StatusCode::ACCEPTED.into_response(),
-        },
+        Value::Object(obj) => {
+            match process_single_rpc(&db, validated_key.as_ref(), &mut batch_cache, obj).await {
+                Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+                None => StatusCode::ACCEPTED.into_response(),
+            }
+        }
         Value::Array(items) => {
             if items.is_empty() || items.len() > MAX_BATCH_SIZE {
                 return (
@@ -261,7 +282,8 @@ pub async fn mcp_post(
                 match item {
                     Value::Object(obj) => {
                         if let Some(resp) =
-                            process_single_rpc(&db, validated_key.as_ref(), obj).await
+                            process_single_rpc(&db, validated_key.as_ref(), &mut batch_cache, obj)
+                                .await
                         {
                             responses.push(resp);
                         }
@@ -288,6 +310,7 @@ pub async fn mcp_post(
 async fn process_single_rpc(
     db: &Database,
     key: Option<&ApiKey>,
+    batch_cache: &mut BatchFilesCache,
     mut obj: Map<String, Value>,
 ) -> Option<JsonRpcResponse> {
     let has_id = obj.contains_key("id");
@@ -328,6 +351,18 @@ async fn process_single_rpc(
     // JSON-RPC notifications omit `id` and expect no response body.
     let id = id?;
 
+    // Per JSON-RPC 2.0 §4.2: when `params` is present, it MUST be a structured
+    // value (Object or Array; Null is tolerated as omitted by many clients).
+    if let Some(ref p) = params
+        && !matches!(p, Value::Object(_) | Value::Array(_) | Value::Null)
+    {
+        return Some(JsonRpcResponse::err(
+            id,
+            -32602,
+            "Invalid params: params must be an object or array",
+        ));
+    }
+
     let response = match method.as_str() {
         "initialize" => JsonRpcResponse::ok(
             id,
@@ -347,7 +382,7 @@ async fn process_single_rpc(
         ),
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tool_call(db, key, id, params).await,
+        "tools/call" => handle_tool_call(db, key, batch_cache, id, params).await,
         other => JsonRpcResponse::err(id, -32601, format!("Method not found: {other}")),
     };
 
@@ -372,6 +407,12 @@ fn tool_definitions() -> Value {
                     "tag": {
                         "type": "string",
                         "description": "Optional tag filter (exact case-insensitive match)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Optional maximum number of projects to return."
                     }
                 },
                 "additionalProperties": false
@@ -470,6 +511,7 @@ fn tool_err(message: impl Into<String>) -> Value {
 async fn handle_tool_call(
     db: &Database,
     key: Option<&ApiKey>,
+    batch_cache: &mut BatchFilesCache,
     id: Value,
     params: Option<Value>,
 ) -> JsonRpcResponse {
@@ -492,8 +534,10 @@ async fn handle_tool_call(
     let result = match call.name.as_str() {
         "list_projects" => tool_list_projects(db, key, &args).await,
         "get_project_summary" => tool_get_project_summary(db, key, &args).await,
-        "get_uncovered_hotspots" => tool_get_uncovered_hotspots(db, key, &args).await,
-        "get_file_uncovered_lines" => tool_get_file_uncovered_lines(db, key, &args).await,
+        "get_uncovered_hotspots" => tool_get_uncovered_hotspots(db, key, batch_cache, &args).await,
+        "get_file_uncovered_lines" => {
+            tool_get_file_uncovered_lines(db, key, batch_cache, &args).await
+        }
         "get_pr_patch_gaps" => tool_get_pr_patch_gaps(db, key, &args).await,
         other => {
             return JsonRpcResponse::err(id, -32602, format!("Unknown tool: {other}"));
@@ -504,37 +548,91 @@ async fn handle_tool_call(
 }
 
 async fn tool_list_projects(db: &Database, key: Option<&ApiKey>, args: &Value) -> Value {
-    let tag_filter = args
-        .get("tag")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-
-    let global = db.get_global_settings().await.unwrap_or_default();
-    let projects = match db.list_projects().await {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!(error = %e, "MCP list_projects failed");
-            return tool_err("Internal database error");
+    let tag_filter = match args.get("tag") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
         }
+        Some(_) => return tool_err("tag must be a string"),
     };
-    let latest_map = match db.get_latest_snapshot_summaries_by_project().await {
-        Ok(m) => m,
+
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=MAX_LIST_PROJECTS_LIMIT as u64).contains(&n) => Some(n as usize),
+            _ => {
+                return tool_err(format!(
+                    "limit must be an integer between 1 and {MAX_LIST_PROJECTS_LIMIT}"
+                ));
+            }
+        },
+    };
+
+    let global = match db.get_global_settings().await {
+        Ok(g) => g,
         Err(e) => {
-            tracing::error!(error = %e, "MCP latest summaries query failed");
+            tracing::error!(error = %e, "MCP get_global_settings failed");
             return tool_err("Internal database error");
         }
     };
 
     let scoped_id = key.and_then(|k| k.project_id.as_deref());
+    let (projects, latest_map) = if let Some(pid) = scoped_id {
+        // Avoid scanning every project and snapshot in the database when the
+        // caller's API key is scoped to a single project.
+        let project = match db.get_project(pid).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(error = %e, project_id = %pid, "MCP scoped get_project failed");
+                return tool_err("Internal database error");
+            }
+        };
+        let mut map = HashMap::new();
+        if let Some(ref p) = project {
+            match db.get_snapshot_summaries_for_project(&p.id, 1).await {
+                Ok(mut snaps) => {
+                    if let Some(snap) = snaps.pop() {
+                        map.insert(p.id.clone(), snap);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, project_id = %pid, "MCP scoped latest summary failed");
+                    return tool_err("Internal database error");
+                }
+            }
+        }
+        (project.into_iter().collect::<Vec<_>>(), map)
+    } else {
+        let projects = match db.list_projects().await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(error = %e, "MCP list_projects failed");
+                return tool_err("Internal database error");
+            }
+        };
+        let latest_map = match db.get_latest_snapshot_summaries_by_project().await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::error!(error = %e, "MCP latest summaries query failed");
+                return tool_err("Internal database error");
+            }
+        };
+        (projects, latest_map)
+    };
+
     let mut items = Vec::new();
     let mut lines = Vec::new();
 
     for project in projects {
-        if let Some(allowed) = scoped_id
-            && project.id != allowed
+        if let Some(max) = limit
+            && items.len() >= max
         {
-            continue;
+            break;
         }
         if let Some(ref want_tag) = tag_filter {
             let matches_tag = project
@@ -632,15 +730,26 @@ async fn tool_get_project_summary(db: &Database, key: Option<&ApiKey>, args: &Va
         }
     };
 
+    let target_arg = match optional_string_arg(args, "target") {
+        Ok(v) => v,
+        Err(msg) => return tool_err(msg),
+    };
+    let source_arg = match optional_string_arg(args, "source") {
+        Ok(v) => v,
+        Err(msg) => return tool_err(msg),
+    };
     let series_params = SeriesParams {
-        target: args.get("target").and_then(Value::as_str).map(String::from),
-        source: args.get("source").and_then(Value::as_str).map(String::from),
+        target: target_arg,
+        source: source_arg,
     };
 
-    let available_series = db
-        .get_series_for_project(project_id)
-        .await
-        .unwrap_or_default();
+    let available_series = match db.get_series_for_project(project_id).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(error = %e, %project_id, "MCP get_series_for_project failed");
+            return tool_err("Internal database error");
+        }
+    };
     let Some((target, source)) = resolve_series_or_newest(db, project_id, &series_params).await
     else {
         return tool_err(format!(
@@ -648,34 +757,61 @@ async fn tool_get_project_summary(db: &Database, key: Option<&ApiKey>, args: &Va
         ));
     };
 
-    let recent = db
+    let recent = match db
         .get_snapshot_summaries_by_series(project_id, &target, &source, 2)
         .await
-        .unwrap_or_default();
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, %project_id, "MCP get_snapshot_summaries_by_series failed");
+            return tool_err("Internal database error");
+        }
+    };
     let Some(latest) = recent.first() else {
         return tool_err(format!("No snapshots found for series {target}/{source}"));
     };
 
     // Compare against the previous snapshot on the same branch when branch is recorded,
-    // so feature-branch uploads never distort main's delta.
+    // so feature-branch uploads never distort main's delta. Fetch 3 and pick strictly
+    // an older snapshot after `latest` so a concurrent newer upload is never selected.
     let same_branch_recent = match latest.branch.as_deref().filter(|b| !b.is_empty()) {
-        Some(branch) => db
-            .get_snapshot_summaries_by_series_and_branch(project_id, &target, &source, branch, 2)
+        Some(branch) => match db
+            .get_snapshot_summaries_by_series_and_branch(project_id, &target, &source, branch, 3)
             .await
-            .unwrap_or_default(),
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, %project_id, "MCP same-branch summaries failed");
+                return tool_err("Internal database error");
+            }
+        },
         None => Vec::new(),
     };
-    let previous = if same_branch_recent.len() >= 2 {
-        same_branch_recent.get(1)
-    } else if latest.branch.is_none() {
-        recent.get(1)
+    let previous = if latest.branch.as_deref().is_some_and(|b| !b.is_empty()) {
+        same_branch_recent
+            .iter()
+            .skip_while(|s| s.id != latest.id)
+            .nth(1)
+            .or_else(|| {
+                same_branch_recent
+                    .iter()
+                    .find(|s| s.id != latest.id && s.created_at <= latest.created_at)
+            })
     } else {
-        None
+        recent
+            .iter()
+            .find(|s| s.id != latest.id && s.created_at <= latest.created_at)
     };
     let line_delta = previous.map(|p| latest.line_rate - p.line_rate);
     let branch_delta = previous.map(|p| latest.branch_rate - p.branch_rate);
 
-    let global = db.get_global_settings().await.unwrap_or_default();
+    let global = match db.get_global_settings().await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::error!(error = %e, %project_id, "MCP get_global_settings failed");
+            return tool_err("Internal database error");
+        }
+    };
     let line_good = project
         .line_threshold
         .unwrap_or(global.default_line_threshold);
@@ -683,13 +819,13 @@ async fn tool_get_project_summary(db: &Database, key: Option<&ApiKey>, args: &Va
         .line_warn_threshold
         .unwrap_or(global.default_line_warn_threshold);
 
-    let ratchets = db
-        .list_series_ratchets(project_id)
-        .await
-        .unwrap_or_default();
-    let series_ratchet = ratchets
-        .iter()
-        .find(|r| r.target == target && r.source == source);
+    let series_ratchet = match db.get_series_ratchet(project_id, &target, &source).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, %project_id, "MCP get_series_ratchet failed");
+            return tool_err("Internal database error");
+        }
+    };
 
     let mut text = format!(
         "Project: {} (`{}`)\nSeries: {} / {}\nLine: {:.1}% ({}/{})\nBranch: {:.1}% ({}/{})\nFiles: {}",
@@ -708,7 +844,7 @@ async fn tool_get_project_summary(db: &Database, key: Option<&ApiKey>, args: &Va
     if let Some(d) = line_delta {
         text.push_str(&format!("\nLine delta vs previous: {:+.2}%", d * 100.0));
     }
-    if let Some(sr) = series_ratchet
+    if let Some(ref sr) = series_ratchet
         && let Some(floor) = sr.line_floor
     {
         text.push_str(&format!("\nRatchet line floor: {:.1}%", floor * 100.0));
@@ -756,20 +892,57 @@ async fn tool_get_project_summary(db: &Database, key: Option<&ApiKey>, args: &Va
     tool_ok(text, structured)
 }
 
+fn optional_string_arg(args: &Value, field: &str) -> Result<Option<String>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(format!("{field} must be a string")),
+    }
+}
+
 enum LoadFilesError {
     NotFound(String),
     Internal,
 }
 
-async fn load_latest_files(
+async fn load_latest_files_cached(
     db: &Database,
+    cache: &mut BatchFilesCache,
     project_id: &str,
     target: Option<&str>,
     source: Option<&str>,
-) -> Result<(String, String, Vec<FileCoverage>), LoadFilesError> {
+) -> Result<CachedSeriesFiles, LoadFilesError> {
+    // Normalize target/source aliases before cache lookup and also resolve the
+    // canonical (target, source) series so aliases and omitted filters in the
+    // same batch share a single deserialized Vec<FileCoverage>.
+    let norm_target = target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| coverage_target::normalize(s).unwrap_or_else(|| s.to_string()));
+    let norm_source = source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    let req_key = (
+        project_id.to_string(),
+        norm_target.clone(),
+        norm_source.clone(),
+    );
+    if let Some(hit) = cache.get(&req_key) {
+        return Ok(Arc::clone(hit));
+    }
+
     let params = SeriesParams {
-        target: target.map(String::from),
-        source: source.map(String::from),
+        target: norm_target,
+        source: norm_source,
     };
     let (resolved_target, resolved_source) = resolve_series_or_newest(db, project_id, &params)
         .await
@@ -778,6 +951,17 @@ async fn load_latest_files(
                 "No coverage snapshots found for project '{project_id}'"
             ))
         })?;
+
+    let resolved_key = (
+        project_id.to_string(),
+        Some(resolved_target.clone()),
+        Some(resolved_source.clone()),
+    );
+    if let Some(hit) = cache.get(&resolved_key) {
+        let hit = Arc::clone(hit);
+        cache.insert(req_key, Arc::clone(&hit));
+        return Ok(hit);
+    }
 
     let snapshot = db
         .get_latest_snapshot_by_series(project_id, &resolved_target, &resolved_source)
@@ -804,10 +988,67 @@ async fn load_latest_files(
         LoadFilesError::Internal
     })?;
 
-    Ok((resolved_target, resolved_source, files))
+    let loaded = Arc::new((resolved_target, resolved_source, files));
+    cache.insert(resolved_key, Arc::clone(&loaded));
+    cache.insert(req_key, Arc::clone(&loaded));
+    Ok(loaded)
 }
 
-async fn tool_get_uncovered_hotspots(db: &Database, key: Option<&ApiKey>, args: &Value) -> Value {
+/// Summarize unique `(total, covered, uncovered)` line counts for a file's lines.
+///
+/// Fast path: zero allocations when lines have strictly increasing `line_number`
+/// (true for all freshly parsed reports). Fallback: merges duplicate `line_number`
+/// entries in legacy DB snapshots so a line covered in one entry is never counted
+/// as uncovered and `covered + uncovered == total` always holds.
+fn summarize_file_lines(lines: &[LineCoverage]) -> (usize, usize, Vec<i32>) {
+    let strictly_increasing = lines
+        .windows(2)
+        .all(|w| w[0].line_number < w[1].line_number);
+    if strictly_increasing {
+        let total = lines.len();
+        let uncovered: Vec<i32> = lines
+            .iter()
+            .filter(|l| l.hit_count <= 0)
+            .map(|l| l.line_number)
+            .collect();
+        let covered = total.saturating_sub(uncovered.len());
+        return (total, covered, uncovered);
+    }
+
+    let mut merged: BTreeMap<i32, i64> = BTreeMap::new();
+    for l in lines {
+        let slot = merged.entry(l.line_number).or_insert(0);
+        *slot = slot.saturating_add(l.hit_count.max(0));
+    }
+    let total = merged.len();
+    let uncovered: Vec<i32> = merged
+        .into_iter()
+        .filter(|&(_, hits)| hits == 0)
+        .map(|(ln, _)| ln)
+        .collect();
+    let covered = total.saturating_sub(uncovered.len());
+    (total, covered, uncovered)
+}
+
+fn count_file_lines(lines: &[LineCoverage]) -> (usize, usize) {
+    let strictly_increasing = lines
+        .windows(2)
+        .all(|w| w[0].line_number < w[1].line_number);
+    if strictly_increasing {
+        let total = lines.len();
+        let uncovered = lines.iter().filter(|l| l.hit_count <= 0).count();
+        return (total, uncovered);
+    }
+    let (total, covered, _) = summarize_file_lines(lines);
+    (total, total.saturating_sub(covered))
+}
+
+async fn tool_get_uncovered_hotspots(
+    db: &Database,
+    key: Option<&ApiKey>,
+    batch_cache: &mut BatchFilesCache,
+    args: &Value,
+) -> Value {
     let Some(project_id) = args.get("project_id").and_then(Value::as_str) else {
         return tool_err("Missing required argument: project_id");
     };
@@ -815,22 +1056,38 @@ async fn tool_get_uncovered_hotspots(db: &Database, key: Option<&ApiKey>, args: 
         return tool_err(msg);
     }
 
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(15)
-        .clamp(1, 100) as usize;
-    let target = args.get("target").and_then(Value::as_str);
-    let source = args.get("source").and_then(Value::as_str);
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => 15usize,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=100).contains(&n) => n as usize,
+            _ => return tool_err("limit must be an integer between 1 and 100"),
+        },
+    };
+    let target = match optional_string_arg(args, "target") {
+        Ok(v) => v,
+        Err(msg) => return tool_err(msg),
+    };
+    let source = match optional_string_arg(args, "source") {
+        Ok(v) => v,
+        Err(msg) => return tool_err(msg),
+    };
 
-    let (resolved_target, resolved_source, files) =
-        match load_latest_files(db, project_id, target, source).await {
-            Ok(data) => data,
-            Err(LoadFilesError::NotFound(msg)) => return tool_err(msg),
-            Err(LoadFilesError::Internal) => return tool_err("Internal database error"),
-        };
+    let loaded = match load_latest_files_cached(
+        db,
+        batch_cache,
+        project_id,
+        target.as_deref(),
+        source.as_deref(),
+    )
+    .await
+    {
+        Ok(data) => data,
+        Err(LoadFilesError::NotFound(msg)) => return tool_err(msg),
+        Err(LoadFilesError::Internal) => return tool_err("Internal database error"),
+    };
+    let (resolved_target, resolved_source, files) = loaded.as_ref();
 
-    let hotspots = compute_hotspots(&files, limit);
+    let hotspots = compute_hotspots(files, limit);
 
     let mut lines = Vec::new();
     for h in &hotspots {
@@ -898,12 +1155,8 @@ fn compute_hotspots(files: &[FileCoverage], limit: usize) -> Vec<HotspotEntry> {
         .iter()
         .enumerate()
         .filter_map(|(idx, f)| {
-            let total = f.lines.len();
-            if total == 0 {
-                return None;
-            }
-            let uncovered = f.lines.iter().filter(|l| l.hit_count == 0).count();
-            if uncovered == 0 {
+            let (total, uncovered) = count_file_lines(&f.lines);
+            if total == 0 || uncovered == 0 {
                 return None;
             }
             Some((uncovered, total, idx))
@@ -923,15 +1176,10 @@ fn compute_hotspots(files: &[FileCoverage], limit: usize) -> Vec<HotspotEntry> {
 
     ranked
         .into_iter()
-        .map(|(uncovered_count, total, idx)| {
+        .map(|(_, _, idx)| {
             let f = &files[idx];
-            let uncovered: Vec<i32> = f
-                .lines
-                .iter()
-                .filter(|l| l.hit_count == 0)
-                .map(|l| l.line_number)
-                .collect();
-            let covered = total.saturating_sub(uncovered_count);
+            let (total, covered, uncovered) = summarize_file_lines(&f.lines);
+            let uncovered_count = uncovered.len();
             let mut ranges = compact_line_ranges(&uncovered);
             ranges.truncate(MAX_UNCOVERED_RANGES_RETURNED);
             HotspotEntry {
@@ -997,28 +1245,52 @@ fn find_file<'a>(files: &'a [FileCoverage], query: &str) -> FileMatch<'a> {
     }
 }
 
-async fn tool_get_file_uncovered_lines(db: &Database, key: Option<&ApiKey>, args: &Value) -> Value {
+async fn tool_get_file_uncovered_lines(
+    db: &Database,
+    key: Option<&ApiKey>,
+    batch_cache: &mut BatchFilesCache,
+    args: &Value,
+) -> Value {
     let Some(project_id) = args.get("project_id").and_then(Value::as_str) else {
         return tool_err("Missing required argument: project_id");
     };
     let Some(path) = args.get("path").and_then(Value::as_str) else {
         return tool_err("Missing required argument: path");
     };
+    if path.len() > MAX_MCP_PATH_BYTES {
+        return tool_err(format!(
+            "path is too long (maximum {MAX_MCP_PATH_BYTES} bytes)"
+        ));
+    }
     if let Err((_, msg)) = api_auth::enforce_project_scope(key, project_id) {
         return tool_err(msg);
     }
 
-    let target = args.get("target").and_then(Value::as_str);
-    let source = args.get("source").and_then(Value::as_str);
+    let target = match optional_string_arg(args, "target") {
+        Ok(v) => v,
+        Err(msg) => return tool_err(msg),
+    };
+    let source = match optional_string_arg(args, "source") {
+        Ok(v) => v,
+        Err(msg) => return tool_err(msg),
+    };
 
-    let (resolved_target, resolved_source, files) =
-        match load_latest_files(db, project_id, target, source).await {
-            Ok(data) => data,
-            Err(LoadFilesError::NotFound(msg)) => return tool_err(msg),
-            Err(LoadFilesError::Internal) => return tool_err("Internal database error"),
-        };
+    let loaded = match load_latest_files_cached(
+        db,
+        batch_cache,
+        project_id,
+        target.as_deref(),
+        source.as_deref(),
+    )
+    .await
+    {
+        Ok(data) => data,
+        Err(LoadFilesError::NotFound(msg)) => return tool_err(msg),
+        Err(LoadFilesError::Internal) => return tool_err("Internal database error"),
+    };
+    let (resolved_target, resolved_source, files) = loaded.as_ref();
 
-    let file = match find_file(&files, path) {
+    let file = match find_file(files, path) {
         FileMatch::Found(f) => f,
         FileMatch::NotFound => {
             return tool_err(format!(
@@ -1033,18 +1305,8 @@ async fn tool_get_file_uncovered_lines(db: &Database, key: Option<&ApiKey>, args
         }
     };
 
-    let mut uncovered_lines: Vec<i32> = file
-        .lines
-        .iter()
-        .filter(|l| l.hit_count == 0)
-        .map(|l| l.line_number)
-        .collect();
-    uncovered_lines.sort_unstable();
-    uncovered_lines.dedup();
-
-    let total = file.lines.len();
+    let (total, covered, mut uncovered_lines) = summarize_file_lines(&file.lines);
     let uncovered_count = uncovered_lines.len();
-    let covered = total.saturating_sub(uncovered_count);
     let all_ranges = compact_line_ranges(&uncovered_lines);
 
     let truncated = uncovered_lines.len() > MAX_UNCOVERED_LINES_RETURNED
@@ -1104,11 +1366,24 @@ async fn tool_get_pr_patch_gaps(db: &Database, key: Option<&ApiKey>, args: &Valu
             _ => return tool_err("pr_number must be an integer >= 1"),
         },
     };
-    let target = args.get("target").and_then(Value::as_str);
-    let source = args.get("source").and_then(Value::as_str);
+    let target_raw = match optional_string_arg(args, "target") {
+        Ok(v) => v,
+        Err(msg) => return tool_err(msg),
+    };
+    let normalized_target = target_raw.map(|s| coverage_target::normalize(&s).unwrap_or(s));
+    let source = match optional_string_arg(args, "source") {
+        Ok(v) => v.map(|s| s.to_ascii_lowercase()),
+        Err(msg) => return tool_err(msg),
+    };
 
     let records = match db
-        .get_pr_patch_coverage(project_id, pr_number, target, source, 10)
+        .get_pr_patch_coverage(
+            project_id,
+            pr_number,
+            normalized_target.as_deref(),
+            source.as_deref(),
+            10,
+        )
         .await
     {
         Ok(r) => r,
@@ -1268,8 +1543,10 @@ pub async fn hotspots_markdown(
     }
 
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let (target, source, files) = match load_latest_files(
+    let mut cache = BatchFilesCache::new();
+    let loaded = match load_latest_files_cached(
         &db,
+        &mut cache,
         &project_id,
         query.target.as_deref(),
         query.source.as_deref(),
@@ -1285,11 +1562,12 @@ pub async fn hotspots_markdown(
             ));
         }
     };
+    let (target, source, files) = loaded.as_ref();
 
-    let hotspots = compute_hotspots(&files, limit);
+    let hotspots = compute_hotspots(files, limit);
     let safe_project = omnivore_core::validation::sanitize_markdown_cell(&project_id);
-    let safe_target = omnivore_core::validation::sanitize_markdown_cell(&target);
-    let safe_source = omnivore_core::validation::sanitize_markdown_cell(&source);
+    let safe_target = omnivore_core::validation::sanitize_markdown_cell(target);
+    let safe_source = omnivore_core::validation::sanitize_markdown_cell(source);
     let mut out =
         format!("# Uncovered Hotspots — `{safe_project}` (`{safe_target}` / `{safe_source}`)\n\n");
     if hotspots.is_empty() {

@@ -2,18 +2,11 @@ use crate::model::coverage::{
     CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, MAX_LINE_NUMBER, OmnivoreReport,
     ProjectInfo, source, target,
 };
-use crate::parsers::{IngestMeta, ParseError, safe_ratio};
+use crate::parsers::{IngestMeta, MAX_TOTAL_LINES, ParseError, safe_ratio};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use std::collections::BTreeMap;
 use std::fmt;
-
-/// Ceiling on the total number of expanded lines across one llvm-cov export.
-///
-/// Just like Go coverprofile, llvm-cov segments mark region transitions and
-/// expand across interior lines — a tiny JSON payload with 100 files each
-/// spanning `1..=2_000_000` would otherwise allocate 200M map entries.
-const MAX_TOTAL_LINES: usize = 2_000_000;
 
 /// Metadata not present in llvm-cov export — must be supplied externally.
 pub type LlvmCovMeta = IngestMeta;

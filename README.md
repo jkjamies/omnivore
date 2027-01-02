@@ -142,7 +142,7 @@ Snapshot retention limits (default: 30 full / 60 summary per `(project, target, 
 
 ### API Key Authentication
 
-The ingest endpoint supports optional API key authentication. While no keys exist, the endpoint is open — once you create your first key (via the Settings page), all uploads and `/mcp` calls require a valid `X-API-Key` (or `Authorization: Bearer`) header (set `OMNIVORE_REQUIRE_API_KEY=true` to fail closed unconditionally):
+The write endpoints (`POST /api/v1/ingest/coverage`, `POST/PATCH /api/v1/projects`, and `/api/v1/webhooks`) start open on a plain localhost install (no keys, OAuth disabled, `OMNIVORE_REQUIRE_API_KEY=false`, `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=false`). Once you create your first API key, enable GitHub OAuth, or set `OMNIVORE_REQUIRE_API_KEY=true` / `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`, write endpoints fail closed (`401`) and require a valid `X-API-Key` or `Authorization: Bearer` header (any presented key header is always strictly validated):
 
 ```sh
 curl -X POST "http://localhost:3000/api/v1/ingest/coverage?format=kover&project_id=my-app" \
@@ -161,9 +161,10 @@ Enable GitHub login by creating a [GitHub OAuth App](https://github.com/settings
 - Users sign in with GitHub and see a login/logout in the header
 - Global settings, global webhooks, and global API keys require dashboard admin access (`OMNIVORE_ADMIN_USERS` or `OMNIVORE_GITHUB_ORG`)
 - Project settings require admin/write access to the project's linked GitHub repo
-- Source code fetching uses each user's GitHub token (no shared server token needed)
+- Source code viewing requires login and GitHub repo read permission (using each user's token — no shared server token needed)
+- Write APIs (`ingest`, `projects` write, `webhooks`) require an API key even before the first key is created
 
-Without OAuth configured, the dashboard runs open (no auth).
+Without OAuth configured, the dashboard runs open unless `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` is set, in which case it fails closed (`503`/`401`).
 
 ### Source Code Viewing
 
@@ -180,7 +181,7 @@ The dashboard is a single binary + SQLite file. Deployment options:
 
 - **Docker / Compose**: `docker compose up -d` using `ghcr.io/jkjamies/omnivore:latest`
 - **Local development**: `cargo run` with `.env`
-- **Intranet**: Deploy binary behind a reverse proxy (Nginx, Caddy)
+- **Intranet**: Deploy binary behind a reverse proxy (Nginx, Caddy; set `OMNIVORE_TRUST_PROXY=true` to read rightmost `X-Forwarded-For`)
 - **Cloud**: Docker container, Fly.io, Railway, or any VPS
 - **NAS**: See [Docker Deployment](docs/docker-deployment.md) for QNAP/Docker Compose setup
 
@@ -190,9 +191,9 @@ The dashboard is a single binary + SQLite file. Deployment options:
 - **Per-series tracking** — `(target, source)` series keep unit, instrumented, and multi-tool reports independent, with composite line-union rollups
 - **PR diff/patch coverage & merge gates** — intersects PR unified diffs with line coverage, posts/updates PR comments, publishes GitHub commit status checks, and supports `--fail-on-gate` / `fail_on_gate`
 - **Read-only MCP server (`/mcp`)** — Streamable HTTP JSON-RPC endpoint exposing uncovered hotspots, exact uncovered line ranges, project summaries, and PR patch gaps to coding agents
-- **Webhook alerts** — Slack, Discord, and generic JSON webhooks on gate failures, ratchet violations, or coverage drops with SSRF guards and optional HMAC-SHA256 signatures
-- **Unified single-binary CLI** — `serve`, `upload`, and `healthcheck` subcommands in one binary
-- **Dashboard** — self-hosted HTMX + Chart.js frontend (zero CDN dependencies), nested file tree, uncovered hotspots, branch filter, dark/light theme toggle
+- **Webhook alerts** — up to 20 global / 20 per-project Slack, Discord, and generic JSON webhooks on gate failures, ratchet violations, or coverage drops with DNS-pinned SSRF guards and optional HMAC-SHA256 signatures
+- **Unified single-binary CLI** — `serve`, `upload` (HTTPS transport guard + automatic retries on transient errors), and `healthcheck` subcommands in one binary
+- **Dashboard** — self-hosted HTMX + Chart.js frontend (zero CDN dependencies), gzip/brotli compression, nested file tree, uncovered hotspots, branch filter, dark/light theme toggle
 - **Source code viewing** — on-demand GitHub source fetching with coverage annotations
 - **Configurable thresholds & ratchets** — global defaults with per-project override, gradient coverage bars, and auto-advancing ratchet floors
 - **Coverage badges & trend embeds** — shields.io-style SVG badges (`/badge/{project_id}`) and SVG trend charts (`/embed/{project_id}/trend`)
@@ -209,6 +210,8 @@ The dashboard is a single binary + SQLite file. Deployment options:
 - [Security Policy](SECURITY.md)
 - [Contributing Guide](CONTRIBUTING.md)
 - [GitHub Actions Integration Guide](docs/github-actions.md)
+- [lcov Integration Guide](docs/lcov-integration.md)
+- [llvm-cov Integration Guide](docs/llvm-cov-integration.md)
 - [Docker Deployment](docs/docker-deployment.md)
 - [GitHub OAuth Design](docs/github-oauth-design.md)
 - [Features](docs/features.md)

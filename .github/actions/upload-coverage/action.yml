@@ -15,9 +15,9 @@ inputs:
     description: |
       Coverage files to upload. One per line, with optional target label:
         path/to/coverage.json
-        path/to/unit.xml:JvmUnit
-        path/to/instrumented.xml:AndroidInstrumented
-      If no target is specified, the server uses the default from the report.
+        path/to/unit.xml:JVM_UNIT
+        path/to/instrumented.xml:ANDROID_INSTRUMENTED
+      If no target is specified, the server uses the default from the report (legacy aliases like JvmUnit are also normalized).
     required: true
   format:
     description: 'Coverage format: kover, jacoco, cobertura, lcov, llvm-cov, go, python, omnivore (auto-detected if omitted)'

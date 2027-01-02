@@ -254,16 +254,24 @@ impl ProjectDetailPage {
                     lr = node.line_rate,
                     br = node.branch_rate,
                 ));
-                html.push_str(&format!(
-                    r#"<td style="padding-left:{}px;"><a href="/projects/{}/files/{}{}" class="file-path">{}</a></td>"#,
-                    indent_px,
-                    encoded_project_id,
-                    html_escape(&omnivore_core::validation::percent_encode_path(
-                        &node.full_path
-                    )),
-                    escaped_series_query,
-                    html_escape(&node.name),
-                ));
+                if omnivore_core::validation::has_url_dot_segments(&node.full_path) {
+                    html.push_str(&format!(
+                        r#"<td style="padding-left:{}px;"><span class="file-path">{}</span></td>"#,
+                        indent_px,
+                        html_escape(&node.name),
+                    ));
+                } else {
+                    html.push_str(&format!(
+                        r#"<td style="padding-left:{}px;"><a href="/projects/{}/files/{}{}" class="file-path">{}</a></td>"#,
+                        indent_px,
+                        encoded_project_id,
+                        html_escape(&omnivore_core::validation::percent_encode_path(
+                            &node.full_path
+                        )),
+                        escaped_series_query,
+                        html_escape(&node.name),
+                    ));
+                }
                 html.push_str(&format!(
                     r#"<td><span style="font-weight:600;color:{}">{}</span> {}</td>"#,
                     line_color,
@@ -287,6 +295,10 @@ impl ProjectDetailPage {
 
     fn encoded_project_id(&self) -> String {
         omnivore_core::validation::percent_encode_path_segment(&self.project.id)
+    }
+
+    fn is_linkable_path(&self, path: &str) -> bool {
+        !omnivore_core::validation::has_url_dot_segments(path)
     }
 
     fn encoded_path(&self, path: &str) -> String {

@@ -1,8 +1,8 @@
 use crate::model::coverage::{
-    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport, ProjectInfo,
-    source,
+    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, MAX_LINE_NUMBER, OmnivoreReport,
+    ProjectInfo, source,
 };
-use crate::parsers::{IngestMeta, ParseError, safe_ratio};
+use crate::parsers::{IngestMeta, MAX_TOTAL_LINES, ParseError, normalize_report_path, safe_ratio};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -14,6 +14,7 @@ pub type PythonCoverageMeta = IngestMeta;
 struct CoverageJson {
     meta: CoverageMeta,
     files: BTreeMap<String, FileEntry>,
+    #[serde(default)]
     totals: TotalsSummary,
 }
 
@@ -42,14 +43,24 @@ struct FileSummary {
     missing_branches: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct TotalsSummary {
+    #[serde(default)]
+    #[allow(dead_code)]
     covered_lines: i64,
+    #[serde(default)]
+    #[allow(dead_code)]
     num_statements: i64,
     #[serde(default)]
     num_branches: Option<i64>,
     #[serde(default)]
     covered_branches: Option<i64>,
+}
+
+struct FileAccum {
+    lines: BTreeMap<i32, i64>,
+    branches_covered: i64,
+    branches_total: i64,
 }
 
 /// Parse a coverage.py JSON report (`coverage json` output).
@@ -66,22 +77,77 @@ pub fn parse(
         ));
     }
 
-    let mut file_coverages: Vec<FileCoverage> = Vec::with_capacity(cov.files.len());
+    let mut by_path: BTreeMap<String, FileAccum> = BTreeMap::new();
+    let mut total_line_records: usize = 0;
 
-    for (file_name, entry) in cov.files {
+    for (raw_file_name, entry) in cov.files {
+        let path = normalize_report_path(&raw_file_name);
+        if path.is_empty() {
+            continue;
+        }
+        let acc = by_path.entry(path).or_insert_with(|| FileAccum {
+            lines: BTreeMap::new(),
+            branches_covered: 0,
+            branches_total: 0,
+        });
+
         // Build per-line coverage deduplicating any duplicate/overlapping line
         // numbers (executed wins over missing if both list the same line).
-        let mut line_map: BTreeMap<i32, i64> = BTreeMap::new();
         for &ln in &entry.missing_lines {
-            line_map.entry(ln).or_insert(0);
+            if !(1..=MAX_LINE_NUMBER).contains(&ln) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(v) = acc.lines.entry(ln) {
+                total_line_records += 1;
+                if total_line_records > MAX_TOTAL_LINES {
+                    return Err(ParseError::PythonCoverage(format!(
+                        "Report exceeds maximum of {MAX_TOTAL_LINES} covered lines"
+                    )));
+                }
+                v.insert(0);
+            }
         }
         for &ln in &entry.executed_lines {
-            line_map.insert(ln, 1);
+            if !(1..=MAX_LINE_NUMBER).contains(&ln) {
+                continue;
+            }
+            if acc.lines.insert(ln, 1).is_none() {
+                total_line_records += 1;
+                if total_line_records > MAX_TOTAL_LINES {
+                    return Err(ParseError::PythonCoverage(format!(
+                        "Report exceeds maximum of {MAX_TOTAL_LINES} covered lines"
+                    )));
+                }
+            }
         }
 
-        let mut lines: Vec<LineCoverage> = Vec::with_capacity(line_map.len());
+        // coverage.py only populates branch counters when run with
+        // `--branch`; without it the fields are absent and the file
+        // legitimately contributes no branches.
+        if cov.meta.branch_coverage {
+            let bt = entry.summary.num_branches.unwrap_or(0).max(0);
+            let bc = entry.summary.covered_branches.unwrap_or(0).clamp(0, bt);
+            acc.branches_total = acc.branches_total.max(bt);
+            acc.branches_covered = acc.branches_covered.max(bc).min(acc.branches_total);
+        }
+    }
+
+    if by_path.is_empty() {
+        return Err(ParseError::PythonCoverage(
+            "No files in coverage report".into(),
+        ));
+    }
+
+    let mut file_coverages: Vec<FileCoverage> = Vec::with_capacity(by_path.len());
+    let mut lines_total: i64 = 0;
+    let mut lines_covered: i64 = 0;
+    let mut branches_total: i64 = 0;
+    let mut branches_covered: i64 = 0;
+
+    for (path, acc) in by_path {
+        let mut lines: Vec<LineCoverage> = Vec::with_capacity(acc.lines.len());
         let mut hit: i64 = 0;
-        for (line_number, hit_count) in line_map {
+        for (line_number, hit_count) in acc.lines {
             if hit_count > 0 {
                 hit += 1;
             }
@@ -91,43 +157,36 @@ pub fn parse(
             });
         }
 
-        let total = lines.len() as i64;
-        let line_rate = safe_ratio(hit, total);
+        let file_total = lines.len() as i64;
+        let line_rate = safe_ratio(hit, file_total);
+        let branch_rate = safe_ratio(acc.branches_covered, acc.branches_total);
 
-        // coverage.py only populates branch counters when run with
-        // `--branch`; without it the fields are absent and the file
-        // legitimately contributes no branches.
-        let (file_branches_covered, file_branches_total) = if cov.meta.branch_coverage {
-            let bt = entry.summary.num_branches.unwrap_or(0).max(0);
-            let bc = entry.summary.covered_branches.unwrap_or(0).clamp(0, bt);
-            (bc, bt)
-        } else {
-            (0, 0)
-        };
-        let branch_rate = safe_ratio(file_branches_covered, file_branches_total);
+        lines_total = lines_total.saturating_add(file_total);
+        lines_covered = lines_covered.saturating_add(hit);
+        branches_total = branches_total.saturating_add(acc.branches_total);
+        branches_covered = branches_covered.saturating_add(acc.branches_covered);
 
         file_coverages.push(FileCoverage {
-            path: file_name,
+            path,
             line_rate,
             branch_rate,
             lines,
-            branches_covered: file_branches_covered,
-            branches_total: file_branches_total,
+            branches_covered: acc.branches_covered,
+            branches_total: acc.branches_total,
             source_content: None,
         });
     }
 
-    let lines_total = cov.totals.num_statements.max(0);
-    let lines_covered = cov.totals.covered_lines.clamp(0, lines_total);
-    let line_rate = safe_ratio(lines_covered, lines_total);
-
-    let (branches_covered, branches_total) = if cov.meta.branch_coverage {
+    // Fall back to report-level branch totals only when branch coverage is
+    // enabled and per-file summaries omitted branch counts.
+    if cov.meta.branch_coverage && branches_total == 0 {
         let bt = cov.totals.num_branches.unwrap_or(0).max(0);
         let bc = cov.totals.covered_branches.unwrap_or(0).clamp(0, bt);
-        (bc, bt)
-    } else {
-        (0, 0)
-    };
+        branches_total = bt;
+        branches_covered = bc;
+    }
+
+    let line_rate = safe_ratio(lines_covered, lines_total);
     let branch_rate = safe_ratio(branches_covered, branches_total);
 
     let project_id = meta

@@ -70,7 +70,10 @@ pub async fn projects_page(State(db): State<Database>) -> Result<Html<String>, S
     let all_summaries = db
         .get_recent_snapshot_summaries_by_project_series(15)
         .await
-        .unwrap_or_default();
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to load recent snapshot summaries for projects page");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     let mut by_project: std::collections::HashMap<
         String,
@@ -99,13 +102,12 @@ pub async fn projects_page(State(db): State<Database>) -> Result<Html<String>, S
                         .is_none_or(|cur| snap.created_at > cur.created_at)
                     {
                         latest = Some(snap.clone());
+                        // Align sparkline with the most recently updated series
+                        // shown in the project's primary headline metric.
+                        sparkline_points = snaps.iter().rev().map(|s| s.line_rate).collect();
                     }
                     let prev = snaps.get(1);
                     targets.push(TargetSnapshot::from_summary(snap, prev, vec![]));
-                }
-                // Use the first series' trend for the sparkline
-                if sparkline_points.is_empty() {
-                    sparkline_points = snaps.iter().rev().map(|s| s.line_rate).collect();
                 }
             }
         }

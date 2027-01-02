@@ -246,7 +246,7 @@ async fn settings_forms_reject_non_finite_floats_and_mask_webhook_urls_in_html()
         )
         .await
         .unwrap();
-    assert_eq!(save.status(), StatusCode::SEE_OTHER);
+    assert_eq!(save.status(), StatusCode::BAD_REQUEST);
 
     let gs = db.get_global_settings().await.unwrap();
     assert!(gs.default_line_threshold.is_finite());
@@ -254,10 +254,10 @@ async fn settings_forms_reject_non_finite_floats_and_mask_webhook_urls_in_html()
     assert_eq!(gs.default_branch_threshold, 0.8);
     assert_eq!(gs.default_line_warn_threshold, 0.5);
     assert_eq!(gs.default_branch_warn_threshold, 0.5);
-    assert_eq!(gs.retention_full, 1);
-    assert_eq!(gs.retention_summary, 0);
+    assert_eq!(gs.retention_full, 30);
+    assert_eq!(gs.retention_summary, 60);
 
-    // Create project and submit NaN to thresholds + ratchet forms.
+    // Create project and submit NaN to thresholds + ratchet forms (rejected with 400).
     let _ = app
         .clone()
         .oneshot(
@@ -273,7 +273,7 @@ async fn settings_forms_reject_non_finite_floats_and_mask_webhook_urls_in_html()
         .await
         .unwrap();
 
-    let _ = app
+    let bad_thr = app
         .clone()
         .oneshot(
             Request::builder()
@@ -285,7 +285,8 @@ async fn settings_forms_reject_non_finite_floats_and_mask_webhook_urls_in_html()
         )
         .await
         .unwrap();
-    let _ = app
+    assert_eq!(bad_thr.status(), StatusCode::BAD_REQUEST);
+    let bad_ratchet = app
         .clone()
         .oneshot(
             Request::builder()
@@ -299,6 +300,7 @@ async fn settings_forms_reject_non_finite_floats_and_mask_webhook_urls_in_html()
         )
         .await
         .unwrap();
+    assert_eq!(bad_ratchet.status(), StatusCode::BAD_REQUEST);
     let proj = db.get_project("sec-proj").await.unwrap().unwrap();
     assert!(proj.line_threshold.is_none());
     assert!(proj.patch_threshold.is_none());
@@ -1037,8 +1039,13 @@ async fn mcp_protocol_edge_cases_origin_rebinding_batches_and_truncation() {
         .unwrap();
     assert_eq!(md_resp.status(), StatusCode::OK);
     let md = body_text(md_resp).await;
-    assert!(md.contains("big\\¦file.rs"));
+    assert!(md.contains("big/¦file.rs"));
+    assert!(!md.contains("big/|file.rs"));
     assert!(!md.contains("big\\|file.rs"));
+    assert_eq!(
+        omnivore_core::validation::sanitize_markdown_cell("big\\|file.rs"),
+        "big\\¦file.rs"
+    );
 }
 
 #[test]

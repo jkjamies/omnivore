@@ -8,7 +8,7 @@ A future migration to GitHub App is straightforward if we need webhooks, bot ide
 
 ## Backwards Compatibility
 
-If `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` are not configured, the dashboard remains fully open (no login required). All existing behavior is preserved.
+If `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` are not configured, the dashboard remains open (no login required) **unless** `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` is set, in which case the server fails closed (`503 Service Unavailable` on UI/read/settings routes and `401 Unauthorized` on machine endpoints, `/mcp`, and `hotspots.md`).
 
 ## Authentication Flow
 
@@ -32,10 +32,10 @@ Configured via `OMNIVORE_GITHUB_SCOPES`; default `read:user,read:org`.
   for the life of the session, so it is opt-in:
   `OMNIVORE_GITHUB_SCOPES=read:user,read:org,repo`.
 
-The login flow includes a `state` parameter, stored in a short-lived `HttpOnly`
-cookie and verified in constant time at the callback before the code is
-exchanged. Without it, an attacker can hand a victim's browser their own
-authorization code and silently log the victim into the attacker's account.
+The login flow includes a `state` parameter, stored in a 10-minute single-use `HttpOnly`
+cookie (cleared immediately on mismatch or completion) and verified in constant time at
+the callback before the code is exchanged. Without it, an attacker can hand a victim's
+browser their own authorization code and silently log the victim into the attacker's account.
 
 ## Session Storage
 
@@ -53,10 +53,11 @@ sessions (
 ```
 
 - Session ID is a cryptographically random token (not a JWT)
-- Cookie: `HttpOnly`, `SameSite=Lax`, and `Secure` when
-  `OMNIVORE_DASHBOARD_URL` is `https://` or `OMNIVORE_COOKIE_SECURE=true`.
-  `Secure` cannot simply be hardcoded on: the cookie would never be sent over
-  plain HTTP, breaking login for `http://localhost:3000`.
+- Cookie: 7-day `Max-Age`, `HttpOnly`, `SameSite=Lax`, and `Secure` (along with
+  `Strict-Transport-Security` HSTS) when `OMNIVORE_DASHBOARD_URL` is `https://`
+  or `OMNIVORE_COOKIE_SECURE=true`. `Secure` cannot simply be hardcoded on: the
+  cookie would never be sent over plain HTTP, breaking login for
+  `http://localhost:3000`.
 - Expired sessions pruned on each login or periodically
 
 > `github_token` is encrypted (ChaCha20-Poly1305) when `OMNIVORE_SECRET_KEY` is
@@ -78,15 +79,17 @@ Permissions are derived from the user's access to the project's linked `github_r
 | `none` / no access | Yes | No | Yes | No |
 | Not logged in | Yes* | No | Yes* | No |
 
-\*When `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`, unauthenticated visitors cannot browse coverage, query read APIs, or export reports; they must sign in with GitHub first.
+\*When `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`, unauthenticated visitors cannot browse coverage, query read APIs, or export reports; browser GET navigations (`Accept: text/html`, non-HTMX) receive `303 See Other` to `/auth/login`, while API/HTMX/non-GET requests receive `401 Unauthorized`.
 
 Enforced by `require_project_write_middleware` on every mutating project route.
 A project with **no** linked `github_repo` has nothing to check against, so it
 is dashboard-admin only.
 
-The source-code view requires a session whenever OAuth is enabled — it fetches
-with a GitHub token and caches the result, so serving it anonymously would leak
-private source to every subsequent visitor.
+The source-code view (`/api/v1/source/{project_id}/files/{*file_path}`, served
+with `Cache-Control: no-store, private`) requires a session whenever OAuth is
+enabled and verifies repository read permission (or dashboard admin) **before**
+serving embedded `source_content`, shared `source_cache` entries (isolated per
+`source_root`), or fetching from GitHub.
 
 ### Key Design Decisions
 
@@ -108,7 +111,7 @@ permission_cache (
 )
 ```
 
-On each permission check: if cache exists and not expired, use it. Otherwise fetch from GitHub API and upsert. Expired rows pruned periodically.
+On each permission check: if cache exists and not expired, use it. Otherwise fetch from GitHub API and upsert definitive responses (`200`, `403`, `404`); transient GitHub `5xx`, `429`, or network errors deny access without poisoning the 5-minute cache. Expired rows are pruned periodically.
 
 ## Dashboard Admin Access
 
@@ -149,11 +152,15 @@ explicit grant.
 
 | Endpoint | Auth |
 |---|---|
-| `POST /api/v1/ingest/coverage` | API key (`X-API-Key` or `Authorization: Bearer`) |
+| `POST /api/v1/ingest/coverage` | API key (`X-API-Key` or `Authorization: Bearer`); fails closed (`401`) whenever OAuth is enabled, `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`, `OMNIVORE_REQUIRE_API_KEY=true`, or any API keys exist |
+| `POST /api/v1/projects`, `PATCH /api/v1/projects/{id}` | API key (same fail-closed rule as ingest; project-scoped keys are restricted to their project and cannot change `github_repo`) |
+| `GET/POST /api/v1/webhooks`, `DELETE /api/v1/webhooks/{id}` | API key (same fail-closed rule as ingest; project-scoped keys restricted to their project) |
 | `POST /mcp` | API key (`Authorization: Bearer` or `X-API-Key`; closes when keys exist, `OMNIVORE_REQUIRE_API_KEY=true`, or `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`) |
-| `GET /api/v1/projects/{id}/hotspots.md` | API key or browser OAuth session when login-to-view is enabled |
-| `GET /api/v1/coverage/*`, `GET /api/v1/projects` | Open by default, or OAuth session when `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` |
-| Web UI pages | OAuth session (mutating routes always; read routes when `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`) |
+| `GET /api/v1/projects/{id}/hotspots.md` | API key or browser OAuth session whenever keys exist, `OMNIVORE_REQUIRE_API_KEY=true`, or `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` |
+| `GET /api/v1/source/{project_id}/files/{*file_path}` | OAuth session + GitHub repo read permission (or admin) when OAuth is enabled; `Cache-Control: no-store, private` |
+| `GET /api/v1/coverage/*`, `GET /api/v1/projects`, `/badge/*`, `/embed/*`, `/projects/{id}/export/report` | Open by default, or OAuth session when `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` |
+| `GET /api/v1/health`, `GET /health` | Always reachable (for load balancers and container healthchecks) |
+| Web UI pages | OAuth session (mutating/settings routes always; read routes when `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`) |
 
 ## Per-User Benefits
 
@@ -169,7 +176,7 @@ Once users have individual sessions:
 |---|---|---|
 | `GET` | `/auth/login` | Redirect to GitHub OAuth authorization |
 | `GET` | `/auth/callback` | Handle OAuth callback, create session |
-| `POST` | `/auth/logout` | Destroy session, clear cookie |
+| `POST` | `/auth/logout` | Destroy session, clear cookies (CSRF-protected when OAuth is enabled) |
 | `GET` | `/auth/me` | Current user info (for UI display) |
 
 ## Environment Variables
@@ -178,10 +185,14 @@ Once users have individual sessions:
 |---|---|---|
 | `GITHUB_CLIENT_ID` | No | GitHub OAuth App client ID (enables OAuth login) |
 | `GITHUB_CLIENT_SECRET` | No | GitHub OAuth App client secret |
+| `OMNIVORE_GITHUB_SCOPES` | No | OAuth scopes requested at login (default: `read:user,read:org`; add `repo` only for private-repo source viewing) |
 | `OMNIVORE_ADMIN_USERS` | No | Comma-separated GitHub usernames granted dashboard admin |
 | `OMNIVORE_GITHUB_ORG` | No | GitHub organization slug; if set, org owners = dashboard admin |
-| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | No | When `true`, require login to browse coverage, an API key for `/mcp`, and an API key or browser session for `hotspots.md` |
-| `OMNIVORE_SECRET_KEY` | No | ChaCha20-Poly1305 encryption key for session tokens and webhook secrets at rest |
+| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | No | When `true`, require login to browse coverage, an API key for writes & `/mcp`, and an API key or browser session for `hotspots.md` (fails closed if OAuth is unset) |
+| `OMNIVORE_COOKIE_SECURE` | No | Force `Secure` cookies and HSTS (auto-enabled when `OMNIVORE_DASHBOARD_URL` starts with `https://`) |
+| `OMNIVORE_DASHBOARD_URL` | No | Public dashboard URL for links, HSTS/cookie defaults, and `/mcp` `Origin` checks |
+| `OMNIVORE_SECRET_KEY` | No | ChaCha20-Poly1305 encryption key for session tokens and webhook secrets at rest, plus CSRF signing |
+| `OMNIVORE_SECRET_KEY_PREVIOUS` | No | Comma-separated fallback keys tried when decrypting existing rows during key rotation |
 | `GITHUB_TOKEN` | No | Fallback token for PR comments from CI (and source fetching in open mode) |
 
 ## Future: GitHub App Migration
