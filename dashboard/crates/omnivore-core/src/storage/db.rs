@@ -61,16 +61,39 @@ impl Database {
         // WAL + a busy timeout matter for the self-hosted case: with the
         // default rollback journal, a page render reading while an ingest
         // writes fails outright with SQLITE_BUSY instead of waiting.
-        let options = SqliteConnectOptions::from_str(database_url)?
+        let is_memory = database_url.contains(":memory:");
+        let mut options = SqliteConnectOptions::from_str(database_url)?
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .auto_vacuum(SqliteAutoVacuum::Incremental)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(5))
+            // 16 MiB page cache (negative = KiB) and in-memory temp tables avoid
+            // disk spills on window-function sorts and hot summary queries.
+            .pragma("cache_size", "-16000")
+            .pragma("temp_store", "MEMORY");
+
+        if !is_memory {
+            // 64 MiB memory-mapped I/O accelerates read-heavy dashboard queries
+            // on file-backed databases; silently ignored on platforms without mmap.
+            options = options.pragma("mmap_size", "67108864");
+        }
+
+        // In-memory SQLite databases are scoped to a single connection; opening
+        // multiple pooled connections creates distinct empty databases.
+        let max_connections = if is_memory {
+            1
+        } else {
+            std::env::var("OMNIVORE_DB_MAX_CONNECTIONS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .map(|n| n.clamp(2, 32))
+                .unwrap_or(8)
+        };
 
         let pool = SqlitePoolOptions::new()
-            .max_connections(5)
+            .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(10))
             .connect_with(options)
             .await?;
@@ -112,6 +135,32 @@ impl Database {
     /// rather than inline here.
     pub const SCHEMA_SQL: &'static str = include_str!("../../schema.sql");
 
+    async fn table_columns(
+        &self,
+        table: &'static str,
+    ) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+        // `table` is always a compile-time constant from our own schema.
+        let cols: Vec<String> = match table {
+            "coverage_snapshots" => {
+                sqlx::query_scalar("SELECT name FROM pragma_table_info('coverage_snapshots')")
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            "projects" => {
+                sqlx::query_scalar("SELECT name FROM pragma_table_info('projects')")
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            "settings" => {
+                sqlx::query_scalar("SELECT name FROM pragma_table_info('settings')")
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            _ => Vec::new(),
+        };
+        Ok(cols.into_iter().collect())
+    }
+
     async fn run_migrations(&self) -> Result<(), sqlx::Error> {
         // Order matters, in three phases.
         //
@@ -134,66 +183,27 @@ impl Database {
         // Phase 2: the guarded ALTER TABLEs below upgrade databases created by
         // earlier versions, which predate columns the schema file now declares.
         // They are no-ops on a fresh database.
-
-        // Migration: add source (provenance) column to coverage_snapshots if missing.
-        // Existing rows predate multi-source ingestion and came from the native
-        // agent, so they backfill to 'omnivore-agent' via the column default.
-        let has_source_col: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('coverage_snapshots') WHERE name = 'source'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if !has_source_col {
+        let snapshot_cols = self.table_columns("coverage_snapshots").await?;
+        if !snapshot_cols.contains("source") {
             sqlx::query(
-                "ALTER TABLE coverage_snapshots ADD COLUMN source TEXT NOT NULL DEFAULT 'omnivore-agent'"
+                "ALTER TABLE coverage_snapshots ADD COLUMN source TEXT NOT NULL DEFAULT 'omnivore-agent'",
             )
             .execute(&self.pool)
             .await?;
         }
 
-        // Migration: add github_repo column to projects if missing
-        let has_repo_col: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'github_repo'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if !has_repo_col {
+        let project_cols = self.table_columns("projects").await?;
+        if !project_cols.contains("github_repo") {
             sqlx::query("ALTER TABLE projects ADD COLUMN github_repo TEXT")
                 .execute(&self.pool)
                 .await?;
         }
-
-        // Migration: add source_root column to projects if missing
-        let has_source_root_col: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'source_root'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if !has_source_root_col {
+        if !project_cols.contains("source_root") {
             sqlx::query("ALTER TABLE projects ADD COLUMN source_root TEXT")
                 .execute(&self.pool)
                 .await?;
         }
-
-        // Migration: add threshold columns to projects if missing
-        let has_line_threshold: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'line_threshold'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if !has_line_threshold {
+        if !project_cols.contains("line_threshold") {
             sqlx::query("ALTER TABLE projects ADD COLUMN line_threshold REAL")
                 .execute(&self.pool)
                 .await?;
@@ -201,17 +211,7 @@ impl Database {
                 .execute(&self.pool)
                 .await?;
         }
-
-        // Migration: add warning threshold columns to projects if missing
-        let has_line_warn_threshold: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'line_warn_threshold'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if !has_line_warn_threshold {
+        if !project_cols.contains("line_warn_threshold") {
             sqlx::query("ALTER TABLE projects ADD COLUMN line_warn_threshold REAL")
                 .execute(&self.pool)
                 .await?;
@@ -219,71 +219,12 @@ impl Database {
                 .execute(&self.pool)
                 .await?;
         }
-
-        // Migration: add warning threshold columns to settings if missing
-        let has_settings_warn: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name = 'default_line_warn_threshold'"
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0) > 0;
-
-        if !has_settings_warn {
-            sqlx::query("ALTER TABLE settings ADD COLUMN default_line_warn_threshold REAL NOT NULL DEFAULT 0.5")
-                .execute(&self.pool)
-                .await?;
-            sqlx::query("ALTER TABLE settings ADD COLUMN default_branch_warn_threshold REAL NOT NULL DEFAULT 0.5")
-                .execute(&self.pool)
-                .await?;
-        }
-
-        // Migration: add retention columns to settings if missing
-        let has_retention: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('settings') WHERE name = 'retention_full'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if !has_retention {
-            sqlx::query(
-                "ALTER TABLE settings ADD COLUMN retention_full INTEGER NOT NULL DEFAULT 30",
-            )
-            .execute(&self.pool)
-            .await?;
-            sqlx::query(
-                "ALTER TABLE settings ADD COLUMN retention_summary INTEGER NOT NULL DEFAULT 60",
-            )
-            .execute(&self.pool)
-            .await?;
-        }
-
-        // Migration: add tags column to projects if missing
-        let has_tags: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'tags'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if !has_tags {
+        if !project_cols.contains("tags") {
             sqlx::query("ALTER TABLE projects ADD COLUMN tags TEXT")
                 .execute(&self.pool)
                 .await?;
         }
-
-        // Migration: add ratchet columns to projects if missing
-        let has_ratchet: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'ratchet_enabled'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if !has_ratchet {
+        if !project_cols.contains("ratchet_enabled") {
             sqlx::query(
                 "ALTER TABLE projects ADD COLUMN ratchet_enabled INTEGER NOT NULL DEFAULT 0",
             )
@@ -296,23 +237,39 @@ impl Database {
                 .execute(&self.pool)
                 .await?;
         }
-
-        // Migration: add patch_threshold column to projects if missing
-        let has_patch_threshold: bool = sqlx::query_scalar::<_, i32>(
-            "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'patch_threshold'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if !has_patch_threshold {
+        if !project_cols.contains("patch_threshold") {
             sqlx::query("ALTER TABLE projects ADD COLUMN patch_threshold REAL")
                 .execute(&self.pool)
                 .await?;
         }
 
+        let settings_cols = self.table_columns("settings").await?;
+        if !settings_cols.contains("default_line_warn_threshold") {
+            sqlx::query("ALTER TABLE settings ADD COLUMN default_line_warn_threshold REAL NOT NULL DEFAULT 0.5")
+                .execute(&self.pool)
+                .await?;
+            sqlx::query("ALTER TABLE settings ADD COLUMN default_branch_warn_threshold REAL NOT NULL DEFAULT 0.5")
+                .execute(&self.pool)
+                .await?;
+        }
+        if !settings_cols.contains("retention_full") {
+            sqlx::query(
+                "ALTER TABLE settings ADD COLUMN retention_full INTEGER NOT NULL DEFAULT 30",
+            )
+            .execute(&self.pool)
+            .await?;
+            sqlx::query(
+                "ALTER TABLE settings ADD COLUMN retention_summary INTEGER NOT NULL DEFAULT 60",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+
         // Phase 3: indexes, now that every column they reference exists.
+        // Drop legacy redundant index (key_hash already has a UNIQUE index).
+        sqlx::query("DROP INDEX IF EXISTS idx_api_keys_hash")
+            .execute(&self.pool)
+            .await?;
         for statement in indexes {
             sqlx::query(statement).execute(&self.pool).await?;
         }
@@ -857,7 +814,7 @@ impl Database {
             uuid::Uuid::new_v4().simple(),
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         );
-        let key_prefix = raw_key[..8].to_string();
+        let key_prefix = raw_key[..12].to_string();
         let key_hash = Self::hash_key(&raw_key);
         let now = Utc::now().to_rfc3339();
 
@@ -982,11 +939,18 @@ impl Database {
                 .last_used_at
                 .is_none_or(|prev| (now - prev).num_seconds() >= 60);
             if should_touch {
-                let _ = sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
-                    .bind(now.to_rfc3339())
-                    .bind(&key.id)
-                    .execute(&self.pool)
-                    .await;
+                let cutoff = (now - chrono::Duration::seconds(60)).to_rfc3339();
+                // Conditional UPDATE prevents thundering-herd write contention when
+                // concurrent requests cross the 60s boundary simultaneously.
+                let _ = sqlx::query(
+                    "UPDATE api_keys SET last_used_at = ?
+                     WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)",
+                )
+                .bind(now.to_rfc3339())
+                .bind(&key.id)
+                .bind(cutoff)
+                .execute(&self.pool)
+                .await;
             }
         }
 
@@ -994,10 +958,10 @@ impl Database {
     }
 
     pub async fn any_api_keys_exist(&self) -> Result<bool, sqlx::Error> {
-        let count: i32 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys")
+        let exists: i32 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys)")
             .fetch_one(&self.pool)
             .await?;
-        Ok(count > 0)
+        Ok(exists != 0)
     }
 
     // -- Coverage snapshots --
@@ -1219,46 +1183,98 @@ impl Database {
         .await
     }
 
-    /// Validate that a date string can be parsed by SQLite `JULIANDAY(...)`.
-    fn is_valid_date_param(date: &str) -> bool {
-        DateTime::parse_from_rfc3339(date).is_ok()
-            || chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
-            || chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S").is_ok()
+    /// Parse a date query parameter (RFC3339, `YYYY-MM-DD`, or `YYYY-MM-DD HH:MM:SS`)
+    /// into a UTC timestamp. Returns `None` for invalid inputs.
+    fn parse_date_param(date: &str) -> Option<DateTime<Utc>> {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(date) {
+            return Some(dt.with_timezone(&Utc));
+        }
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+            return d.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
+        }
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S") {
+            return Some(ndt.and_utc());
+        }
+        None
     }
 
-    /// Get the snapshot for a target closest to a given date.
+    fn pick_closer<T>(
+        target: DateTime<Utc>,
+        before: Option<T>,
+        after: Option<T>,
+        ts: impl Fn(&T) -> DateTime<Utc>,
+    ) -> Option<T> {
+        match (before, after) {
+            (Some(b), Some(a)) => {
+                let db = (target - ts(&b)).abs();
+                let da = (ts(&a) - target).abs();
+                if db <= da { Some(b) } else { Some(a) }
+            }
+            (Some(b), None) => Some(b),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    /// Get the snapshot for a target closest to a given date using two indexed
+    /// `LIMIT 1` seeks instead of scanning the series with `ABS(JULIANDAY(...))`.
     pub async fn get_snapshot_closest_to_date(
         &self,
         project_id: &str,
         target: &str,
         date: &str,
     ) -> Result<Option<CoverageSnapshot>, sqlx::Error> {
-        if !Self::is_valid_date_param(date) {
+        let Some(target_dt) = Self::parse_date_param(date) else {
             return Ok(None);
-        }
-        sqlx::query_as!(
-            CoverageSnapshot,
-            r#"SELECT id as "id!: String", project_id,
-                      commit_sha as "commit_sha: String",
-                      branch as "branch: String",
-                      target, source, line_rate, branch_rate,
-                      lines_covered, lines_total,
-                      branches_covered, branches_total, file_count,
-                      created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String"
-               FROM coverage_snapshots
-               WHERE project_id = ? AND target = ?
-               ORDER BY ABS(JULIANDAY(created_at) - JULIANDAY(?))
-               LIMIT 1"#,
-            project_id,
-            target,
-            date
-        )
-        .fetch_optional(&self.pool)
-        .await
+        };
+        let target_iso = target_dt.to_rfc3339();
+        let (before, after) = tokio::try_join!(
+            sqlx::query_as!(
+                CoverageSnapshot,
+                r#"SELECT id as "id!: String", project_id,
+                          commit_sha as "commit_sha: String",
+                          branch as "branch: String",
+                          target, source, line_rate, branch_rate,
+                          lines_covered, lines_total,
+                          branches_covered, branches_total, file_count,
+                          created_at as "created_at!: DateTime<Utc>",
+                          files_json as "files_json: String"
+                   FROM coverage_snapshots
+                   WHERE project_id = ? AND target = ? AND created_at <= ?
+                   ORDER BY created_at DESC
+                   LIMIT 1"#,
+                project_id,
+                target,
+                target_iso
+            )
+            .fetch_optional(&self.pool),
+            sqlx::query_as!(
+                CoverageSnapshot,
+                r#"SELECT id as "id!: String", project_id,
+                          commit_sha as "commit_sha: String",
+                          branch as "branch: String",
+                          target, source, line_rate, branch_rate,
+                          lines_covered, lines_total,
+                          branches_covered, branches_total, file_count,
+                          created_at as "created_at!: DateTime<Utc>",
+                          files_json as "files_json: String"
+                   FROM coverage_snapshots
+                   WHERE project_id = ? AND target = ? AND created_at > ?
+                   ORDER BY created_at ASC
+                   LIMIT 1"#,
+                project_id,
+                target,
+                target_iso
+            )
+            .fetch_optional(&self.pool),
+        )?;
+        Ok(Self::pick_closer(target_dt, before, after, |s| {
+            s.created_at
+        }))
     }
 
-    /// Get the snapshot for a `(target, source)` series closest to a given date.
+    /// Get the snapshot for a `(target, source)` series closest to a given date
+    /// using two indexed O(log N) seeks on `idx_snapshots_series`.
     pub async fn get_snapshot_closest_to_date_by_series(
         &self,
         project_id: &str,
@@ -1266,30 +1282,113 @@ impl Database {
         source: &str,
         date: &str,
     ) -> Result<Option<CoverageSnapshot>, sqlx::Error> {
-        if !Self::is_valid_date_param(date) {
+        let Some(target_dt) = Self::parse_date_param(date) else {
             return Ok(None);
-        }
-        sqlx::query_as!(
-            CoverageSnapshot,
-            r#"SELECT id as "id!: String", project_id,
-                      commit_sha as "commit_sha: String",
-                      branch as "branch: String",
-                      target, source, line_rate, branch_rate,
-                      lines_covered, lines_total,
-                      branches_covered, branches_total, file_count,
-                      created_at as "created_at!: DateTime<Utc>",
-                      files_json as "files_json: String"
-               FROM coverage_snapshots
-               WHERE project_id = ? AND target = ? AND source = ?
-               ORDER BY ABS(JULIANDAY(created_at) - JULIANDAY(?))
-               LIMIT 1"#,
-            project_id,
-            target,
-            source,
-            date
-        )
-        .fetch_optional(&self.pool)
-        .await
+        };
+        let target_iso = target_dt.to_rfc3339();
+        let (before, after) = tokio::try_join!(
+            sqlx::query_as!(
+                CoverageSnapshot,
+                r#"SELECT id as "id!: String", project_id,
+                          commit_sha as "commit_sha: String",
+                          branch as "branch: String",
+                          target, source, line_rate, branch_rate,
+                          lines_covered, lines_total,
+                          branches_covered, branches_total, file_count,
+                          created_at as "created_at!: DateTime<Utc>",
+                          files_json as "files_json: String"
+                   FROM coverage_snapshots
+                   WHERE project_id = ? AND target = ? AND source = ? AND created_at <= ?
+                   ORDER BY created_at DESC
+                   LIMIT 1"#,
+                project_id,
+                target,
+                source,
+                target_iso
+            )
+            .fetch_optional(&self.pool),
+            sqlx::query_as!(
+                CoverageSnapshot,
+                r#"SELECT id as "id!: String", project_id,
+                          commit_sha as "commit_sha: String",
+                          branch as "branch: String",
+                          target, source, line_rate, branch_rate,
+                          lines_covered, lines_total,
+                          branches_covered, branches_total, file_count,
+                          created_at as "created_at!: DateTime<Utc>",
+                          files_json as "files_json: String"
+                   FROM coverage_snapshots
+                   WHERE project_id = ? AND target = ? AND source = ? AND created_at > ?
+                   ORDER BY created_at ASC
+                   LIMIT 1"#,
+                project_id,
+                target,
+                source,
+                target_iso
+            )
+            .fetch_optional(&self.pool),
+        )?;
+        Ok(Self::pick_closer(target_dt, before, after, |s| {
+            s.created_at
+        }))
+    }
+
+    /// Summary-only variant of [`Self::get_snapshot_closest_to_date_by_series`]
+    /// that skips reading `files_json` (used for export baseline deltas).
+    pub async fn get_snapshot_summary_closest_to_date_by_series(
+        &self,
+        project_id: &str,
+        target: &str,
+        source: &str,
+        date: &str,
+    ) -> Result<Option<SnapshotSummary>, sqlx::Error> {
+        let Some(target_dt) = Self::parse_date_param(date) else {
+            return Ok(None);
+        };
+        let target_iso = target_dt.to_rfc3339();
+        let (before, after) = tokio::try_join!(
+            sqlx::query_as!(
+                SnapshotSummary,
+                r#"SELECT id as "id!: String", project_id,
+                          commit_sha as "commit_sha: String",
+                          branch as "branch: String",
+                          target, source, line_rate, branch_rate,
+                          lines_covered, lines_total,
+                          branches_covered, branches_total, file_count,
+                          created_at as "created_at!: DateTime<Utc>"
+                   FROM coverage_snapshots
+                   WHERE project_id = ? AND target = ? AND source = ? AND created_at <= ?
+                   ORDER BY created_at DESC
+                   LIMIT 1"#,
+                project_id,
+                target,
+                source,
+                target_iso
+            )
+            .fetch_optional(&self.pool),
+            sqlx::query_as!(
+                SnapshotSummary,
+                r#"SELECT id as "id!: String", project_id,
+                          commit_sha as "commit_sha: String",
+                          branch as "branch: String",
+                          target, source, line_rate, branch_rate,
+                          lines_covered, lines_total,
+                          branches_covered, branches_total, file_count,
+                          created_at as "created_at!: DateTime<Utc>"
+                   FROM coverage_snapshots
+                   WHERE project_id = ? AND target = ? AND source = ? AND created_at > ?
+                   ORDER BY created_at ASC
+                   LIMIT 1"#,
+                project_id,
+                target,
+                source,
+                target_iso
+            )
+            .fetch_optional(&self.pool),
+        )?;
+        Ok(Self::pick_closer(target_dt, before, after, |s| {
+            s.created_at
+        }))
     }
 
     /// Get distinct targets that have snapshots for a project.
@@ -2207,6 +2306,11 @@ impl Database {
         branch: Option<&str>,
         patch: &crate::github::PatchCoverage,
     ) -> Result<(), sqlx::Error> {
+        let pr_i64 = i64::try_from(pr_number).map_err(|_| {
+            sqlx::Error::Protocol(format!("pr_number out of i64 range: {pr_number}"))
+        })?;
+        let lines_covered_i64 = i64::try_from(patch.lines_covered).unwrap_or(i64::MAX);
+        let lines_total_i64 = i64::try_from(patch.lines_total).unwrap_or(i64::MAX);
         let now = Utc::now().to_rfc3339();
         let uncovered_files_json =
             serde_json::to_string(&patch.uncovered_files).unwrap_or_else(|_| "[]".to_string());
@@ -2224,13 +2328,13 @@ impl Database {
                 updated_at = excluded.updated_at",
         )
         .bind(project_id)
-        .bind(pr_number as i64)
+        .bind(pr_i64)
         .bind(target)
         .bind(source)
         .bind(commit_sha)
         .bind(branch)
-        .bind(patch.lines_covered as i64)
-        .bind(patch.lines_total as i64)
+        .bind(lines_covered_i64)
+        .bind(lines_total_i64)
         .bind(patch.line_rate)
         .bind(uncovered_files_json)
         .bind(now)
@@ -2383,33 +2487,37 @@ impl Database {
 
     /// Return the single most recent `SnapshotSummary` per project in one query
     /// (eliminating N+1 queries when listing projects).
+    ///
+    /// Ranks rows by `rowid` inside a covering-index CTE over `idx_snapshots_project`
+    /// and joins back to `coverage_snapshots` only for the winning rows, avoiding
+    /// table B-tree reads over historical snapshots' inline `files_json` pages.
     pub async fn get_latest_snapshot_summaries_by_project(
         &self,
     ) -> Result<std::collections::HashMap<String, SnapshotSummary>, sqlx::Error> {
         let rows = sqlx::query_as!(
             SnapshotSummary,
-            r#"SELECT id as "id!: String",
-                      project_id as "project_id!: String",
-                      commit_sha as "commit_sha: String",
-                      branch as "branch: String",
-                      target as "target!: String",
-                      source as "source!: String",
-                      line_rate as "line_rate!: f64",
-                      branch_rate as "branch_rate!: f64",
-                      lines_covered as "lines_covered!: i64",
-                      lines_total as "lines_total!: i64",
-                      branches_covered as "branches_covered!: i64",
-                      branches_total as "branches_total!: i64",
-                      file_count as "file_count!: i64",
-                      created_at as "created_at!: DateTime<Utc>"
-               FROM (
-                   SELECT id, project_id, commit_sha, branch, target, source,
-                          line_rate, branch_rate, lines_covered, lines_total,
-                          branches_covered, branches_total, file_count, created_at,
+            r#"WITH ranked AS (
+                   SELECT rowid AS rid,
                           ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY created_at DESC) AS rn
                    FROM coverage_snapshots
                )
-               WHERE rn = 1"#
+               SELECT s.id as "id!: String",
+                      s.project_id as "project_id!: String",
+                      s.commit_sha as "commit_sha: String",
+                      s.branch as "branch: String",
+                      s.target as "target!: String",
+                      s.source as "source!: String",
+                      s.line_rate as "line_rate!: f64",
+                      s.branch_rate as "branch_rate!: f64",
+                      s.lines_covered as "lines_covered!: i64",
+                      s.lines_total as "lines_total!: i64",
+                      s.branches_covered as "branches_covered!: i64",
+                      s.branches_total as "branches_total!: i64",
+                      s.file_count as "file_count!: i64",
+                      s.created_at as "created_at!: DateTime<Utc>"
+               FROM ranked
+               CROSS JOIN coverage_snapshots s ON s.rowid = ranked.rid
+               WHERE ranked.rn = 1"#
         )
         .fetch_all(&self.pool)
         .await?;
@@ -2423,6 +2531,10 @@ impl Database {
     /// Return up to `per_series_limit` most recent `SnapshotSummary` rows per
     /// `(project_id, target, source)` series across all projects in one indexed
     /// query, ordered by `(project_id, target, source, created_at DESC)`.
+    ///
+    /// Uses a covering-index `rowid` CTE over `idx_snapshots_series` with
+    /// `CROSS JOIN` so SQLite drives from the filtered `ranked` CTE and only
+    /// touches table B-tree pages for the winning `rn <= per_series_limit` rows.
     pub async fn get_recent_snapshot_summaries_by_project_series(
         &self,
         per_series_limit: i64,
@@ -2430,32 +2542,32 @@ impl Database {
         let limit = per_series_limit.max(1);
         sqlx::query_as!(
             SnapshotSummary,
-            r#"SELECT id as "id!: String",
-                      project_id as "project_id!: String",
-                      commit_sha as "commit_sha: String",
-                      branch as "branch: String",
-                      target as "target!: String",
-                      source as "source!: String",
-                      line_rate as "line_rate!: f64",
-                      branch_rate as "branch_rate!: f64",
-                      lines_covered as "lines_covered!: i64",
-                      lines_total as "lines_total!: i64",
-                      branches_covered as "branches_covered!: i64",
-                      branches_total as "branches_total!: i64",
-                      file_count as "file_count!: i64",
-                      created_at as "created_at!: DateTime<Utc>"
-               FROM (
-                   SELECT id, project_id, commit_sha, branch, target, source,
-                          line_rate, branch_rate, lines_covered, lines_total,
-                          branches_covered, branches_total, file_count, created_at,
+            r#"WITH ranked AS (
+                   SELECT rowid AS rid,
                           ROW_NUMBER() OVER (
                               PARTITION BY project_id, target, source
                               ORDER BY created_at DESC
                           ) AS rn
                    FROM coverage_snapshots
                )
-               WHERE rn <= ?
-               ORDER BY project_id, target, source, created_at DESC"#,
+               SELECT s.id as "id!: String",
+                      s.project_id as "project_id!: String",
+                      s.commit_sha as "commit_sha: String",
+                      s.branch as "branch: String",
+                      s.target as "target!: String",
+                      s.source as "source!: String",
+                      s.line_rate as "line_rate!: f64",
+                      s.branch_rate as "branch_rate!: f64",
+                      s.lines_covered as "lines_covered!: i64",
+                      s.lines_total as "lines_total!: i64",
+                      s.branches_covered as "branches_covered!: i64",
+                      s.branches_total as "branches_total!: i64",
+                      s.file_count as "file_count!: i64",
+                      s.created_at as "created_at!: DateTime<Utc>"
+               FROM ranked
+               CROSS JOIN coverage_snapshots s ON s.rowid = ranked.rid
+               WHERE ranked.rn <= ?
+               ORDER BY s.project_id, s.target, s.source, s.created_at DESC"#,
             limit
         )
         .fetch_all(&self.pool)
@@ -2666,11 +2778,13 @@ impl Database {
         }
     }
 
-    /// Reclaim freed pages and checkpoint the WAL without blocking readers.
+    /// Reclaim freed pages, refresh SQLite query planner statistics, and
+    /// checkpoint the WAL without blocking readers.
     pub async fn reclaim_space(&self) -> Result<(), sqlx::Error> {
-        sqlx::query("PRAGMA incremental_vacuum(200)")
+        sqlx::query("PRAGMA incremental_vacuum(2000)")
             .execute(&self.pool)
             .await?;
+        sqlx::query("PRAGMA optimize").execute(&self.pool).await?;
         sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
             .execute(&self.pool)
             .await?;
@@ -2679,6 +2793,7 @@ impl Database {
 
     /// Gracefully close the SQLite connection pool so WAL frames checkpoint cleanly.
     pub async fn close(&self) {
+        let _ = sqlx::query("PRAGMA optimize").execute(&self.pool).await;
         self.pool.close().await;
     }
 }
@@ -2890,6 +3005,69 @@ mod tests {
         assert!(
             pr_patch_prune.contains("idx_pr_patch_updated"),
             "pr_patch_coverage prune should use idx_pr_patch_updated, got: {pr_patch_prune}"
+        );
+
+        let api_keys_by_project = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT id FROM api_keys WHERE project_id = 'p1' ORDER BY created_at DESC",
+        )
+        .await;
+        assert!(
+            api_keys_by_project.contains("idx_api_keys_project"),
+            "project API keys lookup should use idx_api_keys_project, got: {api_keys_by_project}"
+        );
+        assert!(
+            !api_keys_by_project.contains("TEMP B-TREE"),
+            "project API keys lookup must avoid temp B-tree sort: {api_keys_by_project}"
+        );
+
+        let perm_prune = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT user_id FROM permission_cache WHERE expires_at <= '2026-01-01T00:00:00+00:00'",
+        )
+        .await;
+        assert!(
+            perm_prune.contains("idx_permission_cache_expiry"),
+            "permission_cache prune should use idx_permission_cache_expiry, got: {perm_prune}"
+        );
+
+        let closest_seek = explain(
+            "EXPLAIN QUERY PLAN \
+             SELECT id FROM coverage_snapshots \
+             WHERE project_id = 'p1' AND target = 'JVM_UNIT' AND source = 'kover' \
+               AND created_at <= '2026-01-01T00:00:00+00:00' \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .await;
+        assert!(
+            closest_seek.contains("idx_snapshots_series"),
+            "closest-date seek should use idx_snapshots_series, got: {closest_seek}"
+        );
+        assert!(
+            !closest_seek.contains("TEMP B-TREE"),
+            "closest-date seek must avoid temp B-tree sort: {closest_seek}"
+        );
+
+        let window_cte = explain(
+            "EXPLAIN QUERY PLAN \
+             WITH ranked AS ( \
+               SELECT rowid AS rid, \
+                      ROW_NUMBER() OVER (PARTITION BY project_id, target, source ORDER BY created_at DESC) AS rn \
+               FROM coverage_snapshots \
+             ) \
+             SELECT s.id FROM ranked \
+             CROSS JOIN coverage_snapshots s ON s.rowid = ranked.rid \
+             WHERE ranked.rn <= 10 \
+             ORDER BY s.project_id, s.target, s.source, s.created_at DESC",
+        )
+        .await;
+        assert!(
+            window_cte.contains("COVERING INDEX idx_snapshots_series"),
+            "window CTE should scan covering index idx_snapshots_series, got: {window_cte}"
+        );
+        assert!(
+            window_cte.contains("INTEGER PRIMARY KEY (rowid=?)"),
+            "window CTE join should seek coverage_snapshots by rowid, got: {window_cte}"
         );
     }
 }

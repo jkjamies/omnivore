@@ -1,14 +1,14 @@
 <!DOCTYPE html>
 <html lang="en">
-<script>
-(function(){var t=localStorage.getItem('omnivore-theme');if(t)document.documentElement.setAttribute('data-theme',t);})();
-</script>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script>
+  (function(){try{var t=localStorage.getItem('omnivore-theme');if(t==='dark'||t==='light')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();
+  </script>
   <title>{% block title %}Omnivore{% endblock %}</title>
   <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/vendor/htmx.min.js"></script>
+  <script src="/static/vendor/htmx.min.js" defer></script>
   {% block head %}{% endblock %}
 </head>
 <body>
@@ -31,14 +31,15 @@
 <script>
 // Global keyboard shortcuts
 document.addEventListener('keydown', function(e) {
-  // Skip if user is typing in an input/textarea
-  var tag = document.activeElement.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-    if (e.key === 'Escape') { document.activeElement.blur(); }
+  // Skip if user is typing in an input/textarea/editable element
+  var active = document.activeElement;
+  var tag = active ? active.tagName : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (active && active.isContentEditable)) {
+    if (e.key === 'Escape' && active && active.blur) { active.blur(); }
     return;
   }
-  // "/" focuses any search/filter input on the page
-  if (e.key === '/') {
+  // "/" focuses any search/filter input on the page (ignore modified combos)
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
     var search = document.querySelector('.project-search') || document.querySelector('.file-search');
     if (search) { e.preventDefault(); search.focus(); }
   }
@@ -55,16 +56,46 @@ document.addEventListener('submit', function(e) {
   }
 });
 
+// Safe clipboard copy with fallback for non-HTTPS LAN origins
+window.omnivoreCopyText = function(text, btn) {
+  function markCopied() {
+    if (!btn) return;
+    var orig = btn.innerHTML;
+    btn.innerHTML = '&#x2713;';
+    setTimeout(function() { btn.innerHTML = orig; }, 1500);
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(markCopied).catch(fallbackCopy);
+  } else {
+    fallbackCopy();
+  }
+  function fallbackCopy() {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { if (document.execCommand('copy')) markCopied(); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+};
+
 // Auth: user menu (built via DOM APIs rather than innerHTML)
 (function(){
   var menu = document.getElementById('user-menu');
-  fetch('/auth/me').then(function(r){ return r.json(); }).then(function(s){
-    if (!s.oauth_enabled) return;
+  fetch('/auth/me').then(function(r){
+    if (!r.ok) throw new Error('status ' + r.status);
+    return r.json();
+  }).then(function(s){
+    if (!s || !s.oauth_enabled) return;
     menu.textContent = '';
     if (s.logged_in) {
-      if (s.avatar_url) {
+      if (typeof s.avatar_url === 'string' && s.avatar_url.indexOf('https://') === 0) {
         var img = document.createElement('img');
         img.src = s.avatar_url + (s.avatar_url.indexOf('?') === -1 ? '?s=28' : '&s=28');
+        img.referrerPolicy = 'no-referrer';
         img.className = 'avatar';
         img.width = 28;
         img.height = 28;
@@ -115,8 +146,9 @@ document.addEventListener('submit', function(e) {
   btn.addEventListener('click', function() {
     var next = isDark() ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', next);
-    localStorage.setItem('omnivore-theme', next);
+    try { localStorage.setItem('omnivore-theme', next); } catch (e) {}
     update();
+    document.dispatchEvent(new CustomEvent('omnivore-theme-change', { detail: { dark: next === 'dark' } }));
   });
   update();
 })();

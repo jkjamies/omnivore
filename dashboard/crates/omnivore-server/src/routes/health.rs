@@ -1,5 +1,6 @@
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use omnivore_core::storage::Database;
 use serde::Serialize;
 
@@ -24,38 +25,52 @@ pub struct HealthResponse {
     pub db_size: String,
 }
 
-pub async fn health(State(db): State<Database>) -> Json<HealthResponse> {
+pub async fn health(State(db): State<Database>) -> (StatusCode, Json<HealthResponse>) {
     let uptime = START_TIME.get().map(|t| t.elapsed().as_secs()).unwrap_or(0);
 
-    let stats = db.get_health_stats().await.ok();
-
-    let (project_count, snapshot_count, last_ingest, db_size) = match stats {
-        Some(s) => (
-            s.project_count,
-            s.snapshot_count,
-            s.last_ingest,
-            format_bytes(s.db_size_bytes),
+    match db.get_health_stats().await {
+        Ok(s) => (
+            StatusCode::OK,
+            Json(HealthResponse {
+                status: "ok",
+                version: env!("CARGO_PKG_VERSION"),
+                uptime_seconds: uptime,
+                project_count: s.project_count,
+                snapshot_count: s.snapshot_count,
+                last_ingest: s.last_ingest,
+                db_size: format_bytes(s.db_size_bytes),
+            }),
         ),
-        None => (0, 0, None, "unknown".into()),
-    };
-
-    Json(HealthResponse {
-        status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
-        uptime_seconds: uptime,
-        project_count,
-        snapshot_count,
-        last_ingest,
-        db_size,
-    })
+        Err(e) => {
+            tracing::error!(error = %e, "Health check database query failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(HealthResponse {
+                    status: "error",
+                    version: env!("CARGO_PKG_VERSION"),
+                    uptime_seconds: uptime,
+                    project_count: 0,
+                    snapshot_count: 0,
+                    last_ingest: None,
+                    db_size: "unknown".into(),
+                }),
+            )
+        }
+    }
 }
 
-fn format_bytes(bytes: i64) -> String {
-    if bytes < 1024 {
-        format!("{} B", bytes)
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
+pub fn format_bytes(bytes: i64) -> String {
+    let bytes = bytes.max(0);
+    const KB: i64 = 1024;
+    const MB: i64 = 1024 * 1024;
+    const GB: i64 = 1024 * 1024 * 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < MB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else if bytes < GB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
     } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        format!("{:.2} GB", bytes as f64 / GB as f64)
     }
 }

@@ -1,4 +1,5 @@
-use crate::routes::api_auth::{authenticate_write, enforce_project_scope};
+use crate::routes::api_auth::{authenticate_write_with_policy, enforce_project_scope};
+use crate::routes::auth::AuthPolicy;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -16,10 +17,14 @@ pub async fn list_projects(State(db): State<Database>) -> Result<Json<Vec<Projec
 
 pub async fn create_project(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     headers: HeaderMap,
     Json(mut input): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), (StatusCode, String)> {
-    let key = authenticate_write(&db, &headers).await?;
+    let policy = policy
+        .map(|axum::Extension(p)| p)
+        .unwrap_or_else(AuthPolicy::from_env);
+    let key = authenticate_write_with_policy(&db, &policy, &headers).await?;
     input.id = input.id.trim().to_string();
     input.name = input.name.trim().to_string();
     omnivore_core::validation::validate_project_id(&input.id)
@@ -75,6 +80,7 @@ pub struct UpdateProject {
 
 pub async fn update_project(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path(project_id): Path<String>,
     headers: HeaderMap,
     Json(input): Json<UpdateProject>,
@@ -82,7 +88,10 @@ pub async fn update_project(
     // `github_repo` decides which repository the dashboard will fetch source
     // from and comment on, so changing it is a privileged operation — it used
     // to be writable by any anonymous caller.
-    let key = authenticate_write(&db, &headers).await?;
+    let policy = policy
+        .map(|axum::Extension(p)| p)
+        .unwrap_or_else(AuthPolicy::from_env);
+    let key = authenticate_write_with_policy(&db, &policy, &headers).await?;
     enforce_project_scope(key.as_ref(), &project_id)?;
     validate_repo_field(input.github_repo.as_deref())?;
 

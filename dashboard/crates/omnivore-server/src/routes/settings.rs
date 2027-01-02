@@ -118,12 +118,20 @@ pub struct SaveSettingsForm {
     retention_summary: Option<String>,
 }
 
+fn csrf_enforced(policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>) -> bool {
+    policy
+        .map(|axum::Extension(p)| p.oauth_enabled())
+        .unwrap_or_else(crate::routes::auth::oauth_enabled)
+}
+
 pub async fn save_settings(
     State(db): State<Database>,
+    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
     jar: CookieJar,
     Form(form): Form<SaveSettingsForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+        .map_err(IntoResponse::into_response)?;
     let line = parse_pct_rate(form.default_line_threshold.as_deref()).unwrap_or(0.8);
     let branch = parse_pct_rate(form.default_branch_threshold.as_deref()).unwrap_or(0.8);
     let line_warn = parse_pct_rate(form.default_line_warn_threshold.as_deref()).unwrap_or(0.5);
@@ -324,11 +332,13 @@ pub struct ProjectThresholdForm {
 
 pub async fn save_project_thresholds(
     State(db): State<Database>,
+    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<ProjectThresholdForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+        .map_err(IntoResponse::into_response)?;
     // Empty string = inherit global default (NULL in DB)
     let line = parse_pct_rate(form.line_threshold.as_deref());
     let branch = parse_pct_rate(form.branch_threshold.as_deref());
@@ -355,11 +365,13 @@ pub struct ProjectTagsForm {
 
 pub async fn save_project_tags(
     State(db): State<Database>,
+    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<ProjectTagsForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+        .map_err(IntoResponse::into_response)?;
     let tags = form.tags.as_deref().filter(|s| !s.trim().is_empty());
     // Normalize: trim each tag, remove empties
     let normalized = tags.map(|s| {
@@ -391,11 +403,13 @@ pub struct ProjectRatchetForm {
 
 pub async fn save_project_ratchet(
     State(db): State<Database>,
+    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<ProjectRatchetForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+        .map_err(IntoResponse::into_response)?;
     let enabled = form.ratchet_enabled.as_deref() == Some("on");
 
     let line_floor = parse_pct_rate(form.ratchet_line_floor.as_deref());
@@ -421,11 +435,13 @@ pub struct ProjectRepositoryForm {
 
 pub async fn save_project_repository(
     State(db): State<Database>,
+    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<ProjectRepositoryForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+        .map_err(IntoResponse::into_response)?;
 
     let github_repo = form
         .github_repo
@@ -461,11 +477,13 @@ pub async fn save_project_repository(
 
 pub async fn delete_project(
     State(db): State<Database>,
+    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<CsrfOnlyForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+        .map_err(IntoResponse::into_response)?;
     db.delete_project(&project_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
@@ -498,10 +516,12 @@ impl ApiKeyCreatedPage {
 /// Create a global API key (not scoped to a project).
 pub async fn create_global_api_key(
     State(db): State<Database>,
+    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
     jar: CookieJar,
     Form(form): Form<CreateApiKeyForm>,
 ) -> Result<Html<String>, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+        .map_err(IntoResponse::into_response)?;
     let name = form.name.trim();
     if name.is_empty() {
         return Err(StatusCode::BAD_REQUEST.into_response());
@@ -522,11 +542,13 @@ pub async fn create_global_api_key(
 /// Delete a global API key.
 pub async fn delete_global_api_key(
     State(db): State<Database>,
+    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
     Path(key_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<CsrfOnlyForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+        .map_err(IntoResponse::into_response)?;
     db.delete_global_api_key(&key_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
@@ -537,11 +559,13 @@ pub async fn delete_global_api_key(
 /// Create a project-scoped API key.
 pub async fn create_project_api_key(
     State(db): State<Database>,
+    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<CreateApiKeyForm>,
 ) -> Result<Html<String>, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+        .map_err(IntoResponse::into_response)?;
     let name = form.name.trim();
     if name.is_empty() {
         return Err(StatusCode::BAD_REQUEST.into_response());
@@ -562,11 +586,13 @@ pub async fn create_project_api_key(
 /// Delete a project-scoped API key.
 pub async fn delete_project_api_key(
     State(db): State<Database>,
+    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
     Path((project_id, key_id)): Path<(String, String)>,
     jar: CookieJar,
     Form(form): Form<CsrfOnlyForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+        .map_err(IntoResponse::into_response)?;
     db.delete_project_api_key(&key_id, &project_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;

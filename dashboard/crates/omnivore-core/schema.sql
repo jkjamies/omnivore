@@ -106,7 +106,11 @@ CREATE TABLE IF NOT EXISTS api_keys (
     last_used_at TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
+-- `key_hash` already has a UNIQUE constraint (implicit B-tree index), so no
+-- separate hash index is needed. Index (project_id, created_at DESC) for
+-- per-project listings and ON DELETE CASCADE lookups.
+CREATE INDEX IF NOT EXISTS idx_api_keys_project
+    ON api_keys(project_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
@@ -127,6 +131,9 @@ CREATE TABLE IF NOT EXISTS permission_cache (
     expires_at TEXT NOT NULL,
     PRIMARY KEY (user_id, repo)
 );
+
+CREATE INDEX IF NOT EXISTS idx_permission_cache_expiry
+    ON permission_cache(expires_at);
 
 CREATE TABLE IF NOT EXISTS series_ratchets (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -173,3 +180,7 @@ CREATE TABLE IF NOT EXISTS webhooks (
 
 CREATE INDEX IF NOT EXISTS idx_webhooks_project
     ON webhooks(project_id);
+
+CREATE INDEX IF NOT EXISTS idx_webhooks_active
+    ON webhooks(project_id, created_at ASC)
+    WHERE enabled = 1;

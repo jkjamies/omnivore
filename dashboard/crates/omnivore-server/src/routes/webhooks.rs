@@ -2,6 +2,7 @@
 
 //! Webhook management routes (both JSON API and CSRF-protected Settings UI forms).
 
+use crate::routes::auth::AuthPolicy;
 use crate::routes::{api_auth, csrf, rate_limit};
 use axum::extract::{Path, Query, State};
 use axum::http::{Extensions, HeaderMap, StatusCode};
@@ -18,6 +19,12 @@ use serde::Deserialize;
 
 const MAX_WEBHOOK_SECRET_LEN: usize = 512;
 
+fn resolve_policy(policy: Option<axum::Extension<AuthPolicy>>) -> AuthPolicy {
+    policy
+        .map(|axum::Extension(p)| p)
+        .unwrap_or_else(AuthPolicy::from_env)
+}
+
 #[derive(Deserialize)]
 pub struct ListWebhooksQuery {
     pub project_id: Option<String>,
@@ -33,10 +40,12 @@ fn mask_for_api(mut hook: Webhook) -> Webhook {
 /// Slack/Discord tokens are not disclosed back over the machine API.
 pub async fn api_list_webhooks(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     headers: HeaderMap,
     Query(query): Query<ListWebhooksQuery>,
 ) -> Result<Json<Vec<Webhook>>, (StatusCode, String)> {
-    let key = api_auth::authenticate_webhook_api(&db, &headers).await?;
+    let policy = resolve_policy(policy);
+    let key = api_auth::authenticate_webhook_api_with_policy(&db, &policy, &headers).await?;
     let project_id = query
         .project_id
         .as_deref()
@@ -70,10 +79,12 @@ pub async fn api_list_webhooks(
 /// `POST /api/v1/webhooks` — create a global or project-scoped webhook.
 pub async fn api_create_webhook(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     headers: HeaderMap,
     Json(input): Json<CreateWebhook>,
 ) -> Result<(StatusCode, Json<Webhook>), (StatusCode, String)> {
-    let key = api_auth::authenticate_webhook_api(&db, &headers).await?;
+    let policy = resolve_policy(policy);
+    let key = api_auth::authenticate_webhook_api_with_policy(&db, &policy, &headers).await?;
 
     let project_id = input
         .project_id
@@ -164,10 +175,12 @@ pub async fn api_create_webhook(
 /// `DELETE /api/v1/webhooks/{webhook_id}` — delete a webhook.
 pub async fn api_delete_webhook(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     headers: HeaderMap,
     Path(webhook_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let key = api_auth::authenticate_webhook_api(&db, &headers).await?;
+    let policy = resolve_policy(policy);
+    let key = api_auth::authenticate_webhook_api_with_policy(&db, &policy, &headers).await?;
 
     // Project-scoped keys can only delete webhooks belonging to their own project;
     // return a uniform 404 on miss so other projects' webhook IDs cannot be enumerated.
@@ -235,12 +248,14 @@ pub struct WebhookCsrfForm {
 
 async fn handle_create_webhook_form(
     db: &Database,
+    policy: &AuthPolicy,
     jar: &CookieJar,
     project_id: Option<&str>,
     form: CreateWebhookForm,
     redirect_to: &str,
 ) -> Result<Redirect, Response> {
-    csrf::verify(jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    csrf::verify_with_enforced(jar, form.csrf_token.as_deref(), policy.oauth_enabled())
+        .map_err(IntoResponse::into_response)?;
 
     if let Some(pid) = project_id {
         let exists = db
@@ -297,19 +312,24 @@ async fn handle_create_webhook_form(
 
 pub async fn create_global_webhook(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     jar: CookieJar,
     Form(form): Form<CreateWebhookForm>,
 ) -> Result<Redirect, Response> {
-    handle_create_webhook_form(&db, &jar, None, form, "/settings").await
+    let policy = resolve_policy(policy);
+    handle_create_webhook_form(&db, &policy, &jar, None, form, "/settings").await
 }
 
 pub async fn delete_global_webhook(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path(webhook_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<WebhookCsrfForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    let policy = resolve_policy(policy);
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), policy.oauth_enabled())
+        .map_err(IntoResponse::into_response)?;
     db.delete_webhook(&webhook_id, None)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
@@ -324,7 +344,12 @@ pub async fn test_global_webhook(
     jar: CookieJar,
     Form(form): Form<WebhookCsrfForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    let policy = extensions
+        .get::<AuthPolicy>()
+        .cloned()
+        .unwrap_or_else(AuthPolicy::from_env);
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), policy.oauth_enabled())
+        .map_err(IntoResponse::into_response)?;
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(addr)| addr.ip());
@@ -365,21 +390,26 @@ fn project_settings_url(project_id: &str) -> String {
 
 pub async fn create_project_webhook(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<CreateWebhookForm>,
 ) -> Result<Redirect, Response> {
+    let policy = resolve_policy(policy);
     let dest = project_settings_url(&project_id);
-    handle_create_webhook_form(&db, &jar, Some(&project_id), form, &dest).await
+    handle_create_webhook_form(&db, &policy, &jar, Some(&project_id), form, &dest).await
 }
 
 pub async fn delete_project_webhook(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path((project_id, webhook_id)): Path<(String, String)>,
     jar: CookieJar,
     Form(form): Form<WebhookCsrfForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    let policy = resolve_policy(policy);
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), policy.oauth_enabled())
+        .map_err(IntoResponse::into_response)?;
     db.delete_webhook(&webhook_id, Some(&project_id))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
@@ -394,7 +424,12 @@ pub async fn test_project_webhook(
     jar: CookieJar,
     Form(form): Form<WebhookCsrfForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify(&jar, form.csrf_token.as_deref()).map_err(IntoResponse::into_response)?;
+    let policy = extensions
+        .get::<AuthPolicy>()
+        .cloned()
+        .unwrap_or_else(AuthPolicy::from_env);
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), policy.oauth_enabled())
+        .map_err(IntoResponse::into_response)?;
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(addr)| addr.ip());

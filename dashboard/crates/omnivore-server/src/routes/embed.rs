@@ -109,10 +109,11 @@ pub async fn trend_embed(
             (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
             // An SVG opened directly is a document, not an image: without a
             // restrictive CSP any markup that survived escaping would execute
-            // on the dashboard's own origin.
+            // on the dashboard's own origin. `frame-ancestors *` preserves
+            // documented iframe embedding while `sandbox` isolates the SVG origin.
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors *; sandbox",
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
