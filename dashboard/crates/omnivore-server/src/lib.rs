@@ -2,7 +2,7 @@ pub mod cli;
 pub mod maintenance;
 pub mod routes;
 
-pub use routes::auth::OAuthConfig;
+pub use routes::auth::{AuthPolicy, OAuthConfig};
 pub use routes::health::init_uptime;
 
 use axum::http::{HeaderName, HeaderValue, Method, header};
@@ -21,13 +21,17 @@ use tower_http::trace::TraceLayer;
 /// overridable with `OMNIVORE_MAX_UPLOAD_BYTES`.
 const DEFAULT_MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 
-fn max_upload_bytes() -> usize {
+pub(crate) fn max_upload_bytes() -> usize {
     std::env::var("OMNIVORE_MAX_UPLOAD_BYTES")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|v| *v > 0)
         .unwrap_or(DEFAULT_MAX_UPLOAD_BYTES)
 }
+
+/// Small JSON/form API endpoints (MCP, webhooks, project metadata) never carry
+/// multi-megabyte coverage payloads, so cap them well below Axum's 2 MiB default.
+const API_CONTROL_BODY_LIMIT: usize = 64 * 1024;
 
 /// Build the CORS layer.
 ///
@@ -38,6 +42,11 @@ fn max_upload_bytes() -> usize {
 /// (comma-separated, or `*` to restore the old wide-open behaviour).
 fn cors_layer() -> CorsLayer {
     let configured = std::env::var("OMNIVORE_CORS_ORIGINS").unwrap_or_default();
+    cors_layer_from_value(&configured)
+}
+
+/// Build a [`CorsLayer`] from a raw `OMNIVORE_CORS_ORIGINS`-style string.
+pub fn cors_layer_from_value(configured: &str) -> CorsLayer {
     let configured = configured.trim();
 
     if configured.is_empty() {
@@ -102,9 +111,24 @@ fn resolve_static_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static")
 }
 
-/// Build the application router. Extracted so integration tests can reuse it.
+/// Build the application router using environment-derived configuration.
 pub fn build_router(db: Database) -> Router {
+    build_router_with_policy(db, AuthPolicy::from_env())
+}
+
+/// Build the application router with an explicit [`AuthPolicy`].
+///
+/// Extracted so integration tests can exercise OAuth routes, login-to-view
+/// enforcement, admin/repo permissions, API-key enforcement, and CSRF checks
+/// concurrently without mutating process-wide environment variables.
+pub fn build_router_with_policy(db: Database, policy: AuthPolicy) -> Router {
     let static_dir = resolve_static_dir();
+    let no_store = || {
+        SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, private"),
+        )
+    };
 
     // -- Global settings (admin-only when OAuth is enabled) --
     let admin_routes = Router::new()
@@ -130,8 +154,9 @@ pub fn build_router(db: Database) -> Router {
             "/settings/webhooks/{webhook_id}/test",
             routing::post(routes::webhooks::test_global_webhook),
         )
+        .layer(no_store())
         .layer(axum::middleware::from_fn_with_state(
-            db.clone(),
+            (db.clone(), policy.clone()),
             routes::auth::require_admin_middleware,
         ));
 
@@ -185,8 +210,9 @@ pub fn build_router(db: Database) -> Router {
             "/projects/{project_id}/webhooks/{webhook_id}/test",
             routing::post(routes::webhooks::test_project_webhook),
         )
+        .layer(no_store())
         .layer(axum::middleware::from_fn_with_state(
-            db.clone(),
+            (db.clone(), policy.clone()),
             routes::auth::require_project_write_middleware,
         ));
 
@@ -210,10 +236,10 @@ pub fn build_router(db: Database) -> Router {
             "/projects/{project_id}/files/{*file_path}",
             routing::get(routes::pages::file_coverage_page),
         )
-        // Source fragment (HTMX, uses user token if logged in)
+        // Source fragment (HTMX, uses user token if logged in — never cache in shared proxies)
         .route(
             "/api/v1/source/{project_id}/files/{*file_path}",
-            routing::get(routes::pages::file_source_fragment),
+            routing::get(routes::pages::file_source_fragment).layer(no_store()),
         )
         .route(
             "/api/v1/projects",
@@ -240,9 +266,17 @@ pub fn build_router(db: Database) -> Router {
         // Badge
         .route("/badge/{project_id}", routing::get(routes::badge::badge))
         .layer(axum::middleware::from_fn_with_state(
-            db.clone(),
+            (db.clone(), policy.clone()),
             routes::auth::require_login_to_view_middleware,
         ));
+
+    // -- Static assets with conservative caching --
+    let static_service = tower::ServiceBuilder::new()
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=3600"),
+        ))
+        .service(ServeDir::new(static_dir));
 
     // -- Always-reachable routes --
     //
@@ -254,13 +288,20 @@ pub fn build_router(db: Database) -> Router {
         .merge(admin_routes)
         .merge(project_settings_routes)
         .merge(view_routes)
-        .route("/auth/logout", routing::post(routes::auth::logout))
-        .route("/auth/me", routing::get(routes::auth::me))
+        .route(
+            "/auth/logout",
+            routing::post(routes::auth::logout).layer(no_store()),
+        )
+        .route("/auth/me", routing::get(routes::auth::me).layer(no_store()))
         .route("/api/v1/health", routing::get(routes::health::health))
         // The HTML health page shows the same counts /api/v1/health already
         // returns openly, so gating it would protect nothing and could break a
         // health check pointed at it.
         .route("/health", routing::get(routes::pages::health_page))
+        // Body size is enforced inside `mcp_post` via `axum::body::to_bytes`
+        // AFTER Origin validation, auth, and rate-limiting so oversized
+        // payloads return a spec-compliant JSON-RPC 2.0 413 error and
+        // unauthenticated callers cannot buffer bodies before auth.
         .route(
             "/mcp",
             routing::post(routes::mcp::mcp_post).get(routes::mcp::mcp_get),
@@ -272,7 +313,8 @@ pub fn build_router(db: Database) -> Router {
         .route(
             "/api/v1/webhooks",
             routing::get(routes::webhooks::api_list_webhooks)
-                .post(routes::webhooks::api_create_webhook),
+                .post(routes::webhooks::api_create_webhook)
+                .layer(axum::extract::DefaultBodyLimit::max(API_CONTROL_BODY_LIMIT)),
         )
         .route(
             "/api/v1/webhooks/{webhook_id}",
@@ -280,11 +322,13 @@ pub fn build_router(db: Database) -> Router {
         )
         .route(
             "/api/v1/projects",
-            routing::post(routes::projects::create_project),
+            routing::post(routes::projects::create_project)
+                .layer(axum::extract::DefaultBodyLimit::max(API_CONTROL_BODY_LIMIT)),
         )
         .route(
             "/api/v1/projects/{project_id}",
-            routing::patch(routes::projects::update_project),
+            routing::patch(routes::projects::update_project)
+                .layer(axum::extract::DefaultBodyLimit::max(API_CONTROL_BODY_LIMIT)),
         )
         .route(
             "/api/v1/ingest/coverage",
@@ -292,8 +336,36 @@ pub fn build_router(db: Database) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(max_upload_bytes())),
         )
         // Static files
-        .nest_service("/static", ServeDir::new(static_dir))
+        .nest_service("/static", static_service)
+        .with_state(db.clone());
+
+    // Auth routes that need OAuthConfig (only registered if OAuth is configured).
+    // Merged *before* the shared HTTP middleware stack so /auth/login and
+    // /auth/callback receive CSP, Referrer-Policy, X-Content-Type-Options,
+    // CORS, and TraceLayer just like every other route.
+    if let Some(oauth_config) = policy.oauth.clone() {
+        let auth_routes = Router::new()
+            .route("/auth/login", routing::get(routes::auth::login))
+            .with_state(oauth_config.clone())
+            // `state` is verified against a cookie set by /auth/login
+            .route("/auth/callback", routing::get(routes::auth::callback))
+            .with_state((db, oauth_config))
+            .layer(no_store());
+
+        app = app.merge(auth_routes);
+
+        tracing::info!("GitHub OAuth enabled");
+    } else {
+        tracing::info!(
+            "GitHub OAuth not configured (GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET not set)"
+        );
+    }
+
+    // Shared HTTP middleware applied to every route (including /auth/login and /auth/callback).
+    app = app
+        .layer(axum::Extension(policy))
         .layer(cors_layer())
+        .layer(tower_http::compression::CompressionLayer::new())
         // A CSP is the backstop for the HTML views: templates escape their
         // inputs, but coverage reports are attacker-supplied on an open
         // instance, so a missed spot should not become script execution.
@@ -318,29 +390,43 @@ pub fn build_router(db: Database) -> Router {
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         ))
+        // Default every response to X-Frame-Options: DENY except responses
+        // that explicitly opt into framing (e.g. /embed/{project_id}/trend
+        // setting `frame-ancestors *`).
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_FRAME_OPTIONS,
+            |res: &axum::http::Response<_>| {
+                let allows_framing = res
+                    .headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|csp| csp.contains("frame-ancestors *"));
+                if allows_framing {
+                    None
+                } else {
+                    Some(HeaderValue::from_static("DENY"))
+                }
+            },
+        ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::REFERRER_POLICY,
             HeaderValue::from_static("same-origin"),
         ))
-        .layer(TraceLayer::new_for_http())
-        .with_state(db.clone());
+        .layer(SetResponseHeaderLayer::if_not_present(
+            HeaderName::from_static("permissions-policy"),
+            HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
+        ))
+        .layer(TraceLayer::new_for_http());
 
-    // Auth routes that need OAuthConfig (only registered if OAuth is configured)
-    if let Some(oauth_config) = OAuthConfig::from_env() {
-        let auth_routes = Router::new()
-            .route("/auth/login", routing::get(routes::auth::login))
-            .with_state(oauth_config.clone())
-            // `state` is verified against a cookie set by /auth/login
-            .route("/auth/callback", routing::get(routes::auth::callback))
-            .with_state((db, oauth_config));
-
-        app = app.merge(auth_routes);
-
-        tracing::info!("GitHub OAuth enabled");
-    } else {
-        tracing::info!(
-            "GitHub OAuth not configured (GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET not set)"
-        );
+    if routes::auth::cookie_secure() {
+        app = app.layer(SetResponseHeaderLayer::if_not_present(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        ));
     }
 
     app
@@ -366,6 +452,12 @@ pub async fn log_security_posture(db: &Database) {
                  Set OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true to require a login."
             );
         }
+    } else if routes::auth::require_login_to_view() {
+        tracing::error!(
+            "MISCONFIGURED: OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true but GitHub OAuth is not \
+             configured (GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET missing). All read views \
+             will fail closed with HTTP 503 until OAuth is configured."
+        );
     } else {
         tracing::warn!(
             "Read access: OPEN — GitHub OAuth is not configured, so nobody can log in and \

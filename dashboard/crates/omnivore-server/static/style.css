@@ -164,7 +164,7 @@ main { padding: 32px 0; }
     var(--green) 80%,
     var(--green) 100%
   );
-  background-size: calc(100% / var(--rate, 1)) 100%;
+  background-size: calc(100% / max(var(--rate, 1), 0.0001)) 100%;
 }
 
 /* Badge */
@@ -203,6 +203,7 @@ tr:hover td { background: var(--bg-hover); }
 
 /* Project list items */
 .project-row { display: flex; align-items: center; gap: 16px; }
+.card-link.project-row-link { flex: 1; min-width: 0; display: flex; align-items: center; gap: 16px; }
 .project-info { flex: 1; min-width: 0; }
 .project-name {
   font-size: 16px;
@@ -294,7 +295,7 @@ tr:hover td { background: var(--bg-hover); }
 /* Card link */
 .card-link { text-decoration: none; color: inherit; display: block; }
 .card-link:hover { text-decoration: none; }
-.card-link:hover .card { border-color: var(--accent); box-shadow: var(--shadow-lg); }
+.card-link:hover .card, .project-card:hover { border-color: var(--accent); box-shadow: var(--shadow-lg); }
 
 /* Project card hover */
 .project-card { cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
@@ -401,8 +402,9 @@ tr:hover td { background: var(--bg-hover); }
   filter: brightness(0.93);
 }
 @media (prefers-color-scheme: dark) {
-  .source-table tr:hover td { filter: brightness(1.2); }
+  :root:not([data-theme="light"]) .source-table tr:hover td { filter: brightness(1.2); }
 }
+[data-theme="dark"] .source-table tr:hover td { filter: brightness(1.2); }
 .source-table tr.line-covered {
   background: rgba(46,204,113,0.15);
 }
@@ -410,9 +412,11 @@ tr:hover td { background: var(--bg-hover); }
   background: rgba(231,76,60,0.15);
 }
 @media (prefers-color-scheme: dark) {
-  .source-table tr.line-covered { background: rgba(46,204,113,0.12); }
-  .source-table tr.line-uncovered { background: rgba(231,76,60,0.14); }
+  :root:not([data-theme="light"]) .source-table tr.line-covered { background: rgba(46,204,113,0.12); }
+  :root:not([data-theme="light"]) .source-table tr.line-uncovered { background: rgba(231,76,60,0.14); }
 }
+[data-theme="dark"] .source-table tr.line-covered { background: rgba(46,204,113,0.12); }
+[data-theme="dark"] .source-table tr.line-uncovered { background: rgba(231,76,60,0.14); }
 
 /* Gutter — color rail on left edge */
 .line-gutter {
@@ -734,7 +738,7 @@ tr:not(.line-covered):not(.line-uncovered) .line-code pre {
   color: var(--text-muted);
 }
 .activity-table .mono {
-  font-family: var(--font-mono, 'SF Mono', 'Fira Code', monospace);
+  font-family: var(--mono);
   font-size: 12px;
 }
 .activity-table a {
@@ -1215,6 +1219,6 @@ tr:not(.line-covered):not(.line-uncovered) .line-code pre {
   .stats { grid-template-columns: 1fr 1fr; }
   .stat-value { font-size: 22px; }
   .page-header h1 { font-size: 20px; }
-  .project-row { flex-wrap: wrap; }
+  .project-row, .card-link.project-row-link { flex-wrap: wrap; }
   .project-coverage { text-align: left; min-width: auto; }
 }

@@ -35,6 +35,9 @@ services:
       # GITHUB_CLIENT_ID: ""
       # GITHUB_CLIENT_SECRET: ""
       # OMNIVORE_ADMIN_USERS: "your-github-username"
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
 volumes:

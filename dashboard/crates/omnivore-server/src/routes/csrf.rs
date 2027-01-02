@@ -56,9 +56,32 @@ pub fn issue(jar: CookieJar) -> (CookieJar, String) {
     (jar.add(cookie), token)
 }
 
-/// Validate the token submitted with a form against the cookie.
+/// Remove the CSRF cookie (called on login and logout so tokens never span
+/// an authentication boundary).
+pub fn clear(jar: CookieJar) -> CookieJar {
+    let removal = Cookie::build((COOKIE_NAME, ""))
+        .path("/")
+        .http_only(false)
+        .secure(super::auth::cookie_secure())
+        .same_site(SameSite::Lax)
+        .build();
+    jar.remove(removal)
+}
+
+/// Validate the token submitted with a form against the cookie when OAuth is
+/// enabled in the environment.
 pub fn verify(jar: &CookieJar, submitted: Option<&str>) -> Result<(), (StatusCode, String)> {
-    if !super::auth::oauth_enabled() {
+    verify_with_enforced(jar, submitted, super::auth::oauth_enabled())
+}
+
+/// Validate the token submitted with a form against the cookie when `enforced`
+/// is true.
+pub fn verify_with_enforced(
+    jar: &CookieJar,
+    submitted: Option<&str>,
+    enforced: bool,
+) -> Result<(), (StatusCode, String)> {
+    if !enforced {
         return Ok(());
     }
 

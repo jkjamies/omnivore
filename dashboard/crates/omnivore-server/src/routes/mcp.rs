@@ -11,7 +11,6 @@
 use crate::routes::coverage::{SeriesParams, resolve_series_or_newest};
 use crate::routes::{api_auth, auth, rate_limit};
 use axum::Json;
-use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -172,13 +171,17 @@ pub async fn mcp_post(
     State(db): State<Database>,
     extensions: Extensions,
     headers: HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
     if let Err((status, msg)) = validate_mcp_origin(&headers) {
         return (status, msg).into_response();
     }
 
-    let validated_key = match api_auth::authenticate_mcp(&db, &headers).await {
+    let policy = extensions
+        .get::<auth::AuthPolicy>()
+        .cloned()
+        .unwrap_or_else(auth::AuthPolicy::from_env);
+    let validated_key = match api_auth::authenticate_mcp_with_policy(&db, &policy, &headers).await {
         Ok(key) => key,
         Err((status, msg)) => return (status, msg).into_response(),
     };
@@ -193,17 +196,31 @@ pub async fn mcp_post(
         return (status, msg).into_response();
     }
 
-    if body.len() > MAX_MCP_BODY_BYTES {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(JsonRpcResponse::err(
-                Value::Null,
-                -32600,
-                "MCP request payload too large",
-            )),
-        )
-            .into_response();
-    }
+    let body = match axum::body::to_bytes(body, MAX_MCP_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(err) => {
+            if err.to_string().contains("length limit exceeded") {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(JsonRpcResponse::err(
+                        Value::Null,
+                        -32600,
+                        "MCP request payload too large",
+                    )),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(JsonRpcResponse::err(
+                    Value::Null,
+                    -32700,
+                    "Failed to read request body",
+                )),
+            )
+                .into_response();
+        }
+    };
 
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -1200,14 +1217,18 @@ pub async fn hotspots_markdown(
     ))?;
 
     // Check API key first (machine clients), else fall back to session cookie if OAuth is on.
-    if api_auth::extract_api_key(&headers).is_some() {
-        let key = api_auth::authenticate_mcp(&db, &headers).await?;
+    let policy = extensions
+        .get::<auth::AuthPolicy>()
+        .cloned()
+        .unwrap_or_else(auth::AuthPolicy::from_env);
+    if api_auth::extract_api_key_strict(&headers)?.is_some() {
+        let key = api_auth::authenticate_mcp_with_policy(&db, &policy, &headers).await?;
         api_auth::enforce_project_scope(key.as_ref(), &project_id)?;
-    } else if auth::oauth_enabled() && auth::extract_user(&db, &jar).await.is_some() {
+    } else if policy.oauth_enabled() && auth::extract_user(&db, &jar).await.is_some() {
         // Logged-in browser user may read hotspots.
     } else {
         // Enforce same fail-closed rule as `/mcp` (handles REQUIRE_LOGIN_TO_VIEW even without OAuth).
-        let _ = api_auth::authenticate_mcp(&db, &headers).await?;
+        let _ = api_auth::authenticate_mcp_with_policy(&db, &policy, &headers).await?;
     }
 
     let limit = query.limit.unwrap_or(20).clamp(1, 100);

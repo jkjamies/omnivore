@@ -46,7 +46,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Background housekeeping: expired sessions, permission cache, stale
     // source blobs. Without it these tables only ever grow.
-    maintenance::spawn(db.clone());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let maintenance_handle = maintenance::spawn_with_shutdown(db.clone(), shutdown_rx);
 
     // Router
     let app = build_router(db.clone());
@@ -64,7 +65,15 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
 
-    tracing::info!("Shutting down gracefully, closing SQLite pool...");
+    tracing::info!("Shutting down gracefully, stopping background maintenance...");
+    let _ = shutdown_tx.send(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(5), maintenance_handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "Maintenance task terminated with error"),
+        Err(_) => tracing::warn!("Timed out waiting for maintenance task to stop"),
+    }
+
+    tracing::info!("Closing SQLite pool...");
     db.close().await;
     Ok(())
 }
@@ -76,10 +85,14 @@ async fn shutdown_signal() {
 
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sigterm) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sigterm.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
         }
     };
 

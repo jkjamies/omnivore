@@ -24,7 +24,7 @@ tokio = { version = "1", features = ["full"] }
 # Web framework
 axum = { version = "0.8", features = ["json"] }
 tower = "0.5"
-tower-http = { version = "0.7", features = ["cors", "trace", "fs", "set-header"] }
+tower-http = { version = "0.7", features = ["cors", "trace", "fs", "set-header", "compression-gzip", "compression-br"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

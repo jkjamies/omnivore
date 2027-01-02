@@ -344,11 +344,7 @@
 function copyBadge(id) {
   var el = document.getElementById(id);
   if (!el) return;
-  var text = el.textContent;
-  navigator.clipboard.writeText(text).then(function() {
-    var btn = el.parentElement.querySelector('.btn-copy');
-    if (btn) { var orig = btn.innerHTML; btn.innerHTML = '&#x2713;'; setTimeout(function(){ btn.innerHTML = orig; }, 1500); }
-  });
+  window.omnivoreCopyText(el.textContent, el.parentElement.querySelector('.btn-copy'));
 }
 </script>
 {% endblock %}

@@ -18,6 +18,7 @@ jobs:
   docker-build:
     name: Build GHCR Image (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
@@ -60,12 +61,13 @@ jobs:
           cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
 
       - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "/tmp/digests/${DIGEST#sha256:}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -76,11 +78,12 @@ jobs:
     name: Merge Multi-Arch GHCR Manifest
     needs: [docker-build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: digests-*
           path: /tmp/digests
@@ -115,15 +118,24 @@ jobs:
 
       - name: Create and push multi-arch manifest
         working-directory: /tmp/digests
+        env:
+          IMAGE: ${{ steps.repo.outputs.image }}
         run: |
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ steps.repo.outputs.image }}@sha256:%s ' *)
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
+          done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          SOURCES=()
+          for digest in *; do
+            [ -e "$digest" ] && SOURCES+=("${IMAGE}@sha256:${digest}")
+          done
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCES[@]}"
 
   binaries:
     name: Build Release Binaries (${{ matrix.target }})
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
@@ -193,7 +205,7 @@ jobs:
           cp LICENSE NOTICE "$STAGE/"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: omnivore-*.tar.gz
@@ -203,10 +215,11 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [docker-merge, binaries]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: release-*
           merge-multiple: true

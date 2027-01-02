@@ -54,17 +54,45 @@ pub async fn ingest_coverage(
     extensions: axum::http::Extensions,
     headers: axum::http::HeaderMap,
     Query(params): Query<IngestParams>,
-    body: String,
+    body: axum::body::Body,
 ) -> Result<(StatusCode, Json<IngestResponse>), (StatusCode, String)> {
     // Bound how fast a single client can create projects and snapshots. In open
     // mode this endpoint is unauthenticated, so without a limit it is unbounded
-    // row creation from anyone who can reach the port.
+    // row creation from anyone who can reach the port. Check rate limit and
+    // API key auth *before* buffering up to 32 MiB of request payload.
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(addr)| addr.ip());
     crate::routes::rate_limit::check(&crate::routes::rate_limit::client_key(&headers, peer_ip))?;
 
-    let validated_key = crate::routes::api_auth::authenticate_write(&db, &headers).await?;
+    let policy = extensions
+        .get::<crate::routes::auth::AuthPolicy>()
+        .cloned()
+        .unwrap_or_else(crate::routes::auth::AuthPolicy::from_env);
+    let validated_key =
+        crate::routes::api_auth::authenticate_write_with_policy(&db, &policy, &headers).await?;
+
+    let limit = crate::max_upload_bytes();
+    let bytes = axum::body::to_bytes(body, limit).await.map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("length limit exceeded") {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("Payload exceeds maximum upload size of {limit} bytes"),
+            )
+        } else {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Failed to read request body: {e}"),
+            )
+        }
+    })?;
+    let body = String::from_utf8(bytes.to_vec()).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Request body must be valid UTF-8".to_string(),
+        )
+    })?;
 
     let format = match &params.format {
         Some(f) => CoverageFormat::from_str_loose(f)

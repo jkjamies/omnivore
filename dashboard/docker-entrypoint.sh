@@ -9,10 +9,11 @@
 set -e
 
 if [ "$(id -u)" = "0" ]; then
-    if ! find /data \! -user omnivore -exec chown omnivore:omnivore {} + 2>/dev/null; then
+    if ! find /data ! -type l ! -user omnivore -exec chown -h omnivore:omnivore {} + 2>/dev/null; then
         echo "warning: could not chown /data to omnivore (UID 10001); the server may be unable to write it" >&2
     fi
-    exec setpriv --reuid=omnivore --regid=omnivore --init-groups -- "$@"
+    export HOME=/data
+    exec setpriv --reuid=omnivore --regid=omnivore --init-groups --no-new-privs -- "$@"
 fi
 
 exec "$@"

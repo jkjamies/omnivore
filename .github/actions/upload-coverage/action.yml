@@ -63,7 +63,7 @@ runs:
         # The loopback exception matches the host exactly (optional port, then
         # a path or the end): a prefix match would also let
         # http://localhost.evil.example through.
-        LOOPBACK_RE='^http://(localhost|127\.0\.0\.1)(:[0-9]+)?(/.*)?$'
+        LOOPBACK_RE='^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/.*)?$'
         if [[ "$INPUT_SERVER" == https://* ]] || [[ "$INPUT_SERVER" =~ $LOOPBACK_RE ]]; then
           :
         else
@@ -74,48 +74,72 @@ runs:
           echo "::warning::Uploading over plaintext HTTP to $INPUT_SERVER"
         fi
 
+        uri_encode() {
+          printf '%s' "$1" | jq -sRr @uri
+        }
+
+        # Write an HTTP header into curl's --config file, rejecting CR/LF
+        # (illegal in HTTP headers and able to break out of line-oriented config)
+        # and escaping backslashes and double quotes.
+        write_curl_header() {
+          local name="$1"
+          local val="$2"
+          if [[ "$val" == *$'\n'* ]] || [[ "$val" == *$'\r'* ]]; then
+            echo "::error::Header value for ${name} contains illegal newline characters"
+            exit 1
+          fi
+          val="${val//\\/\\\\}"
+          val="${val//\"/\\\"}"
+          printf 'header = "%s: %s"\n' "$name" "$val" >> "$CURL_CFG"
+        }
+
         # Build base query parameters
-        BASE_PARAMS="project_id=$(printf '%s' "$INPUT_PROJECT_ID" | jq -sRr @uri)"
+        BASE_PARAMS="project_id=$(uri_encode "$INPUT_PROJECT_ID")"
 
         PROJECT_NAME="${INPUT_PROJECT_NAME:-$INPUT_PROJECT_ID}"
-        BASE_PARAMS="${BASE_PARAMS}&project_name=$(printf '%s' "$PROJECT_NAME" | jq -sRr @uri)"
+        BASE_PARAMS="${BASE_PARAMS}&project_name=$(uri_encode "$PROJECT_NAME")"
 
         if [ -n "$INPUT_FORMAT" ]; then
-          BASE_PARAMS="${BASE_PARAMS}&format=${INPUT_FORMAT}"
+          BASE_PARAMS="${BASE_PARAMS}&format=$(uri_encode "$INPUT_FORMAT")"
         fi
 
         # Add git context from GitHub environment
-        if [ -n "$GITHUB_SHA" ]; then
-          BASE_PARAMS="${BASE_PARAMS}&commit_sha=${GITHUB_SHA}"
+        if [ -n "${GITHUB_SHA:-}" ]; then
+          BASE_PARAMS="${BASE_PARAMS}&commit_sha=$(uri_encode "$GITHUB_SHA")"
         fi
 
-        if [ -n "$GITHUB_HEAD_REF" ]; then
+        BRANCH=""
+        if [ -n "${GITHUB_HEAD_REF:-}" ]; then
           BRANCH="$GITHUB_HEAD_REF"
-        elif [ -n "$GITHUB_REF_NAME" ]; then
+        elif [ -n "${GITHUB_REF_NAME:-}" ]; then
           BRANCH="$GITHUB_REF_NAME"
         fi
         if [ -n "$BRANCH" ]; then
-          BASE_PARAMS="${BASE_PARAMS}&branch=$(printf '%s' "$BRANCH" | jq -sRr @uri)"
+          BASE_PARAMS="${BASE_PARAMS}&branch=$(uri_encode "$BRANCH")"
         fi
 
         # Add PR context if available
-        if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+        if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_EVENT_PATH:-}" ]; then
           PR_NUMBER=$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || true)
           if [ -n "$PR_NUMBER" ]; then
-            BASE_PARAMS="${BASE_PARAMS}&pr_number=${PR_NUMBER}"
+            BASE_PARAMS="${BASE_PARAMS}&pr_number=$(uri_encode "$PR_NUMBER")"
           fi
         fi
-        if [ -n "$GITHUB_REPOSITORY" ]; then
-          BASE_PARAMS="${BASE_PARAMS}&github_repo=$(printf '%s' "$GITHUB_REPOSITORY" | jq -sRr @uri)"
+        if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+          BASE_PARAMS="${BASE_PARAMS}&github_repo=$(uri_encode "$GITHUB_REPOSITORY")"
         fi
 
-        # Build headers
-        HEADERS=()
+        # Keep credentials out of curl argv (/proc/<pid>/cmdline) via a mode-600 config file
+        TMP_BODY=$(mktemp)
+        CURL_CFG=$(mktemp)
+        chmod 600 "$CURL_CFG"
+        trap 'rm -f "$TMP_BODY" "$CURL_CFG"' EXIT
+
         if [ -n "$INPUT_API_KEY" ]; then
-          HEADERS+=(-H "X-API-Key: ${INPUT_API_KEY}")
+          write_curl_header "X-API-Key" "$INPUT_API_KEY"
         fi
         if [ -n "$INPUT_GITHUB_TOKEN" ]; then
-          HEADERS+=(-H "X-GitHub-Token: ${INPUT_GITHUB_TOKEN}")
+          write_curl_header "X-GitHub-Token" "$INPUT_GITHUB_TOKEN"
         fi
 
         # Upload each file
@@ -123,14 +147,19 @@ runs:
         UPLOADED=0
 
         while IFS= read -r line; do
-          # Skip empty lines
-          line=$(echo "$line" | xargs)
+          # Trim leading/trailing ASCII whitespace without xargs (which mangles quotes/backslashes)
+          line="${line#"${line%%[![:space:]]*}"}"
+          line="${line%"${line##*[![:space:]]}"}"
           [ -z "$line" ] && continue
 
-          # Parse file:target format
-          if [[ "$line" == *:* ]]; then
-            FILE="${line%%:*}"
-            TARGET="${line#*:}"
+          # Parse file[:target] matching the CLI: prefer an existing literal path
+          # (handles Windows drive letters like C:\...) before splitting on the last ':'.
+          if [ -f "$line" ]; then
+            FILE="$line"
+            TARGET=""
+          elif [[ "$line" == *:* ]]; then
+            FILE="${line%:*}"
+            TARGET="${line##*:}"
           else
             FILE="$line"
             TARGET=""
@@ -145,28 +174,38 @@ runs:
           # Build per-file params
           PARAMS="$BASE_PARAMS"
           if [ -n "$TARGET" ]; then
-            PARAMS="${PARAMS}&target=$(printf '%s' "$TARGET" | jq -sRr @uri)"
+            PARAMS="${PARAMS}&target=$(uri_encode "$TARGET")"
           fi
 
           URL="${INPUT_SERVER%/}/api/v1/ingest/coverage?${PARAMS}"
 
           echo "Uploading: $FILE${TARGET:+ (target: $TARGET)}"
 
-          HTTP_RESPONSE=$(curl -s -w "\n%{http_code}" \
+          : > "$TMP_BODY"
+          CURL_ERR=""
+          HTTP_STATUS=$(curl -sS \
+            --connect-timeout 30 \
+            --max-time 300 \
+            --max-redirs 0 \
+            --config "$CURL_CFG" \
+            -o "$TMP_BODY" \
+            -w "%{http_code}" \
             -X POST "$URL" \
-            "${HEADERS[@]}" \
             --data-binary "@${FILE}" \
-            2>&1)
+            2>&1) || CURL_ERR="$HTTP_STATUS"
 
-          HTTP_BODY=$(echo "$HTTP_RESPONSE" | head -n -1)
-          HTTP_STATUS=$(echo "$HTTP_RESPONSE" | tail -n 1)
+          if [ -n "$CURL_ERR" ] || ! [[ "$HTTP_STATUS" =~ ^[0-9]{3}$ ]]; then
+            echo "::error::Upload request failed for $FILE: ${CURL_ERR:-invalid HTTP status '$HTTP_STATUS'}"
+            FAILED=1
+            continue
+          fi
 
           if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
             echo "  OK (HTTP ${HTTP_STATUS})"
             UPLOADED=$((UPLOADED + 1))
 
             # Surface any ratchet or patch threshold warnings
-            WARNINGS=$(printf '%s' "$HTTP_BODY" | jq -r '.warnings[]? // empty' 2>/dev/null || true)
+            WARNINGS=$(jq -r '.warnings[]? // empty' "$TMP_BODY" 2>/dev/null || true)
             if [ -n "$WARNINGS" ]; then
               while IFS= read -r warn; do
                 [ -n "$warn" ] && echo "::warning::${warn}"
@@ -174,13 +213,16 @@ runs:
             fi
 
             if [ "$INPUT_FAIL_ON_GATE" = "true" ]; then
-              GATE_PASSED=$(printf '%s' "$HTTP_BODY" | jq -r 'if has("gate_passed") then .gate_passed else true end' 2>/dev/null || echo "true")
-              if [ "$GATE_PASSED" = "false" ]; then
+              if ! GATE_PASSED=$(jq -er 'if type == "object" then (if has("gate_passed") then (.gate_passed | tostring) else "true" end) else error("non-object JSON") end' "$TMP_BODY" 2>/dev/null); then
+                echo "::error::Coverage gate check failed for $FILE: server returned non-JSON or unexpected HTTP ${HTTP_STATUS} response"
+                FAILED=1
+              elif [ "$GATE_PASSED" = "false" ]; then
                 echo "::error::Coverage gate failed for $FILE"
                 FAILED=1
               fi
             fi
           else
+            HTTP_BODY=$(cat "$TMP_BODY")
             echo "::error::Upload failed for $FILE (HTTP ${HTTP_STATUS}): ${HTTP_BODY}"
             FAILED=1
           fi

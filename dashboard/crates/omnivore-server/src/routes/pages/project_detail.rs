@@ -329,29 +329,30 @@ pub async fn project_detail_page(
             .unwrap_or_default(),
     };
 
-    let mut targets = Vec::new();
+    let mut targets = Vec::with_capacity(series.len());
     for (tname, sname) in &series {
-        // Load full file payloads only for the newest 2 snapshots (current tree + file deltas).
-        let recent_full = match selected_branch.as_deref() {
-            Some(branch) => db
-                .get_snapshots_for_project_by_series_and_branch(
-                    &project_id,
-                    tname,
-                    sname,
-                    branch,
-                    2,
-                )
-                .await
-                .unwrap_or_default(),
-            None => db
-                .get_snapshots_for_project_by_series(&project_id, tname, sname, 2)
-                .await
-                .unwrap_or_default(),
+        // Fetch the newest 2 full snapshots (current tree + file deltas) and
+        // the 30-point summary trend concurrently per series.
+        let recent_fut = async {
+            match selected_branch.as_deref() {
+                Some(branch) => db
+                    .get_snapshots_for_project_by_series_and_branch(
+                        &project_id,
+                        tname,
+                        sname,
+                        branch,
+                        2,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                None => db
+                    .get_snapshots_for_project_by_series(&project_id, tname, sname, 2)
+                    .await
+                    .unwrap_or_default(),
+            }
         };
-        if let Some(snap) = recent_full.first() {
-            let prev = recent_full.get(1);
-            // Trend chart only needs summary rates + timestamps — never files_json.
-            let trend_snaps = match selected_branch.as_deref() {
+        let trend_fut = async {
+            match selected_branch.as_deref() {
                 Some(branch) => db
                     .get_snapshot_summaries_by_series_and_branch(
                         &project_id,
@@ -366,7 +367,11 @@ pub async fn project_detail_page(
                     .get_snapshot_summaries_by_series(&project_id, tname, sname, 30)
                     .await
                     .unwrap_or_default(),
-            };
+            }
+        };
+        let (recent_full, trend_snaps) = tokio::join!(recent_fut, trend_fut);
+        if let Some(snap) = recent_full.first() {
+            let prev = recent_full.get(1);
             let mut trend: Vec<TrendEntry> = trend_snaps
                 .iter()
                 .map(|s| TrendEntry {

@@ -202,10 +202,15 @@ pub async fn file_coverage_page(
 
 pub async fn file_source_fragment(
     State(db): State<Database>,
+    policy: Option<axum::Extension<auth::AuthPolicy>>,
     jar: CookieJar,
     Path((project_id, file_path)): Path<(String, String)>,
     Query(series_params): Query<SeriesParams>,
 ) -> Result<Html<String>, StatusCode> {
+    let policy = policy
+        .map(|axum::Extension(p)| p)
+        .unwrap_or_else(auth::AuthPolicy::from_env);
+
     let project = db
         .get_project(&project_id)
         .await
@@ -223,7 +228,7 @@ pub async fn file_source_fragment(
     // `source_cache`, and every later visitor is served it straight from the
     // cache. So when OAuth is configured, require a session before either
     // reading the cache or filling it.
-    let viewer = if auth::oauth_enabled() {
+    let viewer = if policy.oauth_enabled() {
         match auth::extract_user(&db, &jar).await {
             Some(user) => Some(user),
             None => return Err(StatusCode::UNAUTHORIZED),
@@ -237,7 +242,7 @@ pub async fn file_source_fragment(
         // all sessions — verify the caller actually has read access to this
         // repository before serving cached source or probing its tree.
         if let Some(ref user) = viewer
-            && !auth::can_read_repo(&db, user, repo).await
+            && !auth::can_read_repo_with_policy(&db, &policy, user, repo).await
         {
             return Err(StatusCode::FORBIDDEN);
         }

@@ -16,7 +16,7 @@
   {% if branches.len() > 1 %}
   <form method="get" action="/projects/{{ self.encoded_project_id() }}" style="margin-top:8px;display:inline-flex;align-items:center;gap:8px;">
     <label for="branchFilter" style="font-size:13px;color:var(--text-muted);">Branch:</label>
-    <select id="branchFilter" name="branch" onchange="this.form.submit()" style="padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:13px;">
+    <select id="branchFilter" name="branch" onchange="this.form.submit()" style="padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg-card);color:var(--text);font-size:13px;">
       <option value="">All branches</option>
       {% for b in branches %}
       <option value="{{ b }}"{% if self.is_selected_branch(b) %} selected{% endif %}>{{ b }}</option>
@@ -368,8 +368,17 @@ function collapseDir(dirId, scope) {
     }
   }
 }
-// Auto-expand top-level directories on load
-document.addEventListener('DOMContentLoaded', function() {
+// Stamp original DOM order synchronously (tables are already parsed above)
+// and auto-expand top-level directories so early clicks before deferred scripts
+// finish cannot corrupt the recorded tree order.
+(function initFileTrees() {
+  var tables = document.querySelectorAll('.file-tree-table');
+  for (var t = 0; t < tables.length; t++) {
+    var rows = tables[t].querySelectorAll('tbody tr');
+    for (var r = 0; r < rows.length; r++) {
+      rows[r].setAttribute('data-orig-idx', String(r));
+    }
+  }
   var topDirs = document.querySelectorAll('tr.tree-dir[data-depth="0"]');
   for (var i = 0; i < topDirs.length; i++) {
     var dirId = topDirs[i].getAttribute('data-dir');
@@ -377,18 +386,33 @@ document.addEventListener('DOMContentLoaded', function() {
     if (arrow) arrow.classList.add('open');
     expandDir(dirId, topDirs[i].closest('table') || document);
   }
-});
+})();
 
 // File search/filter
 function filterTree(input) {
   var query = input.value.toLowerCase().trim();
   var table = input.closest('.file-breakdown').querySelector('.file-tree-table');
+
+  // If the table is currently flat-sorted by a column, restore tree hierarchy
+  // and clear sort indicators before applying or clearing a filter so directory
+  // rows and file rows never interleave out of order.
+  if (table.querySelector('.sortable-th[data-sort]')) {
+    var allTh = table.querySelectorAll('.sortable-th');
+    for (var j = 0; j < allTh.length; j++) {
+      allTh[j].removeAttribute('data-sort');
+      allTh[j].querySelector('.sort-indicator').textContent = '';
+    }
+    restoreTree(table);
+  }
+
   var rows = table.querySelectorAll('tbody tr');
 
   if (!query) {
-    // Reset: hide all rows and collapse arrow state, then re-expand top-level
+    // Reset: hide nested rows and collapse arrow state, then restore root items
+    // (both top-level directories and root-level files) and re-expand top-level dirs.
     for (var i = 0; i < rows.length; i++) {
-      rows[i].style.display = 'none';
+      var depth = parseInt(rows[i].getAttribute('data-depth'), 10);
+      rows[i].style.display = depth === 0 ? '' : 'none';
       rows[i].classList.remove('filter-match');
       var rowArrow = rows[i].querySelector('.tree-arrow');
       if (rowArrow) rowArrow.classList.remove('open');
@@ -521,12 +545,17 @@ function restoreTree(table) {
   var tbody = table.querySelector('tbody');
   var rows = Array.from(tbody.querySelectorAll('tr'));
 
-  // Re-sort rows by original DOM data-path / data-dir order
-  // Simplest: just restore visibility to tree defaults and re-expand top-level
+  // Restore original tree hierarchy order recorded at initial render
+  rows.sort(function(a, b) {
+    var ia = parseInt(a.getAttribute('data-orig-idx'), 10) || 0;
+    var ib = parseInt(b.getAttribute('data-orig-idx'), 10) || 0;
+    return ia - ib;
+  });
+
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i];
+    var depth = parseInt(row.getAttribute('data-depth'), 10);
     if (row.classList.contains('tree-dir')) {
-      var depth = parseInt(row.getAttribute('data-depth'));
       row.style.display = depth === 0 ? '' : 'none';
       var arrow = row.querySelector('.tree-arrow');
       if (arrow) {
@@ -537,25 +566,15 @@ function restoreTree(table) {
         }
       }
     } else {
-      // File rows: re-apply original indent
-      var depth = parseInt(row.getAttribute('data-depth'));
+      // File rows: re-apply original indent and keep root-level files visible
       var td = row.querySelector('td');
       if (td) td.style.paddingLeft = (depth * 20 + 12) + 'px';
-      row.style.display = 'none';
+      row.style.display = depth === 0 ? '' : 'none';
     }
+    tbody.appendChild(row);
   }
 
-  // Sort rows back into DOM order by path
-  rows.sort(function(a, b) {
-    var pa = (a.getAttribute('data-dir') || a.getAttribute('data-path') || '');
-    var pb = (b.getAttribute('data-dir') || b.getAttribute('data-path') || '');
-    return pa.localeCompare(pb);
-  });
-  for (var i = 0; i < rows.length; i++) {
-    tbody.appendChild(rows[i]);
-  }
-
-  // Re-expand top-level
+  // Re-expand top-level directories
   var topDirs = table.querySelectorAll('tr.tree-dir[data-depth="0"]');
   for (var i = 0; i < topDirs.length; i++) {
     var dirId = topDirs[i].getAttribute('data-dir');
@@ -596,9 +615,15 @@ function restoreTree(table) {
 <script>
 (function() {
   const allTrends = {{ self.all_trends_json()|safe }};
-  const isDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const gridColor = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)';
-  const textColor = isDark ? '#8b8fa3' : '#6c757d';
+  function chartPalette() {
+    var t = document.documentElement.getAttribute('data-theme');
+    var dark = t === 'dark' || (t !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    return {
+      grid: dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)',
+      text: dark ? '#8b8fa3' : '#6c757d',
+    };
+  }
+  const palette = chartPalette();
 
   const colors = [
     { line: '#4361ee', bg: 'rgba(67,97,238,0.1)' },
@@ -632,7 +657,7 @@ function restoreTree(table) {
     });
   });
 
-  new Chart(document.getElementById('trendChart'), {
+  const chart = new Chart(document.getElementById('trendChart'), {
     type: 'line',
     data: { labels: labels, datasets: datasets },
     options: {
@@ -640,21 +665,30 @@ function restoreTree(table) {
       maintainAspectRatio: false,
       interaction: { intersect: false, mode: 'index' },
       plugins: {
-        legend: { labels: { color: textColor, usePointStyle: true, pointStyle: 'circle' } }
+        legend: { labels: { color: palette.text, usePointStyle: true, pointStyle: 'circle' } }
       },
       scales: {
         y: {
           min: 0,
           max: 100,
-          grid: { color: gridColor },
-          ticks: { color: textColor, callback: function(v) { return v + '%'; } }
+          grid: { color: palette.grid },
+          ticks: { color: palette.text, callback: function(v) { return v + '%'; } }
         },
         x: {
           grid: { display: false },
-          ticks: { color: textColor }
+          ticks: { color: palette.text }
         }
       }
     }
+  });
+
+  document.addEventListener('omnivore-theme-change', function() {
+    var next = chartPalette();
+    chart.options.plugins.legend.labels.color = next.text;
+    chart.options.scales.y.grid.color = next.grid;
+    chart.options.scales.y.ticks.color = next.text;
+    chart.options.scales.x.ticks.color = next.text;
+    chart.update('none');
   });
 })();
 </script>

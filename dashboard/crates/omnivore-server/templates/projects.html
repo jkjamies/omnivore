@@ -60,10 +60,10 @@
   </div>
   <div id="project-list">
   {% for item in projects %}
-  <a href="/projects/{{ self.encode_seg(item.project.id) }}" class="card-link project-entry" data-name="{{ item.project.name|lower }}" data-id="{{ item.project.id|lower }}" data-tags="{{ item.project.tags.as_deref().unwrap_or_default()|lower }}">
-    <div class="card project-card">
-      <div class="project-row">
-        <button class="pin-btn" data-project="{{ item.project.id }}" onclick="togglePin(event, this)" aria-label="Pin project"></button>
+  <div class="card project-card project-entry" data-name="{{ item.project.name|lower }}" data-id="{{ item.project.id|lower }}" data-tags="{{ item.project.tags.as_deref().unwrap_or_default()|lower }}">
+    <div class="project-row">
+      <button type="button" class="pin-btn" data-project="{{ item.project.id }}" onclick="togglePin(event, this)" aria-label="Pin project"></button>
+      <a href="/projects/{{ self.encode_seg(item.project.id) }}" class="card-link project-row-link">
         <div class="project-info">
           <div class="project-name">{{ item.project.name }}</div>
           <div class="project-id">{{ item.project.id }}</div>
@@ -80,7 +80,7 @@
           <div style="font-size:13px;color:var(--text-muted);margin-top:2px;">{{ desc }}</div>
           {% endif %}
         </div>
-        {% if !item.sparkline.is_empty() %}
+        {% if item.sparkline.contains(',') %}
         <div class="project-sparkline">
           <svg class="sparkline" viewBox="0 0 240 48" preserveAspectRatio="none" data-values="{{ item.sparkline }}"></svg>
         </div>
@@ -111,9 +111,9 @@
             <span class="badge badge-yellow">No data</span>
           {% endif %}
         </div>
-      </div>
+      </a>
     </div>
-  </a>
+  </div>
   {% endfor %}
   </div>
 
@@ -155,7 +155,7 @@ function getPinned() {
   try { return JSON.parse(localStorage.getItem(PINNED_KEY)) || []; } catch(e) { return []; }
 }
 function savePinned(pins) {
-  localStorage.setItem(PINNED_KEY, JSON.stringify(pins));
+  try { localStorage.setItem(PINNED_KEY, JSON.stringify(pins)); } catch(e) {}
 }
 function togglePin(e, btn) {
   e.preventDefault();

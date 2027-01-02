@@ -17,19 +17,66 @@ use std::time::Duration;
 /// sweeping more often would be busywork.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
-/// Spawn the background maintenance loop.
-pub fn spawn(db: Database) {
+/// Spawn the background maintenance loop without a shutdown hook.
+pub fn spawn(db: Database) -> tokio::task::JoinHandle<()> {
+    spawn_inner(db, None)
+}
+
+/// Spawn the background maintenance loop that exits cleanly once `shutdown`
+/// receives `true` (or its sender is dropped).
+pub fn spawn_with_shutdown(
+    db: Database,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_inner(db, Some(shutdown))
+}
+
+fn spawn_inner(
+    db: Database,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> tokio::task::JoinHandle<()> {
+    async fn wait_shutdown(shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+        match shutdown {
+            Some(rx) => loop {
+                if *rx.borrow() {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            },
+            None => std::future::pending::<()>().await,
+        }
+    }
+
     tokio::spawn(async move {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return;
+        }
+
         // Sweep once shortly after startup so a restart clears whatever
         // accumulated while the process was down, then settle into the
         // interval.
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            _ = wait_shutdown(&mut shutdown) => {
+                return;
+            }
+        }
 
         loop {
+            if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return;
+            }
             sweep(&db).await;
-            tokio::time::sleep(SWEEP_INTERVAL).await;
+            tokio::select! {
+                _ = tokio::time::sleep(SWEEP_INTERVAL) => {}
+                _ = wait_shutdown(&mut shutdown) => {
+                    return;
+                }
+            }
         }
-    });
+    })
 }
 
 pub async fn sweep(db: &Database) {

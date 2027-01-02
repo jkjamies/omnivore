@@ -36,7 +36,9 @@ pub async fn export_report(
     {
         let picked_date = picked.created_at.to_rfc3339();
         for (tname, sname) in &series {
-            if let Ok(Some(snap)) = db
+            if tname == &picked.target && sname == &picked.source {
+                current_snapshots.push(picked.clone());
+            } else if let Ok(Some(snap)) = db
                 .get_snapshot_closest_to_date_by_series(&project_id, tname, sname, &picked_date)
                 .await
             {
@@ -59,8 +61,11 @@ pub async fn export_report(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    // Get baseline snapshots per series
-    let mut baseline_snapshots: Vec<Option<_>> = Vec::new();
+    // Get baseline snapshots aligned 1:1 with `current_snapshots` by `(target, source)`.
+    // Baselines only contribute summary deltas (never per-file breakdowns), so
+    // query `SnapshotSummary` rows without loading multi-MB `files_json` blobs.
+    let mut baseline_snapshots: Vec<Option<omnivore_core::model::coverage::CoverageSnapshot>> =
+        Vec::with_capacity(current_snapshots.len());
     let baseline_id = params.baseline.as_deref().filter(|s| !s.is_empty());
 
     if let Some(baseline_id) = baseline_id
@@ -68,13 +73,43 @@ pub async fn export_report(
         && baseline_snap.project_id == project_id
     {
         let baseline_date = baseline_snap.created_at.to_rfc3339();
-        for (tname, sname) in &series {
-            let snap = db
-                .get_snapshot_closest_to_date_by_series(&project_id, tname, sname, &baseline_date)
+        for cur in &current_snapshots {
+            let summary = if cur.target == baseline_snap.target
+                && cur.source == baseline_snap.source
+            {
+                Some(omnivore_core::model::coverage::CoverageSnapshot {
+                    files_json: None,
+                    ..baseline_snap.clone()
+                })
+            } else {
+                db.get_snapshot_summary_closest_to_date_by_series(
+                    &project_id,
+                    &cur.target,
+                    &cur.source,
+                    &baseline_date,
+                )
                 .await
                 .ok()
-                .flatten();
-            let snap = snap.filter(|s| current_snapshots.iter().all(|c| c.id != s.id));
+                .flatten()
+                .map(|s| omnivore_core::model::coverage::CoverageSnapshot {
+                    id: s.id,
+                    project_id: s.project_id,
+                    commit_sha: s.commit_sha,
+                    branch: s.branch,
+                    target: s.target,
+                    source: s.source,
+                    line_rate: s.line_rate,
+                    branch_rate: s.branch_rate,
+                    lines_covered: s.lines_covered,
+                    lines_total: s.lines_total,
+                    branches_covered: s.branches_covered,
+                    branches_total: s.branches_total,
+                    file_count: s.file_count,
+                    created_at: s.created_at,
+                    files_json: None,
+                })
+            };
+            let snap = summary.filter(|s| s.id != cur.id);
             baseline_snapshots.push(snap);
         }
     }

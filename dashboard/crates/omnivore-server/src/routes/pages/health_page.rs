@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use axum::response::Html;
 use omnivore_core::storage::Database;
 
-use crate::routes::health::start_time;
+use crate::routes::health::{format_bytes, start_time};
 
 #[derive(Template)]
 #[template(path = "health.html")]
@@ -18,20 +18,33 @@ struct HealthPage {
     last_ingest: String,
 }
 
-pub async fn health_page(State(db): State<Database>) -> Result<Html<String>, StatusCode> {
+pub async fn health_page(
+    State(db): State<Database>,
+) -> Result<(StatusCode, Html<String>), StatusCode> {
     let uptime_secs = start_time().map(|t| t.elapsed().as_secs()).unwrap_or(0);
 
-    let stats = db.get_health_stats().await.ok();
-
-    let (project_count, snapshot_count, last_ingest_raw, db_size) = match stats {
-        Some(s) => (
-            s.project_count,
-            s.snapshot_count,
-            s.last_ingest,
-            format_bytes(s.db_size_bytes),
-        ),
-        None => (0, 0, None, "unknown".into()),
-    };
+    let (http_status, status_label, project_count, snapshot_count, last_ingest_raw, db_size) =
+        match db.get_health_stats().await {
+            Ok(s) => (
+                StatusCode::OK,
+                "Healthy",
+                s.project_count,
+                s.snapshot_count,
+                s.last_ingest,
+                format_bytes(s.db_size_bytes),
+            ),
+            Err(e) => {
+                tracing::error!(error = %e, "Health page database query failed");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Degraded",
+                    0,
+                    0,
+                    None,
+                    "unknown".into(),
+                )
+            }
+        };
 
     let last_ingest = last_ingest_raw
         .map(|s| {
@@ -42,7 +55,7 @@ pub async fn health_page(State(db): State<Database>) -> Result<Html<String>, Sta
         .unwrap_or_else(|| "Never".into());
 
     let page = HealthPage {
-        status: "Healthy".into(),
+        status: status_label.into(),
         version: env!("CARGO_PKG_VERSION").into(),
         uptime: format_uptime(uptime_secs),
         db_size,
@@ -54,7 +67,7 @@ pub async fn health_page(State(db): State<Database>) -> Result<Html<String>, Sta
     let html = page
         .render()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Html(html))
+    Ok((http_status, Html(html)))
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -67,15 +80,5 @@ fn format_uptime(secs: u64) -> String {
         format!("{}h {}m", hours, mins)
     } else {
         format!("{}m", mins)
-    }
-}
-
-fn format_bytes(bytes: i64) -> String {
-    if bytes < 1024 {
-        format!("{} B", bytes)
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }

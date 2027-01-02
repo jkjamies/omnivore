@@ -5,6 +5,7 @@
 //! scheme per RFC 9110). Whenever a key is presented it is always validated,
 //! even in open mode, so revoked/malformed tokens are never silently ignored.
 
+use crate::routes::auth::AuthPolicy;
 use axum::http::{HeaderMap, StatusCode};
 use omnivore_core::model::api_key::ApiKey;
 use omnivore_core::storage::Database;
@@ -23,30 +24,47 @@ pub fn api_key_required() -> bool {
     )
 }
 
-/// Extract an API key from `X-API-Key` or `Authorization: Bearer <key>`.
-pub fn extract_api_key(headers: &HeaderMap) -> Option<&str> {
+/// Extract an API key from `X-API-Key` or `Authorization: Bearer <key>`,
+/// returning `Err(401)` if an `Authorization` header is present but malformed
+/// (e.g. wrong scheme, extra tokens, or empty token) instead of silently
+/// treating it as unauthenticated in open mode.
+pub fn extract_api_key_strict(headers: &HeaderMap) -> Result<Option<&str>, ApiAuthError> {
     if let Some(raw) = headers
         .get("X-API-Key")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(raw);
+        return Ok(Some(raw));
     }
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            let mut parts = v.split_whitespace();
-            let scheme = parts.next()?;
-            let token = parts.next()?;
-            if scheme.eq_ignore_ascii_case("bearer") && parts.next().is_none() {
-                Some(token)
-            } else {
-                None
-            }
-        })
-        .filter(|s| !s.is_empty())
+    if let Some(val) = headers.get(axum::http::header::AUTHORIZATION) {
+        let s = val.to_str().map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Malformed Authorization header".to_string(),
+            )
+        })?;
+        let mut parts = s.split_whitespace();
+        let scheme = parts.next();
+        let token = parts.next();
+        let extra = parts.next();
+        if let (Some(scheme), Some(token), None) = (scheme, token, extra)
+            && scheme.eq_ignore_ascii_case("bearer")
+            && !token.is_empty()
+        {
+            return Ok(Some(token));
+        }
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Malformed Authorization header (expected 'Bearer <key>')".to_string(),
+        ));
+    }
+    Ok(None)
+}
+
+/// Extract an API key from `X-API-Key` or `Authorization: Bearer <key>`.
+pub fn extract_api_key(headers: &HeaderMap) -> Option<&str> {
+    extract_api_key_strict(headers).ok().flatten()
 }
 
 async fn validate_presented_key(db: &Database, raw_key: &str) -> Result<ApiKey, ApiAuthError> {
@@ -71,11 +89,20 @@ pub async fn authenticate_write(
     db: &Database,
     headers: &HeaderMap,
 ) -> Result<Option<ApiKey>, ApiAuthError> {
-    if let Some(raw_key) = extract_api_key(headers) {
+    let policy = AuthPolicy::from_env();
+    authenticate_write_with_policy(db, &policy, headers).await
+}
+
+pub async fn authenticate_write_with_policy(
+    db: &Database,
+    policy: &AuthPolicy,
+    headers: &HeaderMap,
+) -> Result<Option<ApiKey>, ApiAuthError> {
+    if let Some(raw_key) = extract_api_key_strict(headers)? {
         return validate_presented_key(db, raw_key).await.map(Some);
     }
 
-    let required = api_key_required()
+    let required = policy.require_api_key
         || db.any_api_keys_exist().await.map_err(|e| {
             tracing::error!(error = %e, "API key lookup failed");
             (
@@ -100,20 +127,31 @@ pub async fn authenticate_write(
 
 /// Authenticate `/api/v1/webhooks` machine API requests.
 ///
-/// Stricter than ingest open-mode: if GitHub OAuth is enabled, unauthenticated
-/// access is NEVER allowed (even if no API keys exist yet), preventing an
-/// unauthenticated caller from registering or reading webhooks on an OAuth-secured
-/// dashboard.
+/// Stricter than ingest open-mode: if GitHub OAuth is enabled OR
+/// `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` is set, unauthenticated access is
+/// NEVER allowed (even if no API keys exist yet or OAuth is misconfigured),
+/// preventing an unauthenticated caller from reading, registering, or deleting
+/// webhooks on a locked-down dashboard.
 pub async fn authenticate_webhook_api(
     db: &Database,
     headers: &HeaderMap,
 ) -> Result<Option<ApiKey>, ApiAuthError> {
-    if let Some(raw_key) = extract_api_key(headers) {
+    let policy = AuthPolicy::from_env();
+    authenticate_webhook_api_with_policy(db, &policy, headers).await
+}
+
+pub async fn authenticate_webhook_api_with_policy(
+    db: &Database,
+    policy: &AuthPolicy,
+    headers: &HeaderMap,
+) -> Result<Option<ApiKey>, ApiAuthError> {
+    if let Some(raw_key) = extract_api_key_strict(headers)? {
         return validate_presented_key(db, raw_key).await.map(Some);
     }
 
-    let required = api_key_required()
-        || crate::routes::auth::oauth_enabled()
+    let required = policy.require_api_key
+        || policy.oauth_enabled()
+        || policy.require_login_to_view
         || db.any_api_keys_exist().await.map_err(|e| {
             tracing::error!(error = %e, "API key lookup failed");
             (
@@ -141,12 +179,21 @@ pub async fn authenticate_mcp(
     db: &Database,
     headers: &HeaderMap,
 ) -> Result<Option<ApiKey>, ApiAuthError> {
-    if let Some(raw_key) = extract_api_key(headers) {
+    let policy = AuthPolicy::from_env();
+    authenticate_mcp_with_policy(db, &policy, headers).await
+}
+
+pub async fn authenticate_mcp_with_policy(
+    db: &Database,
+    policy: &AuthPolicy,
+    headers: &HeaderMap,
+) -> Result<Option<ApiKey>, ApiAuthError> {
+    if let Some(raw_key) = extract_api_key_strict(headers)? {
         return validate_presented_key(db, raw_key).await.map(Some);
     }
 
-    let required = api_key_required()
-        || crate::routes::auth::require_login_to_view()
+    let required = policy.require_api_key
+        || policy.require_login_to_view
         || db.any_api_keys_exist().await.map_err(|e| {
             tracing::error!(error = %e, "API key lookup failed");
             (

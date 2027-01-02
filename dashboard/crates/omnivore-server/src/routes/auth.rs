@@ -1,8 +1,8 @@
 use axum::extract::{Path, Query, Request, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Redirect, Response};
-use axum_extra::extract::cookie::{Cookie, CookieJar};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use omnivore_core::model::session::AuthUser;
 use omnivore_core::storage::Database;
 use serde::{Deserialize, Serialize};
@@ -66,8 +66,35 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+fn state_removal_cookie() -> Cookie<'static> {
+    Cookie::build((OAUTH_STATE_COOKIE, ""))
+        .path("/")
+        .http_only(true)
+        .secure(cookie_secure())
+        .same_site(SameSite::Lax)
+        .build()
+}
+
+/// Decide whether an unauthenticated request should receive a browser redirect
+/// to `/auth/login` or a machine-readable `401 Unauthorized`.
+fn should_redirect_to_login(request: &Request) -> bool {
+    if request.method() != Method::GET {
+        return false;
+    }
+    // HTMX partial requests expect an HTTP status code rather than an HTML login
+    // page swapped into a fragment container.
+    if request.headers().contains_key("hx-request") {
+        return false;
+    }
+    request
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"))
+}
+
 /// OAuth configuration, loaded from environment.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct OAuthConfig {
     pub client_id: String,
     pub client_secret: String,
@@ -88,6 +115,47 @@ impl OAuthConfig {
     }
 }
 
+/// Runtime authentication and authorization policy.
+///
+/// Built from environment variables in production via [`Self::from_env`], and
+/// constructible directly in tests so auth modes can be verified concurrently
+/// without mutating process-wide environment variables.
+#[derive(Clone, Debug, Default)]
+pub struct AuthPolicy {
+    pub oauth: Option<OAuthConfig>,
+    pub require_login_to_view: bool,
+    pub require_api_key: bool,
+    pub admin_users: Vec<String>,
+    pub github_org: Option<String>,
+}
+
+impl AuthPolicy {
+    pub fn from_env() -> Self {
+        let admin_users = std::env::var("OMNIVORE_ADMIN_USERS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let github_org = std::env::var("OMNIVORE_GITHUB_ORG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            oauth: OAuthConfig::from_env(),
+            require_login_to_view: require_login_to_view(),
+            require_api_key: crate::routes::api_auth::api_key_required(),
+            admin_users,
+            github_org,
+        }
+    }
+
+    pub fn oauth_enabled(&self) -> bool {
+        self.oauth.is_some()
+    }
+}
+
 /// Redirect to GitHub OAuth authorization page.
 ///
 /// Mints a single-use `state` token, stashes it in a short-lived cookie, and
@@ -102,13 +170,17 @@ pub async fn login(State(config): State<OAuthConfig>, jar: CookieJar) -> (Cookie
         uuid::Uuid::new_v4().simple()
     );
 
-    // A session cookie: it lives only until the callback consumes it, and the
-    // callback removes it either way.
+    // Short-lived (10 minute) cookie; consumed and removed by /auth/callback.
     let state_cookie = Cookie::build((OAUTH_STATE_COOKIE, state.clone()))
         .path("/")
         .http_only(true)
         .secure(cookie_secure())
-        .same_site(axum_extra::extract::cookie::SameSite::Lax)
+        .same_site(SameSite::Lax)
+        .max_age(
+            std::time::Duration::from_secs(10 * 60)
+                .try_into()
+                .expect("10 minutes fits in cookie::time::Duration"),
+        )
         .build();
 
     // client_id and the scope list are operator-configured, so encode them
@@ -150,29 +222,39 @@ pub async fn callback(
     State((db, config)): State<(Database, OAuthConfig)>,
     jar: CookieJar,
     Query(params): Query<CallbackParams>,
-) -> Result<(CookieJar, Redirect), (StatusCode, String)> {
+) -> Response {
     // Verify the CSRF state before spending the code. Both halves must be
     // present and equal; a missing cookie is as much a failure as a mismatch.
-    let expected_state = jar
+    let Some(expected_state) = jar
         .get(OAUTH_STATE_COOKIE)
         .map(|c| c.value().to_string())
-        .ok_or((
+        .filter(|s| !s.is_empty())
+    else {
+        return (
             StatusCode::BAD_REQUEST,
-            "Missing OAuth state cookie — restart login from /auth/login".to_string(),
-        ))?;
+            "Missing OAuth state cookie — restart login from /auth/login",
+        )
+            .into_response();
+    };
+
+    // Single-use cookie: always clear it on callback (including on mismatch).
+    let jar = jar.remove(state_removal_cookie());
+
     let provided_state = params.state.as_deref().unwrap_or_default();
     if !constant_time_eq(&expected_state, provided_state) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "OAuth state mismatch — possible login CSRF; restart login".to_string(),
-        ));
+        return (
+            jar,
+            (
+                StatusCode::BAD_REQUEST,
+                "OAuth state mismatch — possible login CSRF; restart login",
+            ),
+        )
+            .into_response();
     }
-    // Single use, whatever happens next.
-    let jar = jar.remove(Cookie::build((OAUTH_STATE_COOKIE, "")).path("/").build());
 
     // Exchange code for access token
     let client = omnivore_core::http_client();
-    let token_resp = client
+    let token_resp = match client
         .post("https://github.com/login/oauth/access_token")
         .header("Accept", "application/json")
         .json(&serde_json::json!({
@@ -182,32 +264,53 @@ pub async fn callback(
         }))
         .send()
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("GitHub token exchange failed: {e}"),
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "GitHub OAuth token exchange request failed");
+            return (
+                jar,
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "GitHub authentication failed — please try again",
+                ),
             )
-        })?;
+                .into_response();
+        }
+    };
 
     if !token_resp.status().is_success() {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "GitHub token exchange returned HTTP {}",
-                token_resp.status().as_u16()
+        tracing::warn!(
+            status = token_resp.status().as_u16(),
+            "GitHub OAuth token exchange returned non-success status"
+        );
+        return (
+            jar,
+            (
+                StatusCode::BAD_GATEWAY,
+                "GitHub authentication failed — please try again",
             ),
-        ));
+        )
+            .into_response();
     }
 
-    let token_data: TokenResponse = token_resp.json().await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("Invalid token response: {e}"),
-        )
-    })?;
+    let token_data: TokenResponse = match token_resp.json().await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "Invalid GitHub OAuth token response payload");
+            return (
+                jar,
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "GitHub authentication failed — please try again",
+                ),
+            )
+                .into_response();
+        }
+    };
 
     // Fetch user profile
-    let user_resp = client
+    let user_resp = match client
         .get("https://api.github.com/user")
         .header(
             "Authorization",
@@ -216,54 +319,87 @@ pub async fn callback(
         .header("User-Agent", "omnivore-dashboard")
         .send()
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("GitHub user fetch failed: {e}"),
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "GitHub user profile request failed");
+            return (
+                jar,
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "GitHub profile lookup failed — please try again",
+                ),
             )
-        })?;
+                .into_response();
+        }
+    };
 
     if !user_resp.status().is_success() {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "GitHub user fetch returned HTTP {}",
-                user_resp.status().as_u16()
+        tracing::warn!(
+            status = user_resp.status().as_u16(),
+            "GitHub user profile returned non-success status"
+        );
+        return (
+            jar,
+            (
+                StatusCode::BAD_GATEWAY,
+                "GitHub profile lookup failed — please try again",
             ),
-        ));
+        )
+            .into_response();
     }
 
-    let github_user: GitHubUser = user_resp.json().await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("Invalid user response: {e}"),
-        )
-    })?;
+    let github_user: GitHubUser = match user_resp.json().await {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!(error = %e, "Invalid GitHub user profile payload");
+            return (
+                jar,
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "GitHub profile lookup failed — please try again",
+                ),
+            )
+                .into_response();
+        }
+    };
 
     // Create session
-    let session = db
+    let session = match db
         .create_session(
             &github_user.login,
             &token_data.access_token,
             github_user.avatar_url.as_deref(),
         )
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Session creation failed: {e}"),
+    {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(error = %e, "Failed to persist OAuth session");
+            return (
+                jar,
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to create session",
+                ),
             )
-        })?;
+                .into_response();
+        }
+    };
 
     // Prune old sessions occasionally
     let _ = db.prune_expired_sessions().await;
+
+    // Clear any pre-login CSRF cookie so the new authenticated session gets a
+    // freshly minted token on next page load.
+    let jar = crate::routes::csrf::clear(jar);
 
     // Set session cookie with Max-Age matching the 7-day DB session TTL
     let cookie = Cookie::build((SESSION_COOKIE, session.id))
         .path("/")
         .http_only(true)
         .secure(cookie_secure())
-        .same_site(axum_extra::extract::cookie::SameSite::Lax)
+        .same_site(SameSite::Lax)
         .max_age(
             std::time::Duration::from_secs(7 * 86_400)
                 .try_into()
@@ -271,7 +407,7 @@ pub async fn callback(
         )
         .build();
 
-    Ok((jar.add(cookie), Redirect::to("/")))
+    (jar.add(cookie), Redirect::to("/")).into_response()
 }
 
 #[derive(Deserialize)]
@@ -283,10 +419,14 @@ pub struct LogoutForm {
 /// Destroy session and clear cookie.
 pub async fn logout(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     jar: CookieJar,
     axum::Form(form): axum::Form<LogoutForm>,
 ) -> Result<(CookieJar, Redirect), (StatusCode, String)> {
-    crate::routes::csrf::verify(&jar, form.csrf_token.as_deref())?;
+    let enforced = policy
+        .map(|axum::Extension(p)| p.oauth_enabled())
+        .unwrap_or_else(oauth_enabled);
+    crate::routes::csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), enforced)?;
 
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
         let _ = db.delete_session(cookie.value()).await;
@@ -296,9 +436,11 @@ pub async fn logout(
         .path("/")
         .http_only(true)
         .secure(cookie_secure())
+        .same_site(SameSite::Lax)
         .build();
 
-    Ok((jar.remove(removal), Redirect::to("/")))
+    let jar = crate::routes::csrf::clear(jar.remove(removal));
+    Ok((jar, Redirect::to("/")))
 }
 
 #[derive(Serialize)]
@@ -322,9 +464,12 @@ pub fn oauth_enabled() -> bool {
 /// Get auth status: whether OAuth is configured and current user info.
 pub async fn me(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     jar: CookieJar,
 ) -> (CookieJar, Json<AuthStatusResponse>) {
-    let oauth_enabled = OAuthConfig::from_env().is_some();
+    let oauth_enabled = policy
+        .map(|axum::Extension(p)| p.oauth_enabled())
+        .unwrap_or_else(oauth_enabled);
     let user = extract_user(&db, &jar).await;
     let (jar, csrf_token) = if oauth_enabled && user.is_some() {
         let (jar, tok) = crate::routes::csrf::issue(jar);
@@ -359,7 +504,17 @@ pub async fn extract_user(db: &Database, jar: &CookieJar) -> Option<AuthUser> {
 /// Check whether `user` is permitted to read `repo` (either a dashboard admin
 /// or holding at least read permission on that GitHub repository).
 pub async fn can_read_repo(db: &Database, user: &AuthUser, repo: &str) -> bool {
-    if is_dashboard_admin(db, user).await {
+    let policy = AuthPolicy::from_env();
+    can_read_repo_with_policy(db, &policy, user, repo).await
+}
+
+pub async fn can_read_repo_with_policy(
+    db: &Database,
+    policy: &AuthPolicy,
+    user: &AuthUser,
+    repo: &str,
+) -> bool {
+    if is_dashboard_admin_with_policy(db, policy, user).await {
         return true;
     }
     let perm = check_repo_permission(db, user, repo).await;
@@ -368,21 +523,28 @@ pub async fn can_read_repo(db: &Database, user: &AuthUser, repo: &str) -> bool {
 
 /// Check the user's permission on a GitHub repo.
 /// Returns the permission string: "admin", "maintain", "write", "read", or "none".
+///
+/// Only definitive responses from GitHub (200/403/404) are cached; transient
+/// network or 5xx errors return `"none"` without poisoning the 5-minute cache.
 pub async fn check_repo_permission(db: &Database, user: &AuthUser, repo: &str) -> String {
-    // Check cache first
     if let Ok(Some(cached)) = db.get_cached_permission(&user.username, repo).await {
         return cached;
     }
 
-    // Fetch from GitHub
-    let permission = fetch_repo_permission(&user.github_token, &user.username, repo)
-        .await
-        .unwrap_or_else(|| "none".to_string());
-
-    // Cache the result
-    let _ = db.cache_permission(&user.username, repo, &permission).await;
-
-    permission
+    match fetch_repo_permission(&user.github_token, &user.username, repo).await {
+        Ok(permission) => {
+            let _ = db.cache_permission(&user.username, repo, &permission).await;
+            permission
+        }
+        Err(()) => {
+            tracing::warn!(
+                username = %user.username,
+                repo = %repo,
+                "Transient error fetching GitHub repo permission; denying without caching"
+            );
+            "none".to_string()
+        }
+    }
 }
 
 fn is_valid_github_ident(s: &str) -> bool {
@@ -394,9 +556,11 @@ fn is_valid_github_ident(s: &str) -> bool {
         && s != ".."
 }
 
-async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Option<String> {
+/// Returns `Ok(permission)` for definitive GitHub outcomes (200, 403, 404, or
+/// invalid identifier), and `Err(())` for transient transport/5xx/429 errors.
+async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Result<String, ()> {
     if !omnivore_core::validation::is_valid_repo_slug(repo) || !is_valid_github_ident(username) {
-        return Some("none".to_string());
+        return Ok("none".to_string());
     }
     let client = omnivore_core::http_client();
     let url = format!(
@@ -410,19 +574,23 @@ async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Optio
         .header("User-Agent", "omnivore-dashboard")
         .send()
         .await
-        .ok()?;
+        .map_err(|_| ())?;
 
-    if !resp.status().is_success() {
-        return Some("none".to_string());
+    let status = resp.status();
+    if status.is_success() {
+        #[derive(Deserialize)]
+        struct PermResp {
+            permission: String,
+        }
+        let data: PermResp = resp.json().await.map_err(|_| ())?;
+        return Ok(data.permission);
     }
 
-    #[derive(Deserialize)]
-    struct PermResp {
-        permission: String,
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::NOT_FOUND {
+        return Ok("none".to_string());
     }
 
-    let data: PermResp = resp.json().await.ok()?;
-    Some(data.permission)
+    Err(())
 }
 
 /// Check if the user is a *dashboard* admin — able to change global settings
@@ -439,26 +607,41 @@ async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Optio
 ///    that rule let an outsider promote themselves to dashboard admin by
 ///    uploading a report and linking their own repository.
 pub async fn is_dashboard_admin(db: &Database, user: &AuthUser) -> bool {
-    if let Ok(list) = std::env::var("OMNIVORE_ADMIN_USERS")
-        && !list.trim().is_empty()
-    {
-        return list
-            .split(',')
-            .map(str::trim)
-            .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(&user.username));
+    let policy = AuthPolicy::from_env();
+    is_dashboard_admin_with_policy(db, &policy, user).await
+}
+
+pub async fn is_dashboard_admin_with_policy(
+    db: &Database,
+    policy: &AuthPolicy,
+    user: &AuthUser,
+) -> bool {
+    if !policy.admin_users.is_empty() {
+        return policy
+            .admin_users
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&user.username));
     }
 
-    if let Ok(org) = std::env::var("OMNIVORE_GITHUB_ORG") {
-        let org = org.trim();
-        if !org.is_empty() {
-            let cache_key = format!("org:{org}");
-            if let Ok(Some(cached)) = db.get_cached_permission(&user.username, &cache_key).await {
-                return cached == "admin";
+    if let Some(ref org) = policy.github_org {
+        let cache_key = format!("org:{org}");
+        if let Ok(Some(cached)) = db.get_cached_permission(&user.username, &cache_key).await {
+            return cached == "admin";
+        }
+        match check_org_owner(&user.github_token, &user.username, org).await {
+            Some(is_owner) => {
+                let role = if is_owner { "admin" } else { "member" };
+                let _ = db.cache_permission(&user.username, &cache_key, role).await;
+                return is_owner;
             }
-            let is_owner = check_org_owner(&user.github_token, &user.username, org).await;
-            let role = if is_owner { "admin" } else { "member" };
-            let _ = db.cache_permission(&user.username, &cache_key, role).await;
-            return is_owner;
+            None => {
+                tracing::warn!(
+                    username = %user.username,
+                    org = %org,
+                    "Transient error checking GitHub org membership; denying without caching"
+                );
+                return false;
+            }
         }
     }
 
@@ -470,7 +653,9 @@ pub async fn is_dashboard_admin(db: &Database, user: &AuthUser) -> bool {
 }
 
 // -- Auth middleware --
-// When OAuth is not configured, all requests pass through (open access).
+// When OAuth is not configured, all requests pass through (open access), EXCEPT
+// when OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true which fails closed with 503 rather
+// than silently exposing a dashboard the operator intended to lock down.
 // When OAuth IS configured, these enforce login and permission checks.
 
 /// Middleware: require login to *view* anything, when the operator asks for it.
@@ -484,27 +669,29 @@ pub async fn is_dashboard_admin(db: &Database, user: &AuthUser) -> bool {
 /// Health and auth endpoints stay open regardless: they are how a load balancer
 /// checks liveness and how a user gets logged in.
 pub async fn require_login_to_view_middleware(
-    State(db): State<Database>,
+    State((db, policy)): State<(Database, AuthPolicy)>,
     jar: CookieJar,
     request: Request,
     next: Next,
 ) -> Response {
-    if !require_login_to_view() || OAuthConfig::from_env().is_none() {
+    if !policy.require_login_to_view {
         return next.run(request).await;
+    }
+    if !policy.oauth_enabled() {
+        tracing::error!(
+            "Refusing read request: OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true but GitHub OAuth is not configured"
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Login is required to view this dashboard, but GitHub OAuth is not configured",
+        )
+            .into_response();
     }
     if extract_user(&db, &jar).await.is_some() {
         return next.run(request).await;
     }
 
-    // An API client gets a status code it can act on; a browser gets sent to
-    // the login page.
-    let wants_html = request
-        .headers()
-        .get(axum::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|accept| accept.contains("text/html"));
-
-    if wants_html {
+    if should_redirect_to_login(&request) {
         Redirect::to("/auth/login").into_response()
     } else {
         StatusCode::UNAUTHORIZED.into_response()
@@ -523,40 +710,31 @@ pub fn require_login_to_view() -> bool {
     )
 }
 
-/// Middleware: require login when OAuth is enabled. Redirects to /auth/login if not authenticated.
-pub async fn require_login_middleware(
-    State(db): State<Database>,
-    jar: CookieJar,
-    request: Request,
-    next: Next,
-) -> Response {
-    if OAuthConfig::from_env().is_none() {
-        return next.run(request).await;
-    }
-    if extract_user(&db, &jar).await.is_some() {
-        return next.run(request).await;
-    }
-    Redirect::to("/auth/login").into_response()
-}
-
 /// Middleware: require write access to the project named in the path.
 ///
-/// Applied to every mutating project route. `require_login_middleware` alone
-/// was not enough there: it let *any* logged-in GitHub user delete another
-/// team's project, retarget its repository, or mint an API key scoped to it.
-/// Write access means dashboard admin, or admin/maintain/write on the repo the
-/// project is linked to.
+/// Applied to every mutating project route. Write access means dashboard admin,
+/// or admin/maintain/write on the repo the project is linked to.
 ///
 /// A project with no linked repository has nothing to check permissions
 /// against, so it is admin-only.
 pub async fn require_project_write_middleware(
-    State(db): State<Database>,
+    State((db, policy)): State<(Database, AuthPolicy)>,
     Path(params): Path<std::collections::HashMap<String, String>>,
     jar: CookieJar,
     request: Request,
     next: Next,
 ) -> Response {
-    if OAuthConfig::from_env().is_none() {
+    if !policy.oauth_enabled() {
+        if policy.require_login_to_view {
+            tracing::error!(
+                "Refusing project settings request: OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true but GitHub OAuth is not configured"
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Login is required to access this dashboard, but GitHub OAuth is not configured",
+            )
+                .into_response();
+        }
         return next.run(request).await;
     }
 
@@ -569,26 +747,51 @@ pub async fn require_project_write_middleware(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    match require_project_write(&db, &jar, project_id).await {
-        Ok(_) => next.run(request).await,
-        Err(err) => err.into_response(),
+    let Some(user) = extract_user(&db, &jar).await else {
+        return if should_redirect_to_login(&request) {
+            Redirect::to("/auth/login").into_response()
+        } else {
+            StatusCode::UNAUTHORIZED.into_response()
+        };
+    };
+
+    if has_project_write(&db, &policy, &user, project_id).await {
+        next.run(request).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
     }
 }
 
 /// Middleware: require dashboard admin when OAuth is enabled.
 pub async fn require_admin_middleware(
-    State(db): State<Database>,
+    State((db, policy)): State<(Database, AuthPolicy)>,
     jar: CookieJar,
     request: Request,
     next: Next,
 ) -> Response {
-    if OAuthConfig::from_env().is_none() {
+    if !policy.oauth_enabled() {
+        if policy.require_login_to_view {
+            tracing::error!(
+                "Refusing admin request: OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true but GitHub OAuth is not configured"
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Login is required to access this dashboard, but GitHub OAuth is not configured",
+            )
+                .into_response();
+        }
         return next.run(request).await;
     }
     match extract_user(&db, &jar).await {
-        None => Redirect::to("/auth/login").into_response(),
+        None => {
+            if should_redirect_to_login(&request) {
+                Redirect::to("/auth/login").into_response()
+            } else {
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+        }
         Some(user) => {
-            if is_dashboard_admin(&db, &user).await {
+            if is_dashboard_admin_with_policy(&db, &policy, &user).await {
                 next.run(request).await
             } else {
                 StatusCode::FORBIDDEN.into_response()
@@ -597,82 +800,59 @@ pub async fn require_admin_middleware(
     }
 }
 
-// -- Auth guard helpers (for use in individual handlers) --
-// When OAuth is not configured, these return Ok(None) to allow open access.
-// When OAuth IS configured, they enforce login and permission checks.
-
-/// Result type for auth guards. Ok(Some(user)) = authenticated, Ok(None) = OAuth not enabled (open),
-/// Err(Redirect) = needs login.
-pub type AuthResult = Result<Option<AuthUser>, Redirect>;
-
-/// Require login when OAuth is enabled. Returns Ok(None) if OAuth is not configured.
-pub async fn require_login(db: &Database, jar: &CookieJar) -> AuthResult {
-    if OAuthConfig::from_env().is_none() {
-        return Ok(None); // OAuth not configured — open access
+async fn has_project_write(
+    db: &Database,
+    policy: &AuthPolicy,
+    user: &AuthUser,
+    project_id: &str,
+) -> bool {
+    if is_dashboard_admin_with_policy(db, policy, user).await {
+        return true;
     }
-    match extract_user(db, jar).await {
-        Some(user) => Ok(Some(user)),
-        None => Err(Redirect::to("/auth/login")),
+
+    if let Ok(Some(project)) = db.get_project(project_id).await
+        && let Some(ref repo) = project.github_repo
+        && !repo.is_empty()
+    {
+        let perm = check_repo_permission(db, user, repo).await;
+        if perm == "admin" || perm == "maintain" || perm == "write" {
+            return true;
+        }
     }
+
+    false
 }
 
-/// Require dashboard admin. Returns Ok(None) if OAuth is not configured.
-/// Returns Err(redirect to login) if not logged in.
-/// Returns Ok(Some(user)) if admin, or StatusCode::FORBIDDEN.
-pub async fn require_admin(
+/// Require admin/maintain/write on a project's linked repo (or dashboard admin).
+/// Returns Ok(None) if OAuth is not configured and login-to-view is not enabled.
+pub async fn require_project_write(
     db: &Database,
     jar: &CookieJar,
+    project_id: &str,
 ) -> Result<Option<AuthUser>, AuthGuardError> {
-    if OAuthConfig::from_env().is_none() {
+    let policy = AuthPolicy::from_env();
+    if !policy.oauth_enabled() {
+        if policy.require_login_to_view {
+            return Err(AuthGuardError::ServiceUnavailable);
+        }
         return Ok(None);
     }
     let user = extract_user(db, jar)
         .await
         .ok_or(AuthGuardError::Redirect(Redirect::to("/auth/login")))?;
-    if is_dashboard_admin(db, &user).await {
+
+    if has_project_write(db, &policy, &user, project_id).await {
         Ok(Some(user))
     } else {
         Err(AuthGuardError::Forbidden)
     }
 }
 
-/// Require admin/maintain on a project's linked repo (or dashboard admin).
-/// Returns Ok(None) if OAuth is not configured.
-pub async fn require_project_write(
-    db: &Database,
-    jar: &CookieJar,
-    project_id: &str,
-) -> Result<Option<AuthUser>, AuthGuardError> {
-    if OAuthConfig::from_env().is_none() {
-        return Ok(None);
-    }
-    let user = extract_user(db, jar)
-        .await
-        .ok_or(AuthGuardError::Redirect(Redirect::to("/auth/login")))?;
-
-    // Dashboard admins can do anything
-    if is_dashboard_admin(db, &user).await {
-        return Ok(Some(user));
-    }
-
-    // Check project's linked repo
-    if let Ok(Some(project)) = db.get_project(project_id).await
-        && let Some(ref repo) = project.github_repo
-        && !repo.is_empty()
-    {
-        let perm = check_repo_permission(db, &user, repo).await;
-        if perm == "admin" || perm == "maintain" || perm == "write" {
-            return Ok(Some(user));
-        }
-    }
-
-    Err(AuthGuardError::Forbidden)
-}
-
-/// Error type for auth guards that need to distinguish redirect vs forbidden.
+/// Error type for auth guards that need to distinguish redirect, forbidden, and misconfiguration.
 pub enum AuthGuardError {
     Redirect(Redirect),
     Forbidden,
+    ServiceUnavailable,
 }
 
 impl axum::response::IntoResponse for AuthGuardError {
@@ -680,13 +860,20 @@ impl axum::response::IntoResponse for AuthGuardError {
         match self {
             AuthGuardError::Redirect(r) => r.into_response(),
             AuthGuardError::Forbidden => StatusCode::FORBIDDEN.into_response(),
+            AuthGuardError::ServiceUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Authentication is required (OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true) but GitHub OAuth is not configured",
+            )
+                .into_response(),
         }
     }
 }
 
-async fn check_org_owner(token: &str, username: &str, org: &str) -> bool {
+/// Returns `Some(true)` if org admin, `Some(false)` for definitive non-admin
+/// (200 non-admin, 403, 404, or invalid ident), and `None` on transient errors.
+async fn check_org_owner(token: &str, username: &str, org: &str) -> Option<bool> {
     if !is_valid_github_ident(org) || !is_valid_github_ident(username) {
-        return false;
+        return Some(false);
     }
     let client = omnivore_core::http_client();
     let url = format!(
@@ -699,20 +886,25 @@ async fn check_org_owner(token: &str, username: &str, org: &str) -> bool {
         .header("Authorization", format!("Bearer {token}"))
         .header("User-Agent", "omnivore-dashboard")
         .send()
-        .await;
+        .await
+        .ok()?;
 
-    let resp = match resp {
-        Ok(r) if r.status().is_success() => r,
-        _ => return false,
-    };
-
-    #[derive(Deserialize)]
-    struct MembershipResp {
-        role: String,
+    let status = resp.status();
+    if status.is_success() {
+        #[derive(Deserialize)]
+        struct MembershipResp {
+            role: String,
+        }
+        return resp
+            .json::<MembershipResp>()
+            .await
+            .ok()
+            .map(|m| m.role == "admin");
     }
 
-    resp.json::<MembershipResp>()
-        .await
-        .map(|m| m.role == "admin")
-        .unwrap_or(false)
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::NOT_FOUND {
+        return Some(false);
+    }
+
+    None
 }
