@@ -55,7 +55,9 @@ pub async fn ingest_coverage(
     headers: axum::http::HeaderMap,
     Query(params): Query<IngestParams>,
     body: axum::body::Body,
-) -> Result<(StatusCode, Json<IngestResponse>), (StatusCode, String)> {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
     // Bound how fast a single client can create projects and snapshots. In open
     // mode this endpoint is unauthenticated, so without a limit it is unbounded
     // row creation from anyone who can reach the port. Check rate limit and
@@ -63,8 +65,27 @@ pub async fn ingest_coverage(
     let peer_ip = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(addr)| addr.ip());
-    crate::routes::rate_limit::check(&crate::routes::rate_limit::client_key(&headers, peer_ip))?;
+    if let Err(err) = crate::routes::rate_limit::check_bucket(
+        crate::routes::rate_limit::RateLimitBucket::Ingest,
+        &crate::routes::rate_limit::client_key(&headers, peer_ip),
+        1,
+    ) {
+        return err.into_response();
+    }
 
+    match ingest_coverage_inner(db, extensions, headers, params, body).await {
+        Ok(ok) => ok.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn ingest_coverage_inner(
+    db: Database,
+    extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
+    params: IngestParams,
+    body: axum::body::Body,
+) -> Result<(StatusCode, Json<IngestResponse>), (StatusCode, String)> {
     let policy = extensions
         .get::<crate::routes::auth::AuthPolicy>()
         .cloned()
@@ -374,9 +395,10 @@ pub async fn ingest_coverage(
 
             match linked_repo {
                 // GitHub owner/repo names are case-insensitive.
-                Some(linked) if linked.eq_ignore_ascii_case(repo) => {
-                    std::env::var("GITHUB_TOKEN").ok()
-                }
+                Some(linked) if linked.eq_ignore_ascii_case(repo) => std::env::var("GITHUB_TOKEN")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
                 _ => {
                     tracing::warn!(
                         %repo,
@@ -700,6 +722,10 @@ pub(crate) async fn resolve_series_or_newest(
 ///
 /// Accepts `?target=` and `?source=` to select a series. With a single series
 /// the parameters are optional; with several, one must be given.
+///
+/// Embedded `sourceContent` is always stripped from `files_json` here: source
+/// code viewing is gated separately behind repo read permissions on
+/// `/api/v1/source/{project_id}/files/{*file_path}`.
 pub async fn get_latest(
     State(db): State<Database>,
     Path(project_id): Path<String>,
@@ -707,11 +733,30 @@ pub async fn get_latest(
 ) -> Result<Json<CoverageSnapshot>, StatusCode> {
     let (target, source) = resolve_series(&db, &project_id, &params).await?;
 
-    db.get_latest_snapshot_by_series(&project_id, &target, &source)
+    let mut snap = db
+        .get_latest_snapshot_by_series(&project_id, &target, &source)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    if let Some(ref raw_json) = snap.files_json
+        && (raw_json.contains("sourceContent") || raw_json.contains("source_content"))
+    {
+        match serde_json::from_str::<Vec<omnivore_core::model::coverage::FileCoverage>>(raw_json) {
+            Ok(mut files) => {
+                for f in &mut files {
+                    f.source_content = None;
+                }
+                snap.files_json = serde_json::to_string(&files).ok();
+            }
+            Err(_) => {
+                // Fail closed rather than returning unparsed JSON that may contain source code.
+                snap.files_json = None;
+            }
+        }
+    }
+
+    Ok(Json(snap))
 }
 
 /// Get coverage trend for a project.

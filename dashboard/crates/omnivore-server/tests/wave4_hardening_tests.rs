@@ -63,6 +63,7 @@ fn oauth_policy(admins: &[&str]) -> AuthPolicy {
         require_api_key: false,
         admin_users: admins.iter().map(|s| s.to_string()).collect(),
         github_org: None,
+        allowed_users: vec![],
     }
 }
 
@@ -551,6 +552,7 @@ async fn settings_validation_body_limits_404s_and_template_accessibility() {
             require_api_key: true,
             admin_users: vec![],
             github_org: None,
+            allowed_users: vec![],
         },
     );
     let locked_settings_html = body_text(

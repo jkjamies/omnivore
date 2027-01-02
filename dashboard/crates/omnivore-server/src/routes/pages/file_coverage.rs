@@ -247,112 +247,135 @@ pub async fn file_source_fragment(
         .map(|axum::Extension(p)| p)
         .unwrap_or_else(auth::AuthPolicy::from_env);
 
-    let project = db
-        .get_project(&project_id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    let (mut file, commit_sha, _, _) =
-        find_file_across_targets(&db, &project_id, &file_path, &series_params).await?;
-
     // Source viewing is gated separately from coverage numbers. This endpoint
     // reaches into GitHub with a *token* — the caller's if they are logged in,
     // otherwise the server's — and caches whatever comes back. Left ungated it
     // is a confused deputy: an anonymous visitor triggers a fetch that spends
     // the server's credentials, private repository source lands in
     // `source_cache`, and every later visitor is served it straight from the
-    // cache. So when OAuth is configured, require a session before either
-    // reading the cache or filling it.
+    // cache. Check the session BEFORE touching the database or deserializing
+    // multi-MB `files_json` blobs so unauthenticated requests neither waste
+    // resources nor probe project/file existence.
     let viewer = if policy.oauth_enabled() {
         match auth::extract_user(&db, &jar).await {
-            Some(user) => Some(user),
+            Some(user) => {
+                if !auth::is_authorized_viewer_with_policy(&db, &policy, &user).await {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                Some(user)
+            }
             None => return Err(StatusCode::UNAUTHORIZED),
         }
     } else {
         None
     };
 
-    if let Some(repo) = &project.github_repo {
-        // When OAuth is enabled, verify the caller actually has read access to
-        // this repository BEFORE serving either embedded `source_content`,
-        // shared `source_cache`, or probing `TREE_CACHE`.
-        if let Some(ref user) = viewer
-            && !auth::can_read_repo_with_policy(&db, &policy, user, repo).await
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
+    let project = db
+        .get_project(&project_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
 
-        if file.source_content.is_none() {
-            // Pin source lookups to the snapshot's commit SHA when available so
-            // coverage line numbers always align with the exact source revision.
-            let pinned_sha = commit_sha
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let commit_ref = pinned_sha.unwrap_or("");
-            // Scope the cache key unambiguously by `source_root` + NUL so
-            // monorepo projects sharing `github_repo` can never collide in
-            // `source_cache` even across boundary splits (`a`+`b/c` vs `a/b`+`c`).
-            let cache_key_path = match project
-                .source_root
-                .as_deref()
-                .map(|s| s.trim().trim_matches('/'))
-                .filter(|s| !s.is_empty())
-            {
-                Some(root) => format!("{root}\0{file_path}"),
-                None => file_path.clone(),
-            };
-            if let Ok(Some(cached)) = db
-                .get_cached_source(repo, &cache_key_path, commit_ref)
-                .await
-            {
-                file.source_content = Some(cached);
-            } else {
-                // Prefer the logged-in user's token so the fetch carries that
-                // user's own repository access. Fall back to the server token only
-                // when OAuth is off — i.e. when the operator has already declared
-                // the whole instance open.
-                let user_token = viewer.as_ref().map(|u| u.github_token.clone());
-                let env_token = if viewer.is_some() {
-                    None
-                } else {
-                    std::env::var("GITHUB_TOKEN").ok()
-                };
-                let effective_token = user_token.as_deref().or(env_token.as_deref());
-
-                if let Some(ref u) = viewer {
-                    tracing::info!(username = %u.username, "Source fetch using logged-in user's token");
-                } else if env_token.is_some() {
-                    tracing::info!("Source fetch using server GITHUB_TOKEN (open instance)");
-                } else {
-                    tracing::info!("Source fetch with no token (public repos only)");
+    // Authorize project-level source access BEFORE deserializing multi-MB
+    // `files_json` blobs across all series so unauthorized users cannot force
+    // repeated heavy JSON parsing or probe file-path existence (404 vs 403).
+    if let Some(ref user) = viewer {
+        match project.github_repo.as_deref() {
+            Some(repo) => {
+                if !auth::can_read_repo_with_policy(&db, &policy, user, repo).await {
+                    return Err(StatusCode::FORBIDDEN);
                 }
+            }
+            None if policy.github_org.is_none() && policy.allowed_users.is_empty() => {
+                // With OAuth enabled and no org/user allowlist boundary, any
+                // GitHub.com account can sign in. Unlinked projects have no
+                // repository permissions to check against, so gate embedded
+                // source to dashboard admins (mirroring `has_project_write`).
+                if !auth::is_dashboard_admin_with_policy(&db, &policy, user).await {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+            }
+            None => {}
+        }
+    }
 
-                // Resolve the coverage path to the actual repo path via Git Trees API,
-                // preferring candidates under project.source_root when configured.
-                let resolved = omnivore_core::github::source::resolve_file_path(
+    let (mut file, commit_sha, _, _) =
+        find_file_across_targets(&db, &project_id, &file_path, &series_params).await?;
+
+    if let Some(repo) = &project.github_repo
+        && file.source_content.is_none()
+    {
+        // Pin source lookups to the snapshot's commit SHA when available so
+        // coverage line numbers always align with the exact source revision.
+        let pinned_sha = commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let commit_ref = pinned_sha.unwrap_or("");
+        // Scope the cache key unambiguously by `source_root` + NUL so
+        // monorepo projects sharing `github_repo` can never collide in
+        // `source_cache` even across boundary splits (`a`+`b/c` vs `a/b`+`c`).
+        let cache_key_path = match project
+            .source_root
+            .as_deref()
+            .map(|s| s.trim().trim_matches('/'))
+            .filter(|s| !s.is_empty())
+        {
+            Some(root) => format!("{root}\0{file_path}"),
+            None => file_path.clone(),
+        };
+        if let Ok(Some(cached)) = db
+            .get_cached_source(repo, &cache_key_path, commit_ref)
+            .await
+        {
+            file.source_content = Some(cached);
+        } else {
+            // Prefer the logged-in user's token so the fetch carries that
+            // user's own repository access. Fall back to the server token only
+            // when OAuth is off — i.e. when the operator has already declared
+            // the whole instance open.
+            let user_token = viewer.as_ref().map(|u| u.github_token.clone());
+            let env_token = if viewer.is_some() {
+                None
+            } else {
+                std::env::var("GITHUB_TOKEN")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let effective_token = user_token.as_deref().or(env_token.as_deref());
+
+            if let Some(ref u) = viewer {
+                tracing::info!(username = %u.username, "Source fetch using logged-in user's token");
+            } else if env_token.is_some() {
+                tracing::info!("Source fetch using server GITHUB_TOKEN (open instance)");
+            } else {
+                tracing::info!("Source fetch with no token (public repos only)");
+            }
+
+            // Resolve the coverage path to the actual repo path via Git Trees API,
+            // preferring candidates under project.source_root when configured.
+            let resolved = omnivore_core::github::source::resolve_file_path(
+                repo,
+                &file_path,
+                project.source_root.as_deref(),
+                effective_token,
+            )
+            .await;
+
+            if let Some(repo_path) = resolved {
+                let content = omnivore_core::github::source::fetch_source(
                     repo,
-                    &file_path,
-                    project.source_root.as_deref(),
+                    &repo_path,
+                    pinned_sha,
                     effective_token,
                 )
                 .await;
-
-                if let Some(repo_path) = resolved {
-                    let content = omnivore_core::github::source::fetch_source(
-                        repo,
-                        &repo_path,
-                        pinned_sha,
-                        effective_token,
-                    )
-                    .await;
-                    if let Some(src) = content {
-                        let _ = db
-                            .cache_source(repo, &cache_key_path, commit_ref, &src)
-                            .await;
-                        file.source_content = Some(src);
-                    }
+                if let Some(src) = content {
+                    let _ = db
+                        .cache_source(repo, &cache_key_path, commit_ref, &src)
+                        .await;
+                    file.source_content = Some(src);
                 }
             }
         }

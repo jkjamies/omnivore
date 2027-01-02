@@ -36,6 +36,7 @@ fn oauth_policy() -> AuthPolicy {
         require_api_key: false,
         admin_users: vec!["alice".into()],
         github_org: None,
+        allowed_users: vec![],
     }
 }
 

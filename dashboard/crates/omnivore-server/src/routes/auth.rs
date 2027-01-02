@@ -1,5 +1,5 @@
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{Extensions, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
@@ -7,8 +7,10 @@ use omnivore_core::model::session::AuthUser;
 use omnivore_core::storage::Database;
 use serde::{Deserialize, Serialize};
 
-const SESSION_COOKIE: &str = "omnivore_session";
+pub(crate) const SESSION_COOKIE: &str = "omnivore_session";
 const OAUTH_STATE_COOKIE: &str = "omnivore_oauth_state";
+const OAUTH_STATE_TTL_SECS: i64 = 10 * 60;
+const GITHUB_AUTH_JSON_MAX_BYTES: usize = 64 * 1024;
 
 /// Scopes requested at login.
 ///
@@ -66,8 +68,65 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+fn oauth_state_cookie_name() -> &'static str {
+    if cookie_secure() {
+        "__Host-omnivore_oauth_state"
+    } else {
+        OAUTH_STATE_COOKIE
+    }
+}
+
+fn sign_oauth_state_mac_with_key(key: &str, payload: &str) -> String {
+    let msg = format!("omnivore-oauth-state-v1:{payload}");
+    let mac = omnivore_core::webhooks::sign_hmac_sha256(key, msg.as_bytes());
+    let hex_digest = mac.strip_prefix("sha256=").unwrap_or(&mac);
+    hex_digest[..32.min(hex_digest.len())].to_string()
+}
+
+/// Mint a signed, timestamped OAuth `state` token (`<64-hex-rand>.<unix-ts>.<32-hex-mac>`).
+///
+/// Signing stops unauthenticated callers from forging matching state pairs to
+/// hammer GitHub's token exchange endpoint on `/auth/callback`, and over HTTPS
+/// the `__Host-` cookie prefix prevents sibling-subdomain cookie tossing.
+pub(crate) fn mint_oauth_state_at(now_ts: i64) -> String {
+    let random = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let payload = format!("{random}.{now_ts}");
+    let key = crate::routes::csrf::signing_key();
+    let sig = sign_oauth_state_mac_with_key(&key, &payload);
+    format!("{payload}.{sig}")
+}
+
+/// Verify an OAuth `state` token's HMAC signature (across active and rotated
+/// previous secret keys) and 10-minute server-side TTL.
+pub(crate) fn verify_oauth_state_at(state: &str, now_ts: i64) -> bool {
+    let mut parts = state.split('.');
+    let (Some(random), Some(ts_str), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if random.len() != 64 || !random.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(ts) = ts_str.parse::<i64>() else {
+        return false;
+    };
+    let age = now_ts.saturating_sub(ts);
+    if !(-60..=OAUTH_STATE_TTL_SECS).contains(&age) {
+        return false;
+    }
+    let payload = format!("{random}.{ts_str}");
+    crate::routes::csrf::verification_keys()
+        .iter()
+        .any(|key| constant_time_eq(&sign_oauth_state_mac_with_key(key, &payload), sig))
+}
+
 fn state_removal_cookie() -> Cookie<'static> {
-    Cookie::build((OAUTH_STATE_COOKIE, ""))
+    Cookie::build((oauth_state_cookie_name(), ""))
         .path("/")
         .http_only(true)
         .secure(cookie_secure())
@@ -103,11 +162,14 @@ pub struct OAuthConfig {
 impl OAuthConfig {
     /// Returns None if OAuth is not configured (dashboard stays open).
     pub fn from_env() -> Option<Self> {
-        let client_id = std::env::var("GITHUB_CLIENT_ID").ok()?;
-        let client_secret = std::env::var("GITHUB_CLIENT_SECRET").ok()?;
-        if client_id.is_empty() || client_secret.is_empty() {
-            return None;
-        }
+        let client_id = std::env::var("GITHUB_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let client_secret = std::env::var("GITHUB_CLIENT_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
         Some(Self {
             client_id,
             client_secret,
@@ -127,17 +189,25 @@ pub struct AuthPolicy {
     pub require_api_key: bool,
     pub admin_users: Vec<String>,
     pub github_org: Option<String>,
+    /// Optional explicit allowlist of GitHub usernames permitted to sign in and
+    /// view the dashboard (`OMNIVORE_ALLOWED_USERS`).
+    pub allowed_users: Vec<String>,
+}
+
+fn parse_csv_env(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 impl AuthPolicy {
     pub fn from_env() -> Self {
-        let admin_users = std::env::var("OMNIVORE_ADMIN_USERS")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
+        let admin_users = parse_csv_env("OMNIVORE_ADMIN_USERS");
+        let allowed_users = parse_csv_env("OMNIVORE_ALLOWED_USERS");
         let github_org = std::env::var("OMNIVORE_GITHUB_ORG")
             .ok()
             .map(|s| s.trim().to_string())
@@ -148,6 +218,7 @@ impl AuthPolicy {
             require_api_key: crate::routes::api_auth::api_key_required(),
             admin_users,
             github_org,
+            allowed_users,
         }
     }
 
@@ -158,26 +229,37 @@ impl AuthPolicy {
 
 /// Redirect to GitHub OAuth authorization page.
 ///
-/// Mints a single-use `state` token, stashes it in a short-lived cookie, and
-/// echoes it to GitHub. `callback` refuses any response whose `state` doesn't
-/// match, which is what stops an attacker from feeding the victim's browser an
-/// authorization code of the attacker's own — a login-CSRF that would leave the
-/// victim silently operating the dashboard as the attacker's GitHub identity.
-pub async fn login(State(config): State<OAuthConfig>, jar: CookieJar) -> (CookieJar, Redirect) {
-    let state = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
+/// Mints a signed, single-use `state` token with a server-enforced 10-minute
+/// TTL, stashes it in an `HttpOnly` cookie, and echoes it to GitHub. `callback`
+/// refuses any response whose `state` is unsigned, expired, or mismatched,
+/// blocking login-CSRF and unauthenticated OAuth token-exchange amplification.
+pub async fn login(
+    State(config): State<OAuthConfig>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    jar: CookieJar,
+) -> Response {
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip());
+    if let Err(err) = crate::routes::rate_limit::check_bucket(
+        crate::routes::rate_limit::RateLimitBucket::Auth,
+        &crate::routes::rate_limit::client_key(&headers, peer_ip),
+        1,
+    ) {
+        return err.into_response();
+    }
+
+    let state = mint_oauth_state_at(chrono::Utc::now().timestamp());
 
     // Short-lived (10 minute) cookie; consumed and removed by /auth/callback.
-    let state_cookie = Cookie::build((OAUTH_STATE_COOKIE, state.clone()))
+    let state_cookie = Cookie::build((oauth_state_cookie_name(), state.clone()))
         .path("/")
         .http_only(true)
         .secure(cookie_secure())
         .same_site(SameSite::Lax)
         .max_age(
-            std::time::Duration::from_secs(10 * 60)
+            std::time::Duration::from_secs(OAUTH_STATE_TTL_SECS as u64)
                 .try_into()
                 .expect("10 minutes fits in cookie::time::Duration"),
         )
@@ -196,7 +278,7 @@ pub async fn login(State(config): State<OAuthConfig>, jar: CookieJar) -> (Cookie
     )
     .expect("static authorize URL parses");
 
-    (jar.add(state_cookie), Redirect::temporary(url.as_str()))
+    (jar.add(state_cookie), Redirect::temporary(url.as_str())).into_response()
 }
 
 #[derive(Deserialize)]
@@ -220,13 +302,26 @@ struct GitHubUser {
 /// Handle the OAuth callback from GitHub.
 pub async fn callback(
     State((db, config)): State<(Database, OAuthConfig)>,
+    extensions: Extensions,
+    headers: HeaderMap,
     jar: CookieJar,
     Query(params): Query<CallbackParams>,
 ) -> Response {
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(addr)| addr.ip());
+    if let Err(err) = crate::routes::rate_limit::check_bucket(
+        crate::routes::rate_limit::RateLimitBucket::Auth,
+        &crate::routes::rate_limit::client_key(&headers, peer_ip),
+        1,
+    ) {
+        return err.into_response();
+    }
+
     // Verify the CSRF state before spending the code. Both halves must be
-    // present and equal; a missing cookie is as much a failure as a mismatch.
+    // present, equal, validly server-signed, and within the 10-minute TTL.
     let Some(expected_state) = jar
-        .get(OAUTH_STATE_COOKIE)
+        .get(oauth_state_cookie_name())
         .map(|c| c.value().to_string())
         .filter(|s| !s.is_empty())
     else {
@@ -241,12 +336,15 @@ pub async fn callback(
     let jar = jar.remove(state_removal_cookie());
 
     let provided_state = params.state.as_deref().unwrap_or_default();
-    if !constant_time_eq(&expected_state, provided_state) {
+    let now_ts = chrono::Utc::now().timestamp();
+    if !constant_time_eq(&expected_state, provided_state)
+        || !verify_oauth_state_at(&expected_state, now_ts)
+    {
         return (
             jar,
             (
                 StatusCode::BAD_REQUEST,
-                "OAuth state mismatch — possible login CSRF; restart login",
+                "Invalid or expired OAuth state — possible login CSRF; restart login",
             ),
         )
             .into_response();
@@ -294,20 +392,21 @@ pub async fn callback(
             .into_response();
     }
 
-    let token_data: TokenResponse = match token_resp.json().await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!(error = %e, "Invalid GitHub OAuth token response payload");
-            return (
-                jar,
-                (
-                    StatusCode::BAD_GATEWAY,
-                    "GitHub authentication failed — please try again",
-                ),
-            )
-                .into_response();
-        }
-    };
+    let token_data: TokenResponse =
+        match omnivore_core::read_json_capped(token_resp, GITHUB_AUTH_JSON_MAX_BYTES).await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "Invalid GitHub OAuth token response payload");
+                return (
+                    jar,
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "GitHub authentication failed — please try again",
+                    ),
+                )
+                    .into_response();
+            }
+        };
 
     // Fetch user profile
     let user_resp = match client
@@ -349,20 +448,47 @@ pub async fn callback(
             .into_response();
     }
 
-    let github_user: GitHubUser = match user_resp.json().await {
-        Ok(u) => u,
-        Err(e) => {
-            tracing::warn!(error = %e, "Invalid GitHub user profile payload");
-            return (
-                jar,
-                (
-                    StatusCode::BAD_GATEWAY,
-                    "GitHub profile lookup failed — please try again",
-                ),
-            )
-                .into_response();
-        }
+    let github_user: GitHubUser =
+        match omnivore_core::read_json_capped(user_resp, GITHUB_AUTH_JSON_MAX_BYTES).await {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(error = %e, "Invalid GitHub user profile payload");
+                return (
+                    jar,
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "GitHub profile lookup failed — please try again",
+                    ),
+                )
+                    .into_response();
+            }
+        };
+
+    // Enforce configured org / allowlist scoping BEFORE minting a 7-day session
+    // so arbitrary GitHub.com accounts cannot sign in to a private dashboard.
+    let policy = extensions
+        .get::<AuthPolicy>()
+        .cloned()
+        .unwrap_or_else(AuthPolicy::from_env);
+    let candidate = AuthUser {
+        username: github_user.login.clone(),
+        github_token: token_data.access_token.clone(),
+        avatar_url: github_user.avatar_url.clone(),
     };
+    if !is_authorized_viewer_with_policy(&db, &policy, &candidate).await {
+        tracing::warn!(
+            username = %github_user.login,
+            "Refusing OAuth login: user is not in OMNIVORE_GITHUB_ORG, OMNIVORE_ALLOWED_USERS, or OMNIVORE_ADMIN_USERS"
+        );
+        return (
+            jar,
+            (
+                StatusCode::FORBIDDEN,
+                "Access denied — your GitHub account is not authorized for this Omnivore instance",
+            ),
+        )
+            .into_response();
+    }
 
     // Create session
     let session = match db
@@ -514,11 +640,17 @@ pub async fn can_read_repo_with_policy(
     user: &AuthUser,
     repo: &str,
 ) -> bool {
+    if !is_authorized_viewer_with_policy(db, policy, user).await {
+        return false;
+    }
     if is_dashboard_admin_with_policy(db, policy, user).await {
         return true;
     }
     let perm = check_repo_permission(db, user, repo).await;
-    perm != "none"
+    matches!(
+        perm.as_str(),
+        "admin" | "maintain" | "write" | "triage" | "read"
+    )
 }
 
 /// Check the user's permission on a GitHub repo.
@@ -582,7 +714,9 @@ async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Resul
         struct PermResp {
             permission: String,
         }
-        let data: PermResp = resp.json().await.map_err(|_| ())?;
+        let data: PermResp = omnivore_core::read_json_capped(resp, GITHUB_AUTH_JSON_MAX_BYTES)
+            .await
+            .map_err(|_| ())?;
         return Ok(data.permission);
     }
 
@@ -593,6 +727,108 @@ async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Resul
     Err(())
 }
 
+/// Active membership level for a GitHub organization.
+///
+/// Pending org invitations (`state != "active"`) map to [`OrgMembership::None`]
+/// so an unaccepted invite never grants admin or viewer privileges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrgMembership {
+    Admin,
+    Member,
+    None,
+}
+
+impl OrgMembership {
+    fn as_cache_str(self) -> &'static str {
+        match self {
+            OrgMembership::Admin => "admin",
+            OrgMembership::Member => "member",
+            OrgMembership::None => "none",
+        }
+    }
+
+    fn from_cache_str(s: &str) -> Self {
+        match s {
+            "admin" => OrgMembership::Admin,
+            "member" => OrgMembership::Member,
+            _ => OrgMembership::None,
+        }
+    }
+}
+
+/// Look up (and 5-minute cache) a user's active membership in `org`.
+///
+/// Returns `None` on transient GitHub errors without poisoning the cache.
+async fn check_org_membership_cached(
+    db: &Database,
+    user: &AuthUser,
+    org: &str,
+) -> Option<OrgMembership> {
+    // Versioned cache key so legacy `org:{org}` rows (which previously stored
+    // `"member"` for non-admin 403/404 outsiders) never grant viewer access
+    // across an in-place upgrade.
+    let cache_key = format!("org-v2:{org}");
+    if let Ok(Some(cached)) = db.get_cached_permission(&user.username, &cache_key).await {
+        return Some(OrgMembership::from_cache_str(&cached));
+    }
+    match fetch_org_membership(&user.github_token, &user.username, org).await {
+        Some(membership) => {
+            let _ = db
+                .cache_permission(&user.username, &cache_key, membership.as_cache_str())
+                .await;
+            Some(membership)
+        }
+        None => {
+            tracing::warn!(
+                username = %user.username,
+                org = %org,
+                "Transient error checking GitHub org membership; denying without caching"
+            );
+            None
+        }
+    }
+}
+
+/// Check whether an authenticated GitHub user is authorized to sign in and
+/// view the dashboard under `policy`.
+///
+/// - When neither `OMNIVORE_GITHUB_ORG` nor `OMNIVORE_ALLOWED_USERS` is
+///   configured, any authenticated GitHub user is permitted (and startup
+///   posture logging warns operators if `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true`).
+/// - When either `OMNIVORE_GITHUB_ORG` or `OMNIVORE_ALLOWED_USERS` is set, the
+///   user must match `OMNIVORE_ADMIN_USERS`, match `OMNIVORE_ALLOWED_USERS`, or
+///   hold an **active** membership (`admin` or `member`) in `OMNIVORE_GITHUB_ORG`.
+pub async fn is_authorized_viewer_with_policy(
+    db: &Database,
+    policy: &AuthPolicy,
+    user: &AuthUser,
+) -> bool {
+    if policy.github_org.is_none() && policy.allowed_users.is_empty() {
+        return true;
+    }
+    if policy
+        .admin_users
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&user.username))
+    {
+        return true;
+    }
+    if policy
+        .allowed_users
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&user.username))
+    {
+        return true;
+    }
+    if let Some(ref org) = policy.github_org {
+        return matches!(
+            check_org_membership_cached(db, user, org).await,
+            Some(OrgMembership::Admin | OrgMembership::Member)
+        );
+    }
+    false
+}
+
 /// Check if the user is a *dashboard* admin — able to change global settings
 /// and mint global API keys.
 ///
@@ -600,7 +836,7 @@ async fn fetch_repo_permission(token: &str, username: &str, repo: &str) -> Resul
 /// 1. `OMNIVORE_ADMIN_USERS` — an explicit comma-separated allowlist of GitHub
 ///    usernames. Unambiguous, and the recommended setting for a self-hosted
 ///    instance.
-/// 2. `OMNIVORE_GITHUB_ORG` — owners of that org are admins (cached 5 min).
+/// 2. `OMNIVORE_GITHUB_ORG` — active owners of that org are admins (cached 5 min).
 /// 3. Otherwise: nobody. There is deliberately no "admin on any linked repo"
 ///    fallback. Projects are auto-created by ingest, and anyone who can reach
 ///    an open ingest endpoint can create one pointing at a repo they own — so
@@ -624,25 +860,10 @@ pub async fn is_dashboard_admin_with_policy(
     }
 
     if let Some(ref org) = policy.github_org {
-        let cache_key = format!("org:{org}");
-        if let Ok(Some(cached)) = db.get_cached_permission(&user.username, &cache_key).await {
-            return cached == "admin";
-        }
-        match check_org_owner(&user.github_token, &user.username, org).await {
-            Some(is_owner) => {
-                let role = if is_owner { "admin" } else { "member" };
-                let _ = db.cache_permission(&user.username, &cache_key, role).await;
-                return is_owner;
-            }
-            None => {
-                tracing::warn!(
-                    username = %user.username,
-                    org = %org,
-                    "Transient error checking GitHub org membership; denying without caching"
-                );
-                return false;
-            }
-        }
+        return matches!(
+            check_org_membership_cached(db, user, org).await,
+            Some(OrgMembership::Admin)
+        );
     }
 
     tracing::warn!(
@@ -687,7 +908,10 @@ pub async fn require_login_to_view_middleware(
         )
             .into_response();
     }
-    if extract_user(&db, &jar).await.is_some() {
+    if let Some(user) = extract_user(&db, &jar).await {
+        if !is_authorized_viewer_with_policy(&db, &policy, &user).await {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         return next.run(request).await;
     }
 
@@ -806,6 +1030,9 @@ async fn has_project_write(
     user: &AuthUser,
     project_id: &str,
 ) -> bool {
+    if !is_authorized_viewer_with_policy(db, policy, user).await {
+        return false;
+    }
     if is_dashboard_admin_with_policy(db, policy, user).await {
         return true;
     }
@@ -869,11 +1096,31 @@ impl axum::response::IntoResponse for AuthGuardError {
     }
 }
 
-/// Returns `Some(true)` if org admin, `Some(false)` for definitive non-admin
-/// (200 non-admin, 403, 404, or invalid ident), and `None` on transient errors.
-async fn check_org_owner(token: &str, username: &str, org: &str) -> Option<bool> {
+#[derive(Deserialize)]
+struct OrgMembershipResp {
+    role: String,
+    #[serde(default)]
+    state: String,
+}
+
+fn classify_org_membership(resp: &OrgMembershipResp) -> OrgMembership {
+    // GitHub returns 200 with `state: "pending"` for unaccepted org invitations;
+    // only active memberships with an explicit `admin` or `member` role grant access.
+    if resp.state != "active" {
+        return OrgMembership::None;
+    }
+    match resp.role.as_str() {
+        "admin" => OrgMembership::Admin,
+        "member" => OrgMembership::Member,
+        _ => OrgMembership::None,
+    }
+}
+
+/// Returns `Some(OrgMembership)` for definitive GitHub outcomes (200, 403, 404,
+/// or invalid ident), and `None` on transient errors so the cache is not poisoned.
+async fn fetch_org_membership(token: &str, username: &str, org: &str) -> Option<OrgMembership> {
     if !is_valid_github_ident(org) || !is_valid_github_ident(username) {
-        return Some(false);
+        return Some(OrgMembership::None);
     }
     let client = omnivore_core::http_client();
     let url = format!(
@@ -891,20 +1138,86 @@ async fn check_org_owner(token: &str, username: &str, org: &str) -> Option<bool>
 
     let status = resp.status();
     if status.is_success() {
-        #[derive(Deserialize)]
-        struct MembershipResp {
-            role: String,
-        }
-        return resp
-            .json::<MembershipResp>()
-            .await
-            .ok()
-            .map(|m| m.role == "admin");
+        return omnivore_core::read_json_capped::<OrgMembershipResp>(
+            resp,
+            GITHUB_AUTH_JSON_MAX_BYTES,
+        )
+        .await
+        .ok()
+        .map(|m| classify_org_membership(&m));
     }
 
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::NOT_FOUND {
-        return Some(false);
+        return Some(OrgMembership::None);
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_state_hmac_and_ttl_reject_forged_and_expired_tokens() {
+        let now = 1_700_000_000;
+        let state = mint_oauth_state_at(now);
+        assert!(verify_oauth_state_at(&state, now));
+        assert!(verify_oauth_state_at(&state, now + OAUTH_STATE_TTL_SECS));
+        assert!(!verify_oauth_state_at(
+            &state,
+            now + OAUTH_STATE_TTL_SECS + 1
+        ));
+        assert!(!verify_oauth_state_at(&state, now - 61));
+        assert!(!verify_oauth_state_at("attacker-unsigned-state", now));
+        let mut tampered = state.clone();
+        tampered.replace_range(0..1, if tampered.starts_with('a') { "b" } else { "a" });
+        assert!(!verify_oauth_state_at(&tampered, now));
+    }
+
+    #[test]
+    fn pending_or_unknown_org_memberships_never_grant_access() {
+        assert_eq!(
+            classify_org_membership(&OrgMembershipResp {
+                role: "admin".into(),
+                state: "pending".into(),
+            }),
+            OrgMembership::None
+        );
+        assert_eq!(
+            classify_org_membership(&OrgMembershipResp {
+                role: "member".into(),
+                state: "pending".into(),
+            }),
+            OrgMembership::None
+        );
+        assert_eq!(
+            classify_org_membership(&OrgMembershipResp {
+                role: "".into(),
+                state: "active".into(),
+            }),
+            OrgMembership::None
+        );
+        assert_eq!(
+            classify_org_membership(&OrgMembershipResp {
+                role: "billing_manager".into(),
+                state: "active".into(),
+            }),
+            OrgMembership::None
+        );
+        assert_eq!(
+            classify_org_membership(&OrgMembershipResp {
+                role: "admin".into(),
+                state: "active".into(),
+            }),
+            OrgMembership::Admin
+        );
+        assert_eq!(
+            classify_org_membership(&OrgMembershipResp {
+                role: "member".into(),
+                state: "active".into(),
+            }),
+            OrgMembership::Member
+        );
+    }
 }

@@ -292,7 +292,11 @@ pub fn build_router_with_policy(db: Database, policy: AuthPolicy) -> Router {
         .merge(view_routes)
         .route(
             "/auth/logout",
-            routing::post(routes::auth::logout).layer(no_store()),
+            routing::post(routes::auth::logout).layer(
+                tower::ServiceBuilder::new()
+                    .layer(no_store())
+                    .layer(axum::extract::DefaultBodyLimit::max(API_CONTROL_BODY_LIMIT)),
+            ),
         )
         .route("/auth/me", routing::get(routes::auth::me).layer(no_store()))
         .route("/api/v1/health", routing::get(routes::health::health))
@@ -301,7 +305,7 @@ pub fn build_router_with_policy(db: Database, policy: AuthPolicy) -> Router {
         // health check pointed at it.
         .route("/health", routing::get(routes::pages::health_page))
         // Body size is enforced inside `mcp_post` via `axum::body::to_bytes`
-        // AFTER Origin validation, auth, and rate-limiting so oversized
+        // AFTER Origin validation, rate-limiting, and auth so oversized
         // payloads return a spec-compliant JSON-RPC 2.0 413 error and
         // unauthenticated callers cannot buffer bodies before auth.
         .route(
@@ -349,7 +353,7 @@ pub fn build_router_with_policy(db: Database, policy: AuthPolicy) -> Router {
         let auth_routes = Router::new()
             .route("/auth/login", routing::get(routes::auth::login))
             .with_state(oauth_config.clone())
-            // `state` is verified against a cookie set by /auth/login
+            // `state` is verified against a signed cookie set by /auth/login
             .route("/auth/callback", routing::get(routes::auth::callback))
             .with_state((db, oauth_config))
             .layer(no_store());
@@ -434,17 +438,24 @@ pub fn build_router_with_policy(db: Database, policy: AuthPolicy) -> Router {
 
 /// Log the instance's effective security posture at startup.
 ///
-/// The dashboard has two independent access controls — OAuth for reading, API
-/// keys for writing — and both default to open. Neither is visible from the UI,
-/// so an operator can easily believe an instance is protected when it is not.
-/// Stating it plainly on every boot is the cheapest way to prevent that.
+/// The dashboard has two access controls — OAuth for reading, API keys for
+/// writing — and both default to open. Neither is visible from the UI, so an
+/// operator can easily believe an instance is protected when it is not. Stating
+/// it plainly on every boot is the cheapest way to prevent that.
 pub async fn log_security_posture(db: &Database) {
     let oauth = routes::auth::oauth_enabled();
+    let require_login = routes::auth::require_login_to_view();
     let key_count = db.any_api_keys_exist().await.unwrap_or(false);
     let require_key = routes::api_auth::api_key_required();
+    let has_csv = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| v.split(',').any(|part| !part.trim().is_empty()))
+    };
+    let has_non_empty = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
 
     if oauth {
-        if routes::auth::require_login_to_view() {
+        if require_login {
             tracing::info!("Read access: login required (OAuth enabled)");
         } else {
             tracing::info!(
@@ -452,7 +463,14 @@ pub async fn log_security_posture(db: &Database) {
                  Set OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true to require a login."
             );
         }
-    } else if routes::auth::require_login_to_view() {
+        if !has_non_empty("OMNIVORE_GITHUB_ORG") && !has_csv("OMNIVORE_ALLOWED_USERS") {
+            tracing::warn!(
+                "GitHub OAuth has no viewer scope (OMNIVORE_GITHUB_ORG / OMNIVORE_ALLOWED_USERS \
+                 unset): any GitHub account can sign in. Set OMNIVORE_GITHUB_ORG or \
+                 OMNIVORE_ALLOWED_USERS to restrict login."
+            );
+        }
+    } else if require_login {
         tracing::error!(
             "MISCONFIGURED: OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true but GitHub OAuth is not \
              configured (GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET missing). All read views \
@@ -465,12 +483,16 @@ pub async fn log_security_posture(db: &Database) {
         );
     }
 
-    match (require_key, key_count) {
-        (true, _) => {
+    match (require_key, oauth || require_login, key_count) {
+        (true, _, _) => {
             tracing::info!("Write access: API key required (OMNIVORE_REQUIRE_API_KEY=true)")
         }
-        (false, true) => tracing::info!("Write access: API key required (keys exist)"),
-        (false, false) => tracing::warn!(
+        (false, _, true) => tracing::info!("Write access: API key required (keys exist)"),
+        (false, true, false) => tracing::info!(
+            "Write access: API key required (OAuth / OMNIVORE_REQUIRE_LOGIN_TO_VIEW enabled; \
+             create a key under /settings to ingest coverage)"
+        ),
+        (false, false, false) => tracing::warn!(
             "Write access: OPEN — no API keys exist, so anyone can upload coverage and create \
              projects. Create a key under /settings, or set OMNIVORE_REQUIRE_API_KEY=true."
         ),
@@ -479,8 +501,7 @@ pub async fn log_security_posture(db: &Database) {
     // With OAuth on, admin access must be granted explicitly. Without either
     // setting nobody can reach global settings or API keys, which otherwise
     // only shows up as a 403 the first time someone tries.
-    let configured = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
-    if oauth && !configured("OMNIVORE_ADMIN_USERS") && !configured("OMNIVORE_GITHUB_ORG") {
+    if oauth && !has_csv("OMNIVORE_ADMIN_USERS") && !has_non_empty("OMNIVORE_GITHUB_ORG") {
         tracing::warn!(
             "GitHub OAuth is enabled but no dashboard admin is configured: set \
              OMNIVORE_ADMIN_USERS (comma-separated GitHub usernames) or \
