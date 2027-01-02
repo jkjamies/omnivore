@@ -21,10 +21,10 @@
   <p class="settings-hint">Default thresholds applied to all projects unless overridden at the project level.</p>
   <div class="settings-form">
     <div class="settings-field">
-      <label>Line coverage</label>
+      <span class="settings-field-label">Line coverage</span>
       <div class="settings-threshold-row">
         <div class="settings-threshold-pair">
-          <span class="threshold-label threshold-warn">Warning</span>
+          <label class="threshold-label threshold-warn" for="default_line_warn_threshold">Warning</label>
           <div class="settings-input-group">
             <input type="number" id="default_line_warn_threshold" name="default_line_warn_threshold"
                    value="{{ self.line_warn_pct() }}" min="0" max="100" step="1">
@@ -32,7 +32,7 @@
           </div>
         </div>
         <div class="settings-threshold-pair">
-          <span class="threshold-label threshold-good">Good</span>
+          <label class="threshold-label threshold-good" for="default_line_threshold">Good</label>
           <div class="settings-input-group">
             <input type="number" id="default_line_threshold" name="default_line_threshold"
                    value="{{ self.line_pct() }}" min="0" max="100" step="1">
@@ -43,10 +43,10 @@
       <div class="settings-field-hint">Below warning = bad (red), warning to good = yellow, at or above good = green</div>
     </div>
     <div class="settings-field">
-      <label>Branch coverage</label>
+      <span class="settings-field-label">Branch coverage</span>
       <div class="settings-threshold-row">
         <div class="settings-threshold-pair">
-          <span class="threshold-label threshold-warn">Warning</span>
+          <label class="threshold-label threshold-warn" for="default_branch_warn_threshold">Warning</label>
           <div class="settings-input-group">
             <input type="number" id="default_branch_warn_threshold" name="default_branch_warn_threshold"
                    value="{{ self.branch_warn_pct() }}" min="0" max="100" step="1">
@@ -54,7 +54,7 @@
           </div>
         </div>
         <div class="settings-threshold-pair">
-          <span class="threshold-label threshold-good">Good</span>
+          <label class="threshold-label threshold-good" for="default_branch_threshold">Good</label>
           <div class="settings-input-group">
             <input type="number" id="default_branch_threshold" name="default_branch_threshold"
                    value="{{ self.branch_pct() }}" min="0" max="100" step="1">
@@ -77,7 +77,7 @@
       <label for="retention_full">Full snapshots</label>
       <div class="settings-input-group">
         <input type="number" id="retention_full" name="retention_full"
-               value="{{ self.retention_full() }}" min="1" step="1">
+               value="{{ self.retention_full() }}" min="1" max="100000" step="1">
         <span class="settings-unit">snapshots</span>
       </div>
       <div class="settings-field-hint">Newest N snapshots per project+target keep full file-level data</div>
@@ -86,7 +86,7 @@
       <label for="retention_summary">Summary snapshots</label>
       <div class="settings-input-group">
         <input type="number" id="retention_summary" name="retention_summary"
-               value="{{ self.retention_summary() }}" min="0" step="1">
+               value="{{ self.retention_summary() }}" min="0" max="100000" step="1">
         <span class="settings-unit">snapshots</span>
       </div>
       <div class="settings-field-hint">Next N snapshots kept as summary-only (no file detail) for trend charts. Beyond this, snapshots are deleted.</div>
@@ -105,16 +105,20 @@
   <p class="settings-hint">Global API keys can upload coverage to any project. Create project-scoped keys from individual project settings.</p>
 
   {% if api_keys.is_empty() %}
-    <p class="settings-hint" style="font-style:italic;">No API keys yet. While no keys exist, the ingest endpoint is open (no authentication required).</p>
+    {% if auth_required_for_ingest %}
+    <p class="settings-hint" style="font-style:italic;">No API keys yet. Authentication is enforced on this instance — create a key to allow CI uploads or API/MCP access.</p>
+    {% else %}
+    <p class="settings-hint" style="font-style:italic;">No API keys yet. While no keys exist (and neither OAuth nor <code>OMNIVORE_REQUIRE_API_KEY</code> is enabled), the ingest endpoint is open.</p>
+    {% endif %}
   {% else %}
     <table class="api-keys-table">
       <thead>
         <tr>
-          <th>Name</th>
-          <th>Prefix</th>
-          <th>Created</th>
-          <th>Last Used</th>
-          <th></th>
+          <th scope="col">Name</th>
+          <th scope="col">Prefix</th>
+          <th scope="col">Created</th>
+          <th scope="col">Last Used</th>
+          <th scope="col"><span class="sr-only">Actions</span></th>
         </tr>
       </thead>
       <tbody>
@@ -138,7 +142,8 @@
 
   <form method="post" action="/settings/api-keys" class="api-key-create-form">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <input type="text" name="name" placeholder="Key name (e.g., CI Pipeline)" required>
+    <label for="global_api_key_name" class="sr-only">API key name</label>
+    <input type="text" id="global_api_key_name" name="name" maxlength="128" placeholder="Key name (e.g., CI Pipeline)" required>
     <button type="submit" class="btn">Create Key</button>
   </form>
 </div>
@@ -155,11 +160,11 @@
     <table class="api-keys-table">
       <thead>
         <tr>
-          <th>Name</th>
-          <th>Format</th>
-          <th>Events</th>
-          <th>Signing</th>
-          <th></th>
+          <th scope="col">Name</th>
+          <th scope="col">Format</th>
+          <th scope="col">Events</th>
+          <th scope="col">Signing</th>
+          <th scope="col"><span class="sr-only">Actions</span></th>
         </tr>
       </thead>
       <tbody>
@@ -209,7 +214,7 @@
     </div>
     <div class="settings-field">
       <label for="wh_secret">HMAC Secret (optional)</label>
-      <input type="password" id="wh_secret" name="secret" placeholder="Optional X-Omnivore-Signature-256 secret">
+      <input type="password" id="wh_secret" name="secret" autocomplete="new-password" placeholder="Optional X-Omnivore-Signature-256 secret">
     </div>
     <button type="submit" class="btn">Add Webhook</button>
   </form>

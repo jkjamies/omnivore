@@ -964,6 +964,17 @@ tr:not(.line-covered):not(.line-uncovered) .line-code pre {
   gap: 4px;
   flex: 1;
 }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 .threshold-label {
   font-size: 11px;
   font-weight: 600;
@@ -977,7 +988,8 @@ tr:not(.line-covered):not(.line-uncovered) .line-code pre {
   flex-direction: column;
   gap: 4px;
 }
-.settings-field label {
+.settings-field > label,
+.settings-field > .settings-field-label {
   font-size: 13px;
   font-weight: 600;
   color: var(--text);

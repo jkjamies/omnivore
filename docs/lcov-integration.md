@@ -30,19 +30,22 @@ branch=$(git branch --show-current)" \
 
 | Parameter | Description |
 |---|---|
-| `format` | `lcov` (auto-detected if omitted) |
 | `project_id` | Unique project identifier (used for grouping snapshots) |
 
 ### Optional Parameters
 
 | Parameter | Default | Description |
 |---|---|---|
+| `format` | *(auto-detected)* | `lcov` |
+| `target` | `LCOV` | Custom execution target / flag (1–64 chars of ASCII letters, digits, `_`, `-`) |
 | `project_name` | `"lcov import"` | Display name on the dashboard |
 | `commit_sha` | — | Git commit SHA |
 | `branch` | — | Git branch name |
 | `github_repo` | — | GitHub repo slug for PR comments (e.g., `owner/repo`) |
 | `pr_number` | — | PR number to comment on |
 | `base_branch` | `main` | Branch to compare against for delta |
+
+When authentication is enabled (API keys, OAuth, or `OMNIVORE_REQUIRE_API_KEY=true`), pass `-H "X-API-Key: <key>"` (or `-H "Authorization: Bearer <key>"`). Pass `-H "X-GitHub-Token: <token>"` alongside `github_repo` and `pr_number` for PR comments and commit status checks.
 
 ## lcov Format Reference
 
@@ -58,7 +61,7 @@ The parser supports these lcov records:
 | `BRH:` | Branches hit | `BRH:3` |
 | `end_of_record` | End of file block | |
 
-`LF`, `LH`, `FN`, `FNDA`, `FNF`, and `FNH` records are ignored — line totals and coverage are derived directly from `DA` records.
+`LF`, `LH`, `FN`, `FNDA`, `FNF`, and `FNH` records are ignored — line totals and coverage are derived directly from `DA` records. Repeated `SF:` blocks and duplicate `DA:`/`BRDA:` entries for the same file are merged automatically without double-counting.
 
 ## C/C++ Example
 

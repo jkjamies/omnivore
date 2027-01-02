@@ -34,12 +34,15 @@ branch=$(git branch --show-current)" \
 | Parameter | Default | Description |
 |---|---|---|
 | `format` | *(auto-detected)* | `llvm-cov` (also accepts `llvm_cov` or `llvmcov`) |
+| `target` | `RUST_LLVM_COV` | Custom execution target / flag (e.g., `ios_unit`, `cpp_unit`; 1–64 chars of ASCII letters, digits, `_`, `-`) |
 | `project_name` | `"llvm-cov import"` | Display name on the dashboard |
 | `commit_sha` | — | Git commit SHA |
 | `branch` | — | Git branch name |
 | `github_repo` | — | GitHub repo slug for PR comments |
 | `pr_number` | — | PR number to comment on |
 | `base_branch` | `main` | Branch to compare against |
+
+When authentication is enabled (API keys, OAuth, or `OMNIVORE_REQUIRE_API_KEY=true`), pass `-H "X-API-Key: <key>"` (or `-H "Authorization: Bearer <key>"`). Pass `-H "X-GitHub-Token: <token>"` alongside `github_repo` and `pr_number` for PR comments and commit status checks.
 
 ## Rust Example
 
@@ -143,7 +146,7 @@ The parser expects the standard `llvm-cov export --format=text` output:
 }
 ```
 
-Segments are `[line, column, count, has_count, is_region_entry]`. The parser converts segments to per-line coverage by tracking execution counts at line boundaries.
+Segments are `[line, column, count, has_count, is_region_entry]` (or 6-element tuples with an optional trailing `is_gap_region` boolean in newer `llvm-cov` versions). The parser expands multi-line active regions, ignores gap regions, converts segments to per-line coverage at line boundaries, and merges files across multiple `data` entries (such as multi-binary test exports).
 
 ## GitHub Actions
 

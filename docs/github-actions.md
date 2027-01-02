@@ -19,6 +19,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write  # Required for PR comments
+      statuses: write       # Required for commit status merge gates
     steps:
       - uses: actions/checkout@v4
 
@@ -35,9 +36,16 @@ jobs:
       # Upload on main branch pushes
       - name: Upload coverage (main)
         if: github.ref == 'refs/heads/main'
+        env:
+          DASHBOARD_URL: ${{ vars.OMNIVORE_DASHBOARD_URL }}
         run: |
-          curl -sS --fail-with-body -X POST \
-            "${{ vars.OMNIVORE_DASHBOARD_URL }}/api/v1/ingest/coverage?format=kover&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}" \
+          # Refuse to transmit API keys over plaintext HTTP.
+          case "$DASHBOARD_URL" in
+            https://*) ;;
+            *) echo "::error::OMNIVORE_DASHBOARD_URL must use https://"; exit 1 ;;
+          esac
+          curl -sS --fail-with-body --max-redirs 0 -X POST \
+            "${DASHBOARD_URL%/}/api/v1/ingest/coverage?format=kover&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}" \
             -H "Content-Type: application/xml" \
             -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
             --data-binary @build/reports/kover/report.xml
@@ -47,7 +55,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-          curl -sS --fail-with-body -X POST \
+          curl -sS --fail-with-body --max-redirs 0 -X POST \
             "https://omnivore.example.com/api/v1/ingest/coverage?format=kover&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha }}&branch=${{ github.head_ref }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}&base_branch=main" \
             -H "Content-Type: application/xml" \
             -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
@@ -81,6 +89,8 @@ You can use the included composite action (`.github/actions/upload-coverage`) to
       app/build/reports/coverage/androidTest/debug/connected/report.xml:ANDROID_INSTRUMENTED
 ```
 
+Optional inputs: `project_name`, `format` (auto-detected if omitted), `api_key`, `github_token`, `base_branch` (default `main`), and `fail_on_gate` (default `false`). The action automatically detects `commit_sha`, `branch`, `github_repo`, and `pr_number` from GitHub Actions context, enforces HTTPS off-loopback whenever `api_key` or `github_token` is supplied (using `--max-redirs 0` and mode-600 `curl --config` files so secrets never appear in `ps`), and surfaces server `warnings` as GitHub `::warning::` annotations.
+
 For non-GitHub CI providers (GitLab CI, Buildkite, CircleCI, Jenkins), use the built-in `omnivore-dashboard upload` CLI subcommand from the release binary or Docker image (`omnivore-dashboard upload --help`).
 
 ## Setup
@@ -92,6 +102,7 @@ Set these in **Settings > Secrets and variables > Actions > Variables**:
 | Variable | Value |
 |---|---|
 | `OMNIVORE_DASHBOARD_URL` | Your dashboard URL (e.g., `https://omnivore.example.com`) |
+| `OMNIVORE_DASHBOARD_HOST` | *(Optional)* Expected hostname used to pin `OMNIVORE_DASHBOARD_URL` before sending tokens (see `.github/workflows/coverage.yml`) |
 
 ### Repository Secrets
 
@@ -101,16 +112,18 @@ Set these in **Settings > Secrets and variables > Actions > Secrets**:
 |---|---|
 | `OMNIVORE_API_KEY` | API key from the Omnivore dashboard Settings page |
 
-> **Note:** API key authentication is optional by default — while no keys exist
-> on the dashboard the ingest endpoint is open, and it starts requiring
-> `X-API-Key` as soon as you create your first key. Two consequences worth
-> knowing:
+> **Note:** On a plain local install (no API keys, GitHub OAuth disabled, and
+> `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=false`), ingest starts open and starts
+> requiring `X-API-Key` as soon as you create your first key. Enabling GitHub
+> OAuth or `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` immediately fails closed
+> (`401`) even with zero keys. Two consequences worth knowing for non-OAuth
+> deployments:
 >
-> - A dashboard reachable from an untrusted network accepts uploads from anyone
+> - A non-OAuth dashboard reachable from an untrusted network accepts uploads
 >   until you create that first key. Set `OMNIVORE_REQUIRE_API_KEY=true` on the
 >   server to require one unconditionally.
-> - Deleting your last API key silently *reopens* the instance. The same
->   variable prevents that.
+> - Deleting your last API key silently *reopens* a non-OAuth instance unless
+>   `OMNIVORE_REQUIRE_API_KEY=true` is set.
 
 > **Pin your dashboard host.** Workflows below pass `secrets.GITHUB_TOKEN` to
 > the dashboard so it can post PR comments as you. If the URL comes from a
@@ -141,8 +154,8 @@ permissions:
 - name: Upload coverage
   run: |
     # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-    curl -sS --fail-with-body -X POST \
-      "https://omnivore.example.com/api/v1/ingest/coverage?format=jacoco&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
+    curl -sS --fail-with-body --max-redirs 0 -X POST \
+      "https://omnivore.example.com/api/v1/ingest/coverage?format=jacoco&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha || github.sha }}&branch=${{ github.head_ref || github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
       -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
       -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
       --data-binary @app/build/reports/coverage/test/debug/report.xml
@@ -157,8 +170,8 @@ permissions:
 - name: Upload coverage
   run: |
     # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-    curl -sS --fail-with-body -X POST \
-      "https://omnivore.example.com/api/v1/ingest/coverage?format=go&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
+    curl -sS --fail-with-body --max-redirs 0 -X POST \
+      "https://omnivore.example.com/api/v1/ingest/coverage?format=go&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha || github.sha }}&branch=${{ github.head_ref || github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
       -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
       -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
       --data-binary @coverage.out
@@ -176,8 +189,8 @@ permissions:
 - name: Upload coverage
   run: |
     # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-    curl -sS --fail-with-body -X POST \
-      "https://omnivore.example.com/api/v1/ingest/coverage?format=llvm-cov&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
+    curl -sS --fail-with-body --max-redirs 0 -X POST \
+      "https://omnivore.example.com/api/v1/ingest/coverage?format=llvm-cov&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha || github.sha }}&branch=${{ github.head_ref || github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
       -H "Content-Type: application/json" \
       -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
       -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
@@ -195,22 +208,22 @@ permissions:
 - name: Upload coverage
   run: |
     # Host hardcoded on purpose: this request carries GITHUB_TOKEN.
-    curl -sS --fail-with-body -X POST \
-      "https://omnivore.example.com/api/v1/ingest/coverage?format=python&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.sha }}&branch=${{ github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
+    curl -sS --fail-with-body --max-redirs 0 -X POST \
+      "https://omnivore.example.com/api/v1/ingest/coverage?format=python&project_id=${{ github.event.repository.name }}&project_name=${{ github.event.repository.name }}&commit_sha=${{ github.event.pull_request.head.sha || github.sha }}&branch=${{ github.head_ref || github.ref_name }}&github_repo=${{ github.repository }}&pr_number=${{ github.event.pull_request.number }}" \
       -H "Content-Type: application/json" \
       -H "X-API-Key: ${{ secrets.OMNIVORE_API_KEY }}" \
       -H "X-GitHub-Token: ${{ secrets.GITHUB_TOKEN }}" \
       --data-binary @coverage.json
 ```
 
-## PR Comment
+## PR Comment & Commit Status Checks
 
-When you pass `github_repo` and `pr_number` query parameters, the dashboard posts a Markdown comment on the PR:
+When you pass `github_repo` and `pr_number` query parameters (with a GitHub token), the dashboard posts a Markdown comment on the PR and publishes a GitHub Commit Status check (`omnivore/coverage (<target>)`) when `commit_sha` is present:
 
-- Coverage summary with line/branch rates
+- Coverage summary with line/branch rates and PR diff/patch coverage over changed lines
 - Delta comparison against the base branch (configurable via `base_branch` param, defaults to `main`)
-- Status badge: passing (>= 80%), warning (>= 50%), failing (< 50%)
+- Status badge based on the project's configured thresholds (falling back to global defaults of 80% passing / 50% warning)
 - Collapsible file breakdown highlighting regressions
 - Link to the full report on the dashboard
 
-On subsequent pushes, the comment is updated in-place rather than creating duplicates.
+Comments use series-scoped markers (`(target, source)`), so multiple suites (e.g., unit and instrumented tests) each maintain and update their own PR comment in-place without duplicating or overwriting each other.

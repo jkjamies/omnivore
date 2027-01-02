@@ -1,4 +1,4 @@
-use crate::validation::{is_safe_repo_path, is_valid_repo_slug};
+use crate::validation::{is_safe_repo_path, is_valid_repo_slug, percent_encode_path};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,9 +32,10 @@ pub async fn fetch_source(
 
     let client = crate::http_client();
     let git_ref = commit_sha.unwrap_or("HEAD");
+    let encoded_path = percent_encode_path(file_path);
     let url = format!(
         "https://raw.githubusercontent.com/{}/{}/{}",
-        github_repo, git_ref, file_path
+        github_repo, git_ref, encoded_path
     );
 
     let mut req = client.get(&url).header("User-Agent", "omnivore-dashboard");

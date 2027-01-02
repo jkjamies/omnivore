@@ -1,12 +1,16 @@
 use crate::model::coverage::{
-    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport, ProjectInfo,
-    source, target,
+    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, MAX_LINE_NUMBER, OmnivoreReport,
+    ProjectInfo, source, target,
 };
-use crate::parsers::{IngestMeta, ParseError};
+use crate::parsers::{IngestMeta, MAX_TOTAL_LINES, ParseError, normalize_report_path};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 /// Metadata not present in lcov format — must be supplied externally.
 pub type LcovMeta = IngestMeta;
+
+/// Cap total `BRDA:` branch records per report to prevent memory amplification.
+const MAX_TOTAL_BRANCHES: usize = MAX_TOTAL_LINES * 4;
 
 /// Parse an lcov-format coverage report.
 ///
@@ -32,6 +36,8 @@ pub fn parse(
     let mut block_has_brda = false;
     let mut block_brf: i64 = 0;
     let mut block_brh: i64 = 0;
+    let mut total_line_records: usize = 0;
+    let mut total_branch_records: usize = 0;
 
     let flush_block = |path_opt: &mut Option<String>,
                        by_path: &mut BTreeMap<String, FileAccum>,
@@ -43,8 +49,9 @@ pub fn parse(
             && *brf > 0
             && let Some(acc) = by_path.get_mut(&path)
         {
+            let clamped_brh = (*brh).min(*brf);
             acc.summary_brf = acc.summary_brf.max(*brf);
-            acc.summary_brh = acc.summary_brh.max(*brh);
+            acc.summary_brh = acc.summary_brh.max(clamped_brh).min(acc.summary_brf);
         }
         *has_brda = false;
         *brf = 0;
@@ -58,20 +65,19 @@ pub fn parse(
         }
 
         if let Some(path) = line.strip_prefix("SF:") {
-            if current_path.is_some() {
-                flush_block(
-                    &mut current_path,
-                    &mut by_path,
-                    &mut block_has_brda,
-                    &mut block_brf,
-                    &mut block_brh,
-                );
-            }
-            let path = path.trim();
-            if path.is_empty() {
+            // Always flush and reset per-block branch state on SF:, even if
+            // stray BRDA/BRF/BRH lines appeared outside an active SF block.
+            flush_block(
+                &mut current_path,
+                &mut by_path,
+                &mut block_has_brda,
+                &mut block_brf,
+                &mut block_brh,
+            );
+            let path_str = normalize_report_path(path);
+            if path_str.is_empty() {
                 continue;
             }
-            let path_str = path.to_string();
             by_path
                 .entry(path_str.clone())
                 .or_insert_with(|| FileAccum {
@@ -98,47 +104,84 @@ pub fn parse(
             let hit_count: i64 = hit_str.parse().map_err(|_| {
                 ParseError::Lcov(format!("Bad hit count in DA at line {}", line_num + 1))
             })?;
+            if !(1..=MAX_LINE_NUMBER).contains(&line_number) {
+                continue;
+            }
             if let Some(ref path) = current_path
                 && let Some(acc) = by_path.get_mut(path)
             {
-                let entry = acc.lines.entry(line_number).or_insert(0);
-                *entry = entry.saturating_add(hit_count.max(0));
+                match acc.lines.entry(line_number) {
+                    Entry::Vacant(v) => {
+                        total_line_records += 1;
+                        if total_line_records > MAX_TOTAL_LINES {
+                            return Err(ParseError::Lcov(format!(
+                                "Report exceeds maximum of {MAX_TOTAL_LINES} covered lines"
+                            )));
+                        }
+                        v.insert(hit_count.max(0));
+                    }
+                    Entry::Occupied(mut o) => {
+                        let slot = o.get_mut();
+                        *slot = slot.saturating_add(hit_count.max(0));
+                    }
+                }
             }
             continue;
         }
 
         if let Some(rest) = line.strip_prefix("BRDA:") {
+            let Some(ref path) = current_path else {
+                continue;
+            };
             let mut parts = rest.splitn(4, ',');
             if let (Some(ln_s), Some(block_s), Some(branch_s), Some(taken_s)) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
                 && let Ok(br_line) = ln_s.parse::<i32>()
             {
+                if !(1..=MAX_LINE_NUMBER).contains(&br_line) {
+                    continue;
+                }
                 block_has_brda = true;
                 let taken = if taken_s == "-" {
                     0
                 } else {
                     taken_s.parse::<i64>().unwrap_or(0).max(0)
                 };
-                if let Some(ref path) = current_path
-                    && let Some(acc) = by_path.get_mut(path)
-                {
+                if let Some(acc) = by_path.get_mut(path) {
                     let key = (br_line, block_s.to_string(), branch_s.to_string());
-                    let entry = acc.brda.entry(key).or_insert(0);
-                    *entry = entry.saturating_add(taken);
+                    match acc.brda.entry(key) {
+                        Entry::Vacant(v) => {
+                            total_branch_records += 1;
+                            if total_branch_records > MAX_TOTAL_BRANCHES {
+                                return Err(ParseError::Lcov(format!(
+                                    "Report exceeds maximum of {MAX_TOTAL_BRANCHES} branch records"
+                                )));
+                            }
+                            v.insert(taken);
+                        }
+                        Entry::Occupied(mut o) => {
+                            let slot = o.get_mut();
+                            *slot = slot.saturating_add(taken);
+                        }
+                    }
                 }
             }
             continue;
         }
 
         if let Some(rest) = line.strip_prefix("BRF:") {
-            if let Ok(n) = rest.parse::<i64>() {
+            if current_path.is_some()
+                && let Ok(n) = rest.parse::<i64>()
+            {
                 block_brf = n.max(0);
             }
             continue;
         }
 
         if let Some(rest) = line.strip_prefix("BRH:") {
-            if let Ok(n) = rest.parse::<i64>() {
+            if current_path.is_some()
+                && let Ok(n) = rest.parse::<i64>()
+            {
                 block_brh = n.max(0);
             }
             continue;
@@ -156,15 +199,13 @@ pub fn parse(
         }
     }
 
-    if current_path.is_some() {
-        flush_block(
-            &mut current_path,
-            &mut by_path,
-            &mut block_has_brda,
-            &mut block_brf,
-            &mut block_brh,
-        );
-    }
+    flush_block(
+        &mut current_path,
+        &mut by_path,
+        &mut block_has_brda,
+        &mut block_brf,
+        &mut block_brh,
+    );
 
     if by_path.is_empty() {
         return Err(ParseError::Lcov(

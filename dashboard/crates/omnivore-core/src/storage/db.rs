@@ -429,6 +429,25 @@ impl Database {
         self.get_project(id).await
     }
 
+    /// Update only a project's `source_root` without touching `github_repo`,
+    /// preventing a concurrent non-admin settings submit from reverting an
+    /// admin's `github_repo` change.
+    pub async fn update_project_source_root(
+        &self,
+        id: &str,
+        source_root: Option<&str>,
+    ) -> Result<Option<Project>, sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE projects SET source_root = ?, updated_at = ? WHERE id = ?")
+            .bind(source_root)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        self.get_project(id).await
+    }
+
     /// Delete a project and everything that references it.
     ///
     /// Runs in one transaction so a failure part-way through can't leave
@@ -2156,15 +2175,18 @@ impl Database {
         let now = Utc::now();
         let expires_at = now + chrono::Duration::days(7);
 
+        // Encrypted when OMNIVORE_SECRET_KEY is configured; stored as-is
+        // otherwise, so upgrading does not require the operator to act first.
+        let stored_token = crate::crypto::encrypt(github_token)
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+
         sqlx::query(
             "INSERT INTO sessions (id, github_username, github_token, avatar_url, created_at, expires_at)
              VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(github_username)
-        // Encrypted when OMNIVORE_SECRET_KEY is configured; stored as-is
-        // otherwise, so upgrading does not require the operator to act first.
-        .bind(crate::crypto::encrypt(github_token))
+        .bind(&stored_token)
         .bind(avatar_url)
         .bind(now.to_rfc3339())
         .bind(expires_at.to_rfc3339())
@@ -2589,7 +2611,10 @@ impl Database {
         let now = Utc::now();
         // Preserve raw secret bytes verbatim (only treat empty string as unset).
         let raw_secret = secret.filter(|s| !s.is_empty());
-        let stored_secret = raw_secret.map(crate::crypto::encrypt);
+        let stored_secret = raw_secret
+            .map(crate::crypto::encrypt)
+            .transpose()
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
         let has_secret = stored_secret.is_some();
 
         sqlx::query(
@@ -2638,7 +2663,10 @@ impl Database {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now();
         let raw_secret = secret.filter(|s| !s.is_empty());
-        let stored_secret = raw_secret.map(crate::crypto::encrypt);
+        let stored_secret = raw_secret
+            .map(crate::crypto::encrypt)
+            .transpose()
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
         let has_secret = stored_secret.is_some();
         let limit = i64::try_from(max_per_scope).unwrap_or(i64::MAX);
 

@@ -47,49 +47,53 @@ All configuration is via environment variables:
 | `OMNIVORE_DASHBOARD_URL` | *(none)* | Public URL for PR comment & webhook links (e.g., `https://omnivore.example.com`) |
 | `GITHUB_CLIENT_ID` | *(none)* | GitHub OAuth App client ID (enables login) |
 | `GITHUB_CLIENT_SECRET` | *(none)* | GitHub OAuth App client secret |
-| `OMNIVORE_STATIC_DIR` | *(auto)* | Path to static assets directory (auto-detected; set explicitly in Docker) |
+| `OMNIVORE_STATIC_DIR` | `/opt/omnivore/static` | Path to static assets directory (auto-detected outside Docker; set explicitly in the image) |
 | `OMNIVORE_ADMIN_USERS` | *(none)* | Comma-separated GitHub usernames granted dashboard admin |
 | `OMNIVORE_GITHUB_ORG` | *(none)* | GitHub org for admin resolution (org owners = dashboard admins) |
 | `OMNIVORE_GITHUB_SCOPES` | `read:user,read:org` | OAuth scopes. Add `repo` only for private-repo source viewing |
-| `OMNIVORE_COOKIE_SECURE` | *(auto)* | Force `Secure` on auth cookies; defaults to on when `OMNIVORE_DASHBOARD_URL` is `https://` |
+| `OMNIVORE_COOKIE_SECURE` | *(auto)* | Force `Secure` on auth cookies and enable HSTS; defaults to on when `OMNIVORE_DASHBOARD_URL` is `https://` |
 | `OMNIVORE_REQUIRE_API_KEY` | `false` | Require `X-API-Key` or `Authorization: Bearer` on all writes and `/mcp`, even before any key exists |
-| `OMNIVORE_CORS_ORIGINS` | *(same-origin)* | Comma-separated allowed origins, or `*` |
+| `OMNIVORE_CORS_ORIGINS` | *(same-origin)* | Comma-separated allowed origins, or `*` (also checked by `/mcp` `Origin` validation) |
 | `OMNIVORE_MAX_UPLOAD_BYTES` | `33554432` | Maximum ingest body size (32 MiB) |
 | `OMNIVORE_RATCHET_BRANCHES` | `main,master` | Branches whose snapshots may raise a ratchet floor |
 | `OMNIVORE_RATCHET_REQUIRE_BRANCH` | `false` | When `true`, uploads with no branch never raise a ratchet floor |
-| `OMNIVORE_SECRET_KEY` | *(none)* | Encrypts stored GitHub session tokens and webhook secrets (any passphrase; hashed to a key) |
-| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require login to browse coverage, an API key for `/mcp`, and an API key or session for `hotspots.md` |
+| `OMNIVORE_SECRET_KEY` | *(none)* | Encrypts stored GitHub session tokens and webhook secrets at rest and signs CSRF tokens (use a high-entropy key such as `openssl rand -hex 32`) |
+| `OMNIVORE_SECRET_KEY_PREVIOUS` | *(none)* | Comma-separated previous `OMNIVORE_SECRET_KEY` values tried during decryption for zero-downtime key rotation |
+| `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` | `false` | Require login to browse coverage, an API key for writes & `/mcp`, and an API key or session for `hotspots.md` (fails closed `503`/`401` if OAuth is unset) |
 | `OMNIVORE_ALLOW_PROJECT_AUTOCREATE` | `true` | Let ingest create a project it has not seen before |
 | `OMNIVORE_ALLOW_PRIVATE_WEBHOOKS` | `false` | Allow private/LAN HTTP webhook URLs (blocked by default as an SSRF guard) |
-| `OMNIVORE_INGEST_RATE_LIMIT` | `60` | Ingest requests per minute per client (`0` disables) |
+| `OMNIVORE_INGEST_RATE_LIMIT` | `60` | Requests per minute per client for ingest, `/mcp`, `hotspots.md`, and webhook test buttons (`0` disables) |
+| `OMNIVORE_TRUST_PROXY` | `false` | Honor the rightmost valid IP in `X-Forwarded-For` behind a trusted reverse proxy (ignored by default) |
+| `OMNIVORE_DB_MAX_CONNECTIONS` | `8` | Maximum SQLite pool connections for file-backed DBs (clamped `2`–`32`) |
 
 Snapshot retention limits (default: 30 full / 60 summary per `(project, target, source)` series) are configured via the `/settings` UI and persisted in SQLite.
 
 ### Before exposing this beyond localhost
 
-The dashboard defaults to open on **both** axes — anyone who can reach the port
-can browse everything, and anyone can upload until the first API key exists. At
-minimum:
+With zero configuration, the dashboard starts open on both axes so a local trial works immediately. Enabling GitHub OAuth or `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` immediately closes all write APIs (`401`) even before any API key is created; setting `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` without OAuth fails closed (`503`/`401`). At minimum for an exposed instance:
 
 ```sh
 -e OMNIVORE_REQUIRE_API_KEY=true \
+-e OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true \
 -e GITHUB_CLIENT_ID=... -e GITHUB_CLIENT_SECRET=... \
 -e OMNIVORE_ADMIN_USERS=yourname \
 -e OMNIVORE_SECRET_KEY=... \
 -e OMNIVORE_DASHBOARD_URL=https://omnivore.example.com
+# Add -e OMNIVORE_TRUST_PROXY=true only when behind a trusted reverse proxy
 ```
 
 Generate `OMNIVORE_SECRET_KEY` once (e.g. `openssl rand -base64 32`) and keep it
 somewhere durable — not inline in the run command, which would make a new one
-each time. It encrypts the GitHub tokens
-stored for logged-in users, so without it `omnivore.db` holds them in plaintext.
-Enabling it later is safe (existing sessions keep working, new ones are
-encrypted), but changing or losing it logs everyone out.
+each time. It encrypts the GitHub tokens and webhook signing secrets stored in
+SQLite (and signs CSRF tokens across restarts), so without it `omnivore.db`
+holds those secrets in plaintext. Enabling it later is safe (existing sessions
+keep working, new ones are encrypted), but changing or losing it logs everyone
+out and invalidates encrypted webhook secrets.
 
 Note that by default coverage numbers and file paths stay readable even with
 OAuth on — set `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` (or put an authenticating
 reverse proxy in front) to require authentication for browsing and `/mcp`. See
-`dashboard/README.md#security-model`.
+[dashboard/README.md](../dashboard/README.md#security-model).
 
 The server runs as an unprivileged user (uid 10001) and writes only to
 `/data`. See [Data Persistence](#data-persistence) for how ownership of bind
@@ -103,8 +107,8 @@ docker run -d \
   -p 3000:3000 \
   -v omnivore-data:/data \
   -e GITHUB_TOKEN=ghp_xxx \
-  -e OMNIVORE_DASHBOARD_URL=http://192.168.1.100:3000 \
-  omnivore-dashboard
+  -e OMNIVORE_DASHBOARD_URL=https://omnivore.example.com \
+  ghcr.io/jkjamies/omnivore:latest
 ```
 
 Or use an env file:
@@ -112,14 +116,14 @@ Or use an env file:
 ```sh
 # omnivore.env
 GITHUB_TOKEN=ghp_xxx
-OMNIVORE_DASHBOARD_URL=http://192.168.1.100:3000
+OMNIVORE_DASHBOARD_URL=https://omnivore.example.com
 
 docker run -d \
   --name omnivore \
   -p 3000:3000 \
   -v omnivore-data:/data \
   --env-file omnivore.env \
-  omnivore-dashboard
+  ghcr.io/jkjamies/omnivore:latest
 ```
 
 ## Data Persistence
@@ -134,22 +138,33 @@ The SQLite database lives at `/data/omnivore.db` inside the container. **Always 
 -v /path/on/host:/data
 ```
 
-The server runs as a non-root user, **UID 10001**. On startup the container re-owns anything in `/data` that UID 10001 doesn't own, then drops root before the server starts, so bind mounts and volumes created by older root-run images work without a manual `chown`.
+The server runs as a non-root user, **UID 10001**. On startup `docker-entrypoint.sh` re-owns non-symlink files in `/data` (`! -type l`, `chown -h`) that UID 10001 doesn't own, then drops root with `setpriv --no-new-privs` before starting the server, so bind mounts and volumes created by older root-run images work without a manual `chown`.
 
 If you start the container with `--user`, that step is skipped and the mounted directory must already be writable by the user you chose.
 
 ## Docker Compose
 
+Matches the root [`docker-compose.yml`](../docker-compose.yml):
+
 ```yaml
 services:
   omnivore:
-    build: ./dashboard
+    image: ghcr.io/jkjamies/omnivore:latest
+    # To build from source instead, comment `image:` and uncomment `build:`:
+    # build: ./dashboard
+    container_name: omnivore
     ports:
-      - "3000:3000"
+      - "${OMNIVORE_PORT:-3000}:3000"
     volumes:
       - omnivore-data:/data
     environment:
+      - DATABASE_URL=sqlite:/data/omnivore.db?mode=rwc
+      - BIND_ADDR=0.0.0.0:3000
       - RUST_LOG=info
+      # - OMNIVORE_TRUST_PROXY=true  # enable only behind a trusted reverse proxy
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
 volumes:
@@ -173,9 +188,8 @@ The dashboard runs comfortably on QNAP NAS devices via Container Station. The Ru
 ```sh
 ssh admin@<qnap-ip>
 
-# Build (or pull a pre-built image if published)
-cd /share/repos/omnivore/dashboard
-docker build -t omnivore-dashboard .
+# Pull the pre-built multi-arch image (or build from ./dashboard)
+docker pull ghcr.io/jkjamies/omnivore:latest
 
 # Run with a bind mount to a shared folder
 docker run -d \
@@ -183,22 +197,25 @@ docker run -d \
   -p 3000:3000 \
   -v /share/Container/omnivore-data:/data \
   --restart unless-stopped \
-  omnivore-dashboard
+  ghcr.io/jkjamies/omnivore:latest
 ```
 
 ### Pointing CI / Test Rigs at the NAS
 
-Update your upload targets to use the NAS IP:
+Terminate TLS in front of the NAS (e.g. QNAP Reverse Proxy, Caddy, or Nginx with `OMNIVORE_TRUST_PROXY=true` on the container) before sending credentials: `omnivore-dashboard upload` and the GitHub Action **refuse to transmit `X-API-Key` or `X-GitHub-Token` over plaintext HTTP off-loopback**.
 
 ```sh
-# curl (Kover, JaCoCo, Rust, Go, Python, lcov)
-curl -X POST "http://<qnap-ip>:3000/api/v1/ingest/coverage?format=kover&project_id=my-project" \
-  -H "X-API-Key: omni_xxx" \
-  --data-binary @build/reports/kover/report.xml
+# Built-in CLI uploader (enforces HTTPS off-loopback and retries transient errors)
+omnivore-dashboard upload \
+  --server https://omnivore.example.com \
+  --project my-project \
+  --format kover \
+  --api-key "$OMNIVORE_API_KEY" \
+  --file build/reports/kover/report.xml
 
-# GitHub Actions
-env:
-  OMNIVORE_URL: http://<qnap-ip>:3000
+# GitHub Actions repository variable
+# Settings > Secrets and variables > Actions > Variables:
+#   OMNIVORE_DASHBOARD_URL=https://omnivore.example.com
 ```
 
 ### Resource Requirements
@@ -212,25 +229,29 @@ env:
 
 ## Updating
 
+With pre-built GHCR images (recommended):
+
 ```sh
-# Rebuild with latest code
+docker compose pull && docker compose up -d
+# or with docker run:
+docker pull ghcr.io/jkjamies/omnivore:latest
+docker stop omnivore && docker rm omnivore
+docker run -d --name omnivore -p 3000:3000 -v omnivore-data:/data --restart unless-stopped ghcr.io/jkjamies/omnivore:latest
+```
+
+Or rebuilding from local source:
+
+```sh
 cd dashboard
 docker build -t omnivore-dashboard .
-
-# Restart container (data volume persists)
 docker stop omnivore && docker rm omnivore
-docker run -d \
-  --name omnivore \
-  -p 3000:3000 \
-  -v omnivore-data:/data \
-  --restart unless-stopped \
-  omnivore-dashboard
+docker run -d --name omnivore -p 3000:3000 -v omnivore-data:/data --restart unless-stopped omnivore-dashboard
 ```
 
 ## Troubleshooting
 
-**Container exits immediately**: Check logs with `docker logs omnivore`. Common cause: volume mount permissions.
+**Container exits immediately**: Check logs with `docker logs omnivore`. Common cause: volume mount permissions or `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` without OAuth credentials.
 
-**Database locked errors**: SQLite supports one writer at a time. This is fine for normal usage but could be an issue under heavy concurrent ingestion. The connection pool (max 5) handles this gracefully.
+**Database locked errors**: SQLite supports one writer at a time in WAL mode with a 5-second `busy_timeout`. The connection pool defaults to `8` connections for file-backed DBs and can be tuned between `2` and `32` via `OMNIVORE_DB_MAX_CONNECTIONS`.
 
 **Can't reach from other machines**: Ensure port 3000 is open in your firewall/NAS security settings and you're using `0.0.0.0` (not `127.0.0.1`) as the bind address.

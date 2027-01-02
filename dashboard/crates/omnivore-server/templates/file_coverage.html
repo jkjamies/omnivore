@@ -45,9 +45,11 @@
     <table class="source-table">
       <tbody
         id="source-tbody"
+        {% if self.can_fetch_source() %}
         hx-get="/api/v1/source/{{ self.encoded_project_id() }}/files/{{ self.encoded_file_path() }}?target={{ self.encoded_target() }}&amp;source={{ self.encoded_source() }}"
         hx-trigger="load"
         hx-swap="innerHTML"
+        {% endif %}
       >
         {# Immediate render: coverage gutter + line numbers (no source code) #}
         {% for line in self.line_rows() %}

@@ -48,7 +48,7 @@ fn is_valid_repo_name(name: &str) -> bool {
 /// fetch a different file. Coverage reports supply these paths, so they are
 /// attacker controlled on an open dashboard.
 pub fn is_safe_repo_path(path: &str) -> bool {
-    if path.is_empty() || path.len() > 1024 || path.starts_with('/') {
+    if path.is_empty() || path.len() > 1024 || path.starts_with('/') || path != path.trim() {
         return false;
     }
     if path
@@ -57,8 +57,10 @@ pub fn is_safe_repo_path(path: &str) -> bool {
     {
         return false;
     }
-    path.split('/')
-        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    path.split('/').all(|seg| {
+        let trimmed = seg.trim();
+        !trimmed.is_empty() && trimmed != "." && trimmed != ".."
+    })
 }
 
 /// Validate a coverage target/flag name (e.g., `JVM_UNIT`, `unit`, `integration`,
@@ -74,12 +76,15 @@ pub fn is_valid_target(target: &str) -> bool {
 
 /// Validate a project identifier (used in URLs, DB primary keys, and API keys).
 ///
-/// Rejects empty/blank IDs, IDs longer than 128 bytes, control characters,
-/// path separators (`/` and `\`), and dot-segments (`.` and `..`) which would
-/// break single-segment routing or cause URL path traversal.
+/// Rejects empty/blank IDs, leading/trailing whitespace, IDs longer than 128 bytes,
+/// control characters, path separators (`/` and `\`), and dot-segments (`.` and `..`)
+/// which would break single-segment routing or cause URL path traversal.
 pub fn validate_project_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.trim().is_empty() || id.len() > 128 {
-        return Err("Project id must be between 1 and 128 non-blank characters".to_string());
+    if id.is_empty() || id.trim().is_empty() || id != id.trim() || id.len() > 128 {
+        return Err(
+            "Project id must be 1 to 128 characters without leading or trailing whitespace"
+                .to_string(),
+        );
     }
     if id.chars().any(char::is_control)
         || id.contains('/')
@@ -103,8 +108,40 @@ pub fn validate_project_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns `true` if `path` starts with a path separator or contains any segment
+/// that browsers / WHATWG URL parsers normalize as a dot-segment (`.`, `..`,
+/// `%2e`, `%2e%2e`, `.%2e`, `%2e.` case-insensitively, ignoring whitespace).
+///
+/// Use this before emitting untrusted coverage paths into browser `href` or
+/// `hx-get` URLs so a crafted report path cannot pivot a relative URL to
+/// another same-origin route.
+pub fn has_url_dot_segments(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with('\\') {
+        return true;
+    }
+    path.split(['/', '\\']).any(|seg| {
+        let lower = seg.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+        )
+    })
+}
+
 /// Percent-encode a single URL path segment (RFC 3986 unreserved characters pass through).
+///
+/// Exact `.` and `..` are encoded as `%2E` / `%2E%2E` for RFC 3986 callers,
+/// **however** WHATWG URL parsers (modern browsers, `url`, `reqwest`) still
+/// normalize `%2e`/`%2e%2e` as dot-segments — untrusted paths must also be
+/// validated with [`is_safe_repo_path`], [`validate_project_id`], or
+/// [`has_url_dot_segments`].
 pub fn percent_encode_path_segment(s: &str) -> String {
+    if s == "." {
+        return "%2E".to_string();
+    }
+    if s == ".." {
+        return "%2E%2E".to_string();
+    }
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {

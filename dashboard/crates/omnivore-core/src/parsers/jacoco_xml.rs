@@ -21,10 +21,12 @@
 //! before handing the document to the deserializer.
 
 use crate::model::coverage::{
-    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport, ProjectInfo,
+    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, MAX_LINE_NUMBER, OmnivoreReport,
+    ProjectInfo,
 };
-use crate::parsers::{IngestMeta, ParseError, safe_ratio, strip_xml_prolog};
+use crate::parsers::{IngestMeta, MAX_TOTAL_LINES, ParseError, safe_ratio, strip_xml_prolog};
 use serde::Deserialize;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 // --- JaCoCo XML schema (subset we care about) ---
@@ -104,7 +106,11 @@ struct FileAccum {
     branches: HashMap<i32, (i64, i64)>,
 }
 
-fn collect_packages(packages: &[Package], by_file: &mut BTreeMap<String, FileAccum>) {
+fn collect_packages(
+    packages: &[Package],
+    by_file: &mut BTreeMap<String, FileAccum>,
+    total_line_records: &mut usize,
+) -> Result<(), ParseError> {
     for package in packages {
         for sf in &package.sourcefiles {
             if sf.lines.is_empty() || sf.name.is_empty() {
@@ -127,13 +133,28 @@ fn collect_packages(packages: &[Package], by_file: &mut BTreeMap<String, FileAcc
             });
 
             for line in &sf.lines {
+                if !(1..=MAX_LINE_NUMBER).contains(&line.nr) {
+                    continue;
+                }
                 let ci = line.ci.max(0);
                 let cb = line.cb.max(0);
                 let mb = line.mb.max(0);
 
-                let slot = accum.lines.entry(line.nr).or_insert(0);
-                if ci > *slot {
-                    *slot = ci;
+                match accum.lines.entry(line.nr) {
+                    Entry::Vacant(v) => {
+                        *total_line_records += 1;
+                        if *total_line_records > MAX_TOTAL_LINES {
+                            return Err(ParseError::Jacoco(format!(
+                                "Report exceeds maximum of {MAX_TOTAL_LINES} covered lines"
+                            )));
+                        }
+                        v.insert(ci);
+                    }
+                    Entry::Occupied(mut o) => {
+                        if ci > *o.get() {
+                            *o.get_mut() = ci;
+                        }
+                    }
                 }
 
                 let total_b = cb.saturating_add(mb);
@@ -148,13 +169,27 @@ fn collect_packages(packages: &[Package], by_file: &mut BTreeMap<String, FileAcc
             }
         }
     }
+    Ok(())
 }
 
-fn collect_groups(groups: &[Group], by_file: &mut BTreeMap<String, FileAccum>) {
-    for group in groups {
-        collect_packages(&group.packages, by_file);
-        collect_groups(&group.groups, by_file);
+const MAX_GROUP_DEPTH: usize = 64;
+
+fn collect_groups(
+    groups: &[Group],
+    by_file: &mut BTreeMap<String, FileAccum>,
+    total_line_records: &mut usize,
+    depth: usize,
+) -> Result<(), ParseError> {
+    if depth > MAX_GROUP_DEPTH {
+        return Err(ParseError::Jacoco(format!(
+            "XML <group> nesting exceeds maximum depth of {MAX_GROUP_DEPTH}"
+        )));
     }
+    for group in groups {
+        collect_packages(&group.packages, by_file, total_line_records)?;
+        collect_groups(&group.groups, by_file, total_line_records, depth + 1)?;
+    }
+    Ok(())
 }
 
 /// Parse a JaCoCo/Kover XML report.
@@ -174,8 +209,9 @@ pub fn parse(
         .map_err(|e| ParseError::Jacoco(format!("Malformed XML: {e}")))?;
 
     let mut by_file: BTreeMap<String, FileAccum> = BTreeMap::new();
-    collect_packages(&report.packages, &mut by_file);
-    collect_groups(&report.groups, &mut by_file);
+    let mut total_line_records: usize = 0;
+    collect_packages(&report.packages, &mut by_file, &mut total_line_records)?;
+    collect_groups(&report.groups, &mut by_file, &mut total_line_records, 0)?;
 
     let mut files: Vec<FileCoverage> = Vec::with_capacity(by_file.len());
     // Running per-line branch totals, used as a fallback when the report omits

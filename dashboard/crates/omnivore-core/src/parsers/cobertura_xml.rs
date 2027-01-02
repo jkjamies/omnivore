@@ -19,11 +19,14 @@
 //! declaration and DOCTYPE prolog before deserializing.
 
 use crate::model::coverage::{
-    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport, ProjectInfo,
-    source, target,
+    CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, MAX_LINE_NUMBER, OmnivoreReport,
+    ProjectInfo, source, target,
 };
-use crate::parsers::{IngestMeta, ParseError, safe_ratio, strip_xml_prolog};
+use crate::parsers::{
+    IngestMeta, MAX_TOTAL_LINES, ParseError, normalize_report_path, safe_ratio, strip_xml_prolog,
+};
 use serde::Deserialize;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Deserialize)]
@@ -97,12 +100,13 @@ pub fn parse(
         .map_err(|e| ParseError::Cobertura(format!("Malformed XML: {e}")))?;
 
     let mut by_file: BTreeMap<String, FileAccum> = BTreeMap::new();
+    let mut total_line_records: usize = 0;
 
     for pkgs in &cov.packages_blocks {
         for pkg in &pkgs.packages {
             for classes in &pkg.classes_blocks {
                 for class in &classes.classes {
-                    let filename = normalize_path(&class.filename);
+                    let filename = normalize_report_path(&class.filename);
                     if filename.is_empty() {
                         continue;
                     }
@@ -113,10 +117,25 @@ pub fn parse(
 
                     for lines_block in &class.lines_blocks {
                         for line in &lines_block.lines {
+                            if !(1..=MAX_LINE_NUMBER).contains(&line.number) {
+                                continue;
+                            }
                             let hits = line.hits.max(0);
-                            let entry = accum.lines.entry(line.number).or_insert(0);
-                            if hits > *entry {
-                                *entry = hits;
+                            match accum.lines.entry(line.number) {
+                                Entry::Vacant(v) => {
+                                    total_line_records += 1;
+                                    if total_line_records > MAX_TOTAL_LINES {
+                                        return Err(ParseError::Cobertura(format!(
+                                            "Report exceeds maximum of {MAX_TOTAL_LINES} covered lines"
+                                        )));
+                                    }
+                                    v.insert(hits);
+                                }
+                                Entry::Occupied(mut o) => {
+                                    if hits > *o.get() {
+                                        *o.get_mut() = hits;
+                                    }
+                                }
                             }
 
                             let is_branch = line
@@ -259,13 +278,6 @@ fn parse_condition_coverage(raw: &str) -> Option<(i64, i64)> {
     } else {
         None
     }
-}
-
-fn normalize_path(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_string()
 }
 
 #[cfg(test)]

@@ -8,10 +8,16 @@ pub mod python_coverage;
 
 use thiserror::Error;
 
+/// Ceiling on the total number of covered line records accepted in any single
+/// coverage report across all parsers, preventing memory/SQLite amplification.
+pub const MAX_TOTAL_LINES: usize = 2_000_000;
+
 #[derive(Debug, Error)]
 pub enum ParseError {
     #[error("Invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("Invalid Omnivore JSON: {0}")]
+    Omnivore(String),
     #[error("Invalid lcov: {0}")]
     Lcov(String),
     #[error("Invalid llvm-cov export: {0}")]
@@ -26,6 +32,18 @@ pub enum ParseError {
     Cobertura(String),
     #[error("Unknown format")]
     UnknownFormat,
+}
+
+/// Normalize a report file path: trim surrounding whitespace, convert Windows
+/// backslashes to `/`, and strip repeated leading `./` prefixes without
+/// stripping dotfiles such as `.github/workflows/ci.yml`.
+pub(crate) fn normalize_report_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
 }
 
 /// Metadata that formats without embedded project info (lcov, llvm-cov, Go,

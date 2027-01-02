@@ -154,6 +154,7 @@ pub fn build_router_with_policy(db: Database, policy: AuthPolicy) -> Router {
             "/settings/webhooks/{webhook_id}/test",
             routing::post(routes::webhooks::test_global_webhook),
         )
+        .layer(axum::extract::DefaultBodyLimit::max(API_CONTROL_BODY_LIMIT))
         .layer(no_store())
         .layer(axum::middleware::from_fn_with_state(
             (db.clone(), policy.clone()),
@@ -210,6 +211,7 @@ pub fn build_router_with_policy(db: Database, policy: AuthPolicy) -> Router {
             "/projects/{project_id}/webhooks/{webhook_id}/test",
             routing::post(routes::webhooks::test_project_webhook),
         )
+        .layer(axum::extract::DefaultBodyLimit::max(API_CONTROL_BODY_LIMIT))
         .layer(no_store())
         .layer(axum::middleware::from_fn_with_state(
             (db.clone(), policy.clone()),

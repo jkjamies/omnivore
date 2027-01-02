@@ -48,6 +48,46 @@ pub async fn create_project(
     validate_threshold("line_warn_threshold", input.line_warn_threshold)?;
     validate_threshold("branch_warn_threshold", input.branch_warn_threshold)?;
 
+    if input.line_threshold.is_some()
+        || input.line_warn_threshold.is_some()
+        || input.branch_threshold.is_some()
+        || input.branch_warn_threshold.is_some()
+    {
+        let global = db.get_global_settings().await.map_err(|e| {
+            tracing::error!(error = %e, project_id = %input.id, "Failed to load global settings");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to create project".to_string(),
+            )
+        })?;
+        let eff_line = input
+            .line_threshold
+            .unwrap_or(global.default_line_threshold);
+        let eff_line_warn = input
+            .line_warn_threshold
+            .unwrap_or(global.default_line_warn_threshold);
+        if eff_line_warn > eff_line {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid thresholds: line_warn_threshold cannot exceed effective line_threshold"
+                    .to_string(),
+            ));
+        }
+        let eff_branch = input
+            .branch_threshold
+            .unwrap_or(global.default_branch_threshold);
+        let eff_branch_warn = input
+            .branch_warn_threshold
+            .unwrap_or(global.default_branch_warn_threshold);
+        if eff_branch_warn > eff_branch {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid thresholds: branch_warn_threshold cannot exceed effective branch_threshold"
+                    .to_string(),
+            ));
+        }
+    }
+
     db.create_project(&input)
         .await
         .map(|p| (StatusCode::CREATED, Json(p)))
@@ -99,7 +139,36 @@ pub async fn update_project(
         .filter(|s| !s.is_empty());
     let source_root = normalize_and_validate_source_root(input.source_root.as_deref())?;
 
-    db.update_project_settings(&project_id, github_repo, source_root.as_deref())
+    // Project-scoped API keys can update `source_root`, but must never re-point
+    // `github_repo` to a different repository: `github_repo` gates server
+    // `GITHUB_TOKEN` usage and OAuth repo-write ownership.
+    let is_scoped_key = key.as_ref().is_some_and(|k| k.project_id.is_some());
+    if is_scoped_key && let Some(new_repo) = github_repo {
+        let existing = db
+            .get_project(&project_id)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, %project_id, "Project lookup failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to update project".to_string(),
+                )
+            })?
+            .ok_or((StatusCode::NOT_FOUND, "Project not found".to_string()))?;
+        if existing.github_repo.as_deref() != Some(new_repo) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Project-scoped API keys cannot change a project's linked GitHub repository; use a global API key or dashboard admin"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // Leave `github_repo` untouched via `COALESCE(NULL, github_repo)` for
+    // project-scoped keys to avoid a TOCTOU overwrite of a concurrent admin change.
+    let effective_github_repo = if is_scoped_key { None } else { github_repo };
+
+    db.update_project_settings(&project_id, effective_github_repo, source_root.as_deref())
         .await
         .map_err(|e| {
             tracing::error!(error = %e, %project_id, "Project update failed");

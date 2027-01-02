@@ -49,7 +49,11 @@ pub async fn health_page(
     let last_ingest = last_ingest_raw
         .map(|s| {
             chrono::DateTime::parse_from_rfc3339(&s)
-                .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+                .map(|dt| {
+                    dt.with_timezone(&chrono::Utc)
+                        .format("%Y-%m-%d %H:%M UTC")
+                        .to_string()
+                })
                 .unwrap_or(s)
         })
         .unwrap_or_else(|| "Never".into());
@@ -78,7 +82,9 @@ fn format_uptime(secs: u64) -> String {
         format!("{}d {}h {}m", days, hours, mins)
     } else if hours > 0 {
         format!("{}h {}m", hours, mins)
-    } else {
+    } else if mins > 0 {
         format!("{}m", mins)
+    } else {
+        format!("{}s", secs)
     }
 }

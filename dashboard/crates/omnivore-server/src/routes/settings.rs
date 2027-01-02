@@ -1,5 +1,6 @@
 #![allow(clippy::result_large_err)]
 
+use crate::routes::auth::{self, AuthPolicy};
 use crate::routes::csrf;
 use askama::Template;
 use axum::Form;
@@ -13,6 +14,12 @@ use omnivore_core::model::settings::GlobalSettings;
 use omnivore_core::model::webhook::Webhook;
 use omnivore_core::storage::Database;
 use serde::Deserialize;
+use std::collections::HashSet;
+
+const MAX_TAGS_PER_PROJECT: usize = 20;
+const MAX_TAG_LEN: usize = 32;
+const MAX_API_KEY_NAME_LEN: usize = 128;
+const MAX_RETENTION_SNAPSHOTS: i64 = 100_000;
 
 /// Body for form posts that carry nothing but the anti-CSRF token
 /// (delete buttons).
@@ -30,18 +37,90 @@ struct SettingsPage {
     settings: GlobalSettings,
     api_keys: Vec<ApiKey>,
     webhooks: Vec<Webhook>,
+    /// True when OAuth or `OMNIVORE_REQUIRE_API_KEY=true` already locks down
+    /// ingest even before any API keys are created.
+    auth_required_for_ingest: bool,
     /// Anti-CSRF token echoed into every form on the page.
     csrf_token: String,
 }
 
-/// Parse an optional percentage form field (e.g. `"80"`) into a finite clamped
-/// `0.0..=1.0` ratio. Rejects blank values, unparseable strings, and `NaN`/`Inf`.
-fn parse_pct_rate(raw: Option<&str>) -> Option<f64> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0))
+/// Parse an optional percentage form field (e.g. `"80"`) into a finite `0.0..=1.0`
+/// ratio. Empty/omitted fields return `Ok(None)`; malformed or out-of-range
+/// values return `Err(...)` instead of silently resetting or clearing settings.
+fn parse_pct_rate_strict(raw: Option<&str>) -> Result<Option<f64>, &'static str> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let v = s
+        .parse::<f64>()
+        .map_err(|_| "Threshold must be a number between 0 and 100")?;
+    if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+        return Err("Threshold must be a finite number between 0 and 100");
+    }
+    Ok(Some(v / 100.0))
+}
+
+fn parse_retention_strict(
+    raw: Option<&str>,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    let v = s
+        .parse::<i64>()
+        .map_err(|_| format!("Retention value must be an integer between {min} and {max}"))?;
+    if !(min..=max).contains(&v) {
+        return Err(format!("Retention value must be between {min} and {max}"));
+    }
+    Ok(v)
+}
+
+fn validate_api_key_name(raw: &str) -> Result<&str, &'static str> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > MAX_API_KEY_NAME_LEN {
+        return Err("API key name must be between 1 and 128 characters");
+    }
+    if name.chars().any(char::is_control) {
+        return Err("API key name must not contain control characters");
+    }
+    Ok(name)
+}
+
+fn normalize_and_validate_tags(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<&str> = Vec::new();
+    for part in s.split(',') {
+        let tag = part.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        if tag.len() > MAX_TAG_LEN {
+            return Err(format!("Each tag must be at most {MAX_TAG_LEN} bytes"));
+        }
+        if tag.chars().any(char::is_control) {
+            return Err("Tags must not contain control characters".to_string());
+        }
+        let lower = tag.to_ascii_lowercase();
+        if seen.insert(lower) {
+            if out.len() >= MAX_TAGS_PER_PROJECT {
+                return Err(format!(
+                    "Projects may have at most {MAX_TAGS_PER_PROJECT} tags"
+                ));
+            }
+            out.push(tag);
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out.join(", ")))
+    }
 }
 
 fn project_settings_redirect(project_id: &str) -> Redirect {
@@ -85,18 +164,36 @@ impl SettingsPage {
 
 pub async fn settings_page(
     State(db): State<Database>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     jar: CookieJar,
 ) -> Result<(CookieJar, Html<String>), StatusCode> {
     let (jar, csrf_token) = csrf::issue(jar);
-    let settings = db.get_global_settings().await.unwrap_or_default();
+    let settings = db.get_global_settings().await.map_err(|e| {
+        tracing::error!(error = %e, "Failed to load global settings");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
-    let api_keys = db.list_api_keys(None).await.unwrap_or_default();
-    let webhooks = db.list_webhooks(None).await.unwrap_or_default();
+    let api_keys = db.list_api_keys(None).await.map_err(|e| {
+        tracing::error!(error = %e, "Failed to list global API keys");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let webhooks = db.list_webhooks(None).await.map_err(|e| {
+        tracing::error!(error = %e, "Failed to list global webhooks");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    let effective_policy = policy
+        .map(|axum::Extension(p)| p)
+        .unwrap_or_else(AuthPolicy::from_env);
+    let auth_required_for_ingest = effective_policy.oauth_enabled()
+        || effective_policy.require_login_to_view
+        || effective_policy.require_api_key;
 
     let page = SettingsPage {
         settings,
         api_keys,
         webhooks,
+        auth_required_for_ingest,
         csrf_token,
     };
     let html = page
@@ -118,42 +215,59 @@ pub struct SaveSettingsForm {
     retention_summary: Option<String>,
 }
 
-fn csrf_enforced(policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>) -> bool {
+fn effective_policy(policy: Option<axum::Extension<AuthPolicy>>) -> AuthPolicy {
     policy
-        .map(|axum::Extension(p)| p.oauth_enabled())
-        .unwrap_or_else(crate::routes::auth::oauth_enabled)
+        .map(|axum::Extension(p)| p)
+        .unwrap_or_else(AuthPolicy::from_env)
+}
+
+fn csrf_enforced(policy: Option<axum::Extension<AuthPolicy>>) -> bool {
+    effective_policy(policy).oauth_enabled()
 }
 
 pub async fn save_settings(
     State(db): State<Database>,
-    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     jar: CookieJar,
     Form(form): Form<SaveSettingsForm>,
 ) -> Result<Redirect, Response> {
     csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
         .map_err(IntoResponse::into_response)?;
-    let line = parse_pct_rate(form.default_line_threshold.as_deref()).unwrap_or(0.8);
-    let branch = parse_pct_rate(form.default_branch_threshold.as_deref()).unwrap_or(0.8);
-    let line_warn = parse_pct_rate(form.default_line_warn_threshold.as_deref()).unwrap_or(0.5);
-    let branch_warn = parse_pct_rate(form.default_branch_warn_threshold.as_deref()).unwrap_or(0.5);
+    let line = parse_pct_rate_strict(form.default_line_threshold.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?
+        .unwrap_or(0.8);
+    let branch = parse_pct_rate_strict(form.default_branch_threshold.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?
+        .unwrap_or(0.8);
+    let line_warn = parse_pct_rate_strict(form.default_line_warn_threshold.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?
+        .unwrap_or(0.5);
+    let branch_warn = parse_pct_rate_strict(form.default_branch_warn_threshold.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?
+        .unwrap_or(0.5);
 
-    let retention_full = form
-        .retention_full
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<i64>().ok())
-        .map(|v| v.max(1))
-        .unwrap_or(30);
+    if line_warn > line || branch_warn > branch {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Warning threshold cannot exceed good threshold",
+        )
+            .into_response());
+    }
 
-    let retention_summary = form
-        .retention_summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<i64>().ok())
-        .map(|v| v.max(0))
-        .unwrap_or(60);
+    let retention_full = parse_retention_strict(
+        form.retention_full.as_deref(),
+        30,
+        1,
+        MAX_RETENTION_SNAPSHOTS,
+    )
+    .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+    let retention_summary = parse_retention_strict(
+        form.retention_summary.as_deref(),
+        60,
+        0,
+        MAX_RETENTION_SNAPSHOTS,
+    )
+    .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
 
     let settings = GlobalSettings {
         default_line_threshold: line,
@@ -332,23 +446,54 @@ pub struct ProjectThresholdForm {
 
 pub async fn save_project_thresholds(
     State(db): State<Database>,
-    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<ProjectThresholdForm>,
 ) -> Result<Redirect, Response> {
     csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
         .map_err(IntoResponse::into_response)?;
-    // Empty string = inherit global default (NULL in DB)
-    let line = parse_pct_rate(form.line_threshold.as_deref());
-    let branch = parse_pct_rate(form.branch_threshold.as_deref());
-    let line_warn = parse_pct_rate(form.line_warn_threshold.as_deref());
-    let branch_warn = parse_pct_rate(form.branch_warn_threshold.as_deref());
-    let patch = parse_pct_rate(form.patch_threshold.as_deref());
+    // Empty string = inherit global default (NULL in DB); malformed string = 400
+    let line = parse_pct_rate_strict(form.line_threshold.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+    let branch = parse_pct_rate_strict(form.branch_threshold.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+    let line_warn = parse_pct_rate_strict(form.line_warn_threshold.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+    let branch_warn = parse_pct_rate_strict(form.branch_warn_threshold.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+    let patch = parse_pct_rate_strict(form.patch_threshold.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+
+    if line.is_some() || line_warn.is_some() || branch.is_some() || branch_warn.is_some() {
+        let global = db
+            .get_global_settings()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        let eff_line = line.unwrap_or(global.default_line_threshold);
+        let eff_line_warn = line_warn.unwrap_or(global.default_line_warn_threshold);
+        if eff_line_warn > eff_line {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Line warning threshold cannot exceed effective good threshold",
+            )
+                .into_response());
+        }
+        let eff_branch = branch.unwrap_or(global.default_branch_threshold);
+        let eff_branch_warn = branch_warn.unwrap_or(global.default_branch_warn_threshold);
+        if eff_branch_warn > eff_branch {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Branch warning threshold cannot exceed effective good threshold",
+            )
+                .into_response());
+        }
+    }
 
     db.update_project_thresholds(&project_id, line, branch, line_warn, branch_warn, patch)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
 
     Ok(project_settings_redirect(&project_id))
 }
@@ -365,26 +510,20 @@ pub struct ProjectTagsForm {
 
 pub async fn save_project_tags(
     State(db): State<Database>,
-    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<ProjectTagsForm>,
 ) -> Result<Redirect, Response> {
     csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
         .map_err(IntoResponse::into_response)?;
-    let tags = form.tags.as_deref().filter(|s| !s.trim().is_empty());
-    // Normalize: trim each tag, remove empties
-    let normalized = tags.map(|s| {
-        s.split(',')
-            .map(|t| t.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ")
-    });
+    let normalized = normalize_and_validate_tags(form.tags.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
 
     db.update_project_tags(&project_id, normalized.as_deref())
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
 
     Ok(project_settings_redirect(&project_id))
 }
@@ -403,7 +542,7 @@ pub struct ProjectRatchetForm {
 
 pub async fn save_project_ratchet(
     State(db): State<Database>,
-    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<ProjectRatchetForm>,
@@ -412,12 +551,15 @@ pub async fn save_project_ratchet(
         .map_err(IntoResponse::into_response)?;
     let enabled = form.ratchet_enabled.as_deref() == Some("on");
 
-    let line_floor = parse_pct_rate(form.ratchet_line_floor.as_deref());
-    let branch_floor = parse_pct_rate(form.ratchet_branch_floor.as_deref());
+    let line_floor = parse_pct_rate_strict(form.ratchet_line_floor.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+    let branch_floor = parse_pct_rate_strict(form.ratchet_branch_floor.as_deref())
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
 
     db.update_project_ratchet(&project_id, enabled, line_floor, branch_floor)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
 
     Ok(project_settings_redirect(&project_id))
 }
@@ -435,12 +577,13 @@ pub struct ProjectRepositoryForm {
 
 pub async fn save_project_repository(
     State(db): State<Database>,
-    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<ProjectRepositoryForm>,
 ) -> Result<Redirect, Response> {
-    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
+    let policy = effective_policy(policy);
+    csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), policy.oauth_enabled())
         .map_err(IntoResponse::into_response)?;
 
     let github_repo = form
@@ -479,9 +622,43 @@ pub async fn save_project_repository(
         None => None,
     };
 
+    let existing = db
+        .get_project(&project_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+
+    // Changing a project's linked GitHub repository changes both which repo is
+    // authorized to use the server's `GITHUB_TOKEN` and who holds OAuth write
+    // control over the project. When OAuth is enabled, only dashboard admins
+    // may change `github_repo`; repo writers may still update `source_root`
+    // without touching `github_repo` (preventing TOCTOU overwrite of a
+    // concurrent admin change).
+    if policy.oauth_enabled() {
+        let is_admin = match auth::extract_user(&db, &jar).await {
+            Some(user) => auth::is_dashboard_admin_with_policy(&db, &policy, &user).await,
+            None => false,
+        };
+        if !is_admin {
+            if existing.github_repo.as_deref() != github_repo {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Only dashboard administrators may change a project's linked GitHub repository.",
+                )
+                    .into_response());
+            }
+            db.update_project_source_root(&project_id, source_root.as_deref())
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+                .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+            return Ok(project_settings_redirect(&project_id));
+        }
+    }
+
     db.set_project_repository(&project_id, github_repo, source_root.as_deref())
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
 
     Ok(project_settings_redirect(&project_id))
 }
@@ -490,7 +667,7 @@ pub async fn save_project_repository(
 
 pub async fn delete_project(
     State(db): State<Database>,
-    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<CsrfOnlyForm>,
@@ -529,16 +706,14 @@ impl ApiKeyCreatedPage {
 /// Create a global API key (not scoped to a project).
 pub async fn create_global_api_key(
     State(db): State<Database>,
-    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     jar: CookieJar,
     Form(form): Form<CreateApiKeyForm>,
 ) -> Result<Html<String>, Response> {
     csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
         .map_err(IntoResponse::into_response)?;
-    let name = form.name.trim();
-    if name.is_empty() {
-        return Err(StatusCode::BAD_REQUEST.into_response());
-    }
+    let name = validate_api_key_name(&form.name)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
 
     let key = db
         .create_api_key(name, None)
@@ -555,7 +730,7 @@ pub async fn create_global_api_key(
 /// Delete a global API key.
 pub async fn delete_global_api_key(
     State(db): State<Database>,
-    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path(key_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<CsrfOnlyForm>,
@@ -572,17 +747,20 @@ pub async fn delete_global_api_key(
 /// Create a project-scoped API key.
 pub async fn create_project_api_key(
     State(db): State<Database>,
-    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<CreateApiKeyForm>,
 ) -> Result<Html<String>, Response> {
     csrf::verify_with_enforced(&jar, form.csrf_token.as_deref(), csrf_enforced(policy))
         .map_err(IntoResponse::into_response)?;
-    let name = form.name.trim();
-    if name.is_empty() {
-        return Err(StatusCode::BAD_REQUEST.into_response());
-    }
+    let name = validate_api_key_name(&form.name)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+
+    db.get_project(&project_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
 
     let key = db
         .create_api_key(name, Some(&project_id))
@@ -599,7 +777,7 @@ pub async fn create_project_api_key(
 /// Delete a project-scoped API key.
 pub async fn delete_project_api_key(
     State(db): State<Database>,
-    policy: Option<axum::Extension<crate::routes::auth::AuthPolicy>>,
+    policy: Option<axum::Extension<AuthPolicy>>,
     Path((project_id, key_id)): Path<(String, String)>,
     jar: CookieJar,
     Form(form): Form<CsrfOnlyForm>,

@@ -142,6 +142,9 @@ impl FileCoveragePage {
     fn encoded_file_path(&self) -> String {
         omnivore_core::validation::percent_encode_path(&self.file_path)
     }
+    fn can_fetch_source(&self) -> bool {
+        !omnivore_core::validation::has_url_dot_segments(&self.file_path)
+    }
     fn encoded_target(&self) -> String {
         url_encode_query(&self.target)
     }

@@ -210,7 +210,7 @@
       <tbody>
         {% for h in self.hotspots() %}
         <tr>
-          <td><a href="/projects/{{ self.encoded_project_id() }}/files/{{ self.encoded_path(h.path) }}{{ self.series_query(h.target, h.source) }}" class="file-path">{{ h.path }}</a></td>
+          <td>{% if self.is_linkable_path(h.path) %}<a href="/projects/{{ self.encoded_project_id() }}/files/{{ self.encoded_path(h.path) }}{{ self.series_query(h.target, h.source) }}" class="file-path">{{ h.path }}</a>{% else %}<span class="file-path">{{ h.path }}</span>{% endif %}</td>
           <td><span class="hotspot-uncovered">{{ h.uncovered_lines }}</span> <span class="hotspot-total">/ {{ h.total_lines }}</span></td>
           <td><span style="font-weight:600;color:{{ self.rate_color(h.line_rate) }}">{{ self.fmt_pct(h.line_rate) }}%</span></td>
           <td><div class="coverage-bar"><div class="coverage-bar-fill" style="width:{{ self.fmt_pct(h.line_rate) }}%;--rate:{{ h.line_rate }};"></div></div></td>
