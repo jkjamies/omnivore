@@ -29,13 +29,23 @@ pub fn api_key_required() -> bool {
 /// (e.g. wrong scheme, extra tokens, or empty token) instead of silently
 /// treating it as unauthenticated in open mode.
 pub fn extract_api_key_strict(headers: &HeaderMap) -> Result<Option<&str>, ApiAuthError> {
-    if let Some(raw) = headers
-        .get("X-API-Key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(Some(raw));
+    if let Some(val) = headers.get("X-API-Key") {
+        let s = val
+            .to_str()
+            .map_err(|_| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    "Malformed X-API-Key header".to_string(),
+                )
+            })?
+            .trim();
+        if s.is_empty() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Empty X-API-Key header".to_string(),
+            ));
+        }
+        return Ok(Some(s));
     }
     if let Some(val) = headers.get(axum::http::header::AUTHORIZATION) {
         let s = val.to_str().map_err(|_| {
@@ -79,12 +89,14 @@ async fn validate_presented_key(db: &Database, raw_key: &str) -> Result<ApiKey, 
     key.ok_or_else(|| (StatusCode::UNAUTHORIZED, "Invalid API key".to_string()))
 }
 
-/// Authenticate a write request (`POST /api/v1/ingest/coverage`, project writes).
+/// Authenticate a write request (`POST /api/v1/ingest/coverage`).
 ///
 /// Accepts `X-API-Key` or `Authorization: Bearer <key>`. Any presented key is
 /// always validated (rejecting invalid/revoked keys even if no keys exist in DB).
 /// Returns `Ok(None)` only when no key was presented and the instance is in open
-/// mode (no API keys exist and `OMNIVORE_REQUIRE_API_KEY` is not enabled).
+/// mode (no API keys exist, GitHub OAuth is not enabled,
+/// `OMNIVORE_REQUIRE_API_KEY` is not enabled, and
+/// `OMNIVORE_REQUIRE_LOGIN_TO_VIEW` is not enabled).
 pub async fn authenticate_write(
     db: &Database,
     headers: &HeaderMap,
@@ -103,6 +115,8 @@ pub async fn authenticate_write_with_policy(
     }
 
     let required = policy.require_api_key
+        || policy.oauth_enabled()
+        || policy.require_login_to_view
         || db.any_api_keys_exist().await.map_err(|e| {
             tracing::error!(error = %e, "API key lookup failed");
             (
@@ -125,12 +139,46 @@ pub async fn authenticate_write_with_policy(
     ))
 }
 
+/// Authenticate privileged project-management mutations (`POST /api/v1/projects`,
+/// `PATCH /api/v1/projects/{id}`).
+///
+/// Fails closed whenever `OMNIVORE_REQUIRE_API_KEY=true`, GitHub OAuth is
+/// enabled, `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` is set, or any API keys exist.
+pub async fn authenticate_project_write_with_policy(
+    db: &Database,
+    policy: &AuthPolicy,
+    headers: &HeaderMap,
+) -> Result<Option<ApiKey>, ApiAuthError> {
+    if let Some(raw_key) = extract_api_key_strict(headers)? {
+        return validate_presented_key(db, raw_key).await.map(Some);
+    }
+
+    let required = policy.require_api_key
+        || policy.oauth_enabled()
+        || policy.require_login_to_view
+        || db.any_api_keys_exist().await.map_err(|e| {
+            tracing::error!(error = %e, "API key lookup failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            )
+        })?;
+
+    if required {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Missing API key (provide X-API-Key or Authorization: Bearer <key>)".to_string(),
+        ));
+    }
+
+    Ok(None)
+}
+
 /// Authenticate `/api/v1/webhooks` machine API requests.
 ///
-/// Stricter than ingest open-mode: if GitHub OAuth is enabled OR
-/// `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` is set, unauthenticated access is
-/// NEVER allowed (even if no API keys exist yet or OAuth is misconfigured),
-/// preventing an unauthenticated caller from reading, registering, or deleting
+/// Fails closed whenever `OMNIVORE_REQUIRE_API_KEY=true`, GitHub OAuth is
+/// enabled, `OMNIVORE_REQUIRE_LOGIN_TO_VIEW=true` is set, or any API keys exist,
+/// preventing unauthenticated callers from reading, registering, or deleting
 /// webhooks on a locked-down dashboard.
 pub async fn authenticate_webhook_api(
     db: &Database,

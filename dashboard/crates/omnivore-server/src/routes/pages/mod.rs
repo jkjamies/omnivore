@@ -63,7 +63,10 @@ impl TargetSnapshot {
 
         let prev_files: std::collections::HashMap<String, (f64, f64)> = prev
             .and_then(|p| p.files_json.as_ref())
-            .and_then(|json| serde_json::from_str::<Vec<FileCoverage>>(json).ok())
+            .and_then(|json| {
+                serde_json::from_str::<Vec<omnivore_core::model::coverage::FileRateSummary>>(json)
+                    .ok()
+            })
             .map(|pf| {
                 pf.into_iter()
                     .map(|f| (normalize_tree_path(&f.path), (f.line_rate, f.branch_rate)))
@@ -493,17 +496,39 @@ fn sanitize_rate(r: f64) -> f64 {
     }
 }
 
+/// Maximum directory depth preserved in the UI file tree. Pathological inputs
+/// deeper than this fold remaining parent directories into a single segment so
+/// neither tree building nor HTML rendering can produce excessive nesting.
+const MAX_TREE_DEPTH: usize = 64;
+
 /// Split a file path into non-empty path segments, normalizing Windows
 /// backslashes and skipping empty/`"."` segments so leading slashes, `//`, or
 /// trailing slashes can never cause infinite recursion or empty directory nodes.
-fn path_segments(path: &str) -> Vec<&str> {
-    path.split(['/', '\\'])
+fn path_segments(path: &str) -> Vec<std::borrow::Cow<'_, str>> {
+    let raw: Vec<&str> = path
+        .split(['/', '\\'])
         .filter(|seg| !seg.is_empty() && *seg != ".")
-        .collect()
+        .collect();
+    if raw.len() <= MAX_TREE_DEPTH + 1 {
+        return raw.into_iter().map(std::borrow::Cow::Borrowed).collect();
+    }
+    let last = *raw.last().expect("non-empty");
+    let mut folded: Vec<std::borrow::Cow<'_, str>> = raw[..MAX_TREE_DEPTH - 1]
+        .iter()
+        .map(|s| std::borrow::Cow::Borrowed(*s))
+        .collect();
+    folded.push(std::borrow::Cow::Owned(
+        raw[MAX_TREE_DEPTH - 1..raw.len() - 1].join("/"),
+    ));
+    folded.push(std::borrow::Cow::Borrowed(last));
+    folded
 }
 
 fn normalize_tree_path(path: &str) -> String {
-    path_segments(path).join("/")
+    path.split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[derive(Default)]
@@ -572,22 +597,24 @@ pub fn build_file_tree(
         }
         // Deduplicate identical normalized paths so duplicate entries in a
         // snapshot are not double-counted in directory totals.
-        let norm_key = segs.join("/");
+        let norm_key = normalize_tree_path(&f.path);
         if !seen_paths.insert(norm_key.clone()) {
             continue;
         }
 
         let (file_name, dir_segs) = segs.split_last().expect("non-empty segments");
         let mut cursor = &mut root;
-        for &seg in dir_segs {
-            cursor = cursor.subdirs.entry(seg.to_string()).or_default();
+        for seg in dir_segs {
+            cursor = cursor.subdirs.entry(seg.as_ref().to_string()).or_default();
         }
-        cursor.leaves.push(((*file_name).to_string(), norm_key, f));
+        cursor
+            .leaves
+            .push((file_name.as_ref().to_string(), norm_key, f));
     }
 
     let mut nodes = Vec::with_capacity(root.subdirs.len() + root.leaves.len());
     for (dir_name, sub) in root.subdirs {
-        let (node, _) = finalize_dir_node(dir_name, "", sub, prev_rates);
+        let (node, _) = finalize_dir_node_iterative(dir_name, "", sub, prev_rates);
         nodes.push(node);
     }
     root.leaves.sort_by(|a, b| a.0.cmp(&b.0));
@@ -664,14 +691,21 @@ fn make_leaf_node(
     (node, agg)
 }
 
-fn finalize_dir_node(
+struct DirFrame<'a> {
+    dir_name: String,
+    full_dir: String,
+    remaining_subdirs: std::collections::btree_map::IntoIter<String, DirTrie<'a>>,
+    leaves: Vec<(String, String, &'a FileCoverage)>,
+    children: Vec<FileTreeNode>,
+    agg: DirAgg,
+}
+
+fn collapse_dir_frame<'a>(
     mut dir_name: String,
     parent_path: &str,
-    mut trie: DirTrie<'_>,
-    prev_rates: &std::collections::HashMap<String, (f64, f64)>,
-) -> (FileTreeNode, DirAgg) {
-    // Collapse single-child directory chains iteratively (e.g. `src/main/kotlin`)
-    // without risking deep recursion.
+    mut trie: DirTrie<'a>,
+) -> DirFrame<'a> {
+    // Collapse single-child directory chains iteratively (e.g. `src/main/kotlin`).
     while trie.subdirs.len() == 1 && trie.leaves.is_empty() {
         let (sub_name, sub_trie) = trie.subdirs.into_iter().next().unwrap();
         dir_name.push('/');
@@ -685,71 +719,105 @@ fn finalize_dir_node(
         format!("{parent_path}/{dir_name}")
     };
 
-    let mut children = Vec::with_capacity(trie.subdirs.len() + trie.leaves.len());
-    let mut agg = DirAgg::default();
-
-    for (sub_name, sub_trie) in trie.subdirs {
-        let (child_node, child_agg) = finalize_dir_node(sub_name, &full_dir, sub_trie, prev_rates);
-        agg.merge(child_agg);
-        children.push(child_node);
+    let cap = trie.subdirs.len() + trie.leaves.len();
+    DirFrame {
+        dir_name,
+        full_dir,
+        remaining_subdirs: trie.subdirs.into_iter(),
+        leaves: trie.leaves,
+        children: Vec::with_capacity(cap),
+        agg: DirAgg::default(),
     }
+}
 
-    trie.leaves.sort_by(|a, b| a.0.cmp(&b.0));
-    for (file_name, norm_key, f) in trie.leaves {
-        let (leaf_node, leaf_agg) = make_leaf_node(file_name, &norm_key, f, prev_rates);
-        agg.merge(leaf_agg);
-        children.push(leaf_node);
+/// Finalize a directory trie into a [`FileTreeNode`] using an explicit heap
+/// stack so even deeply branching comb structures (`a/x`, `a/a/x`, …) can never
+/// overflow a Tokio worker thread's call stack.
+fn finalize_dir_node_iterative(
+    dir_name: String,
+    parent_path: &str,
+    trie: DirTrie<'_>,
+    prev_rates: &std::collections::HashMap<String, (f64, f64)>,
+) -> (FileTreeNode, DirAgg) {
+    let mut stack = vec![collapse_dir_frame(dir_name, parent_path, trie)];
+
+    loop {
+        let next_child = stack.last_mut().and_then(|frame| {
+            frame
+                .remaining_subdirs
+                .next()
+                .map(|(sub_name, sub_trie)| (sub_name, sub_trie, frame.full_dir.clone()))
+        });
+
+        if let Some((sub_name, sub_trie, parent_full_dir)) = next_child {
+            stack.push(collapse_dir_frame(sub_name, &parent_full_dir, sub_trie));
+            continue;
+        }
+
+        let mut frame = stack.pop().expect("non-empty dir frame stack");
+        frame.leaves.sort_by(|a, b| a.0.cmp(&b.0));
+        for (file_name, norm_key, f) in frame.leaves {
+            let (leaf_node, leaf_agg) = make_leaf_node(file_name, &norm_key, f, prev_rates);
+            frame.agg.merge(leaf_agg);
+            frame.children.push(leaf_node);
+        }
+
+        let agg = frame.agg;
+        let line_rate = if agg.lines_total > 0 {
+            agg.lines_covered as f64 / agg.lines_total as f64
+        } else {
+            0.0
+        };
+
+        // Weight branch coverage by the number of branches, not by the number of
+        // files. Reports produced before per-file branch counts existed carry no
+        // totals; there the unweighted mean is the only thing available, so fall
+        // back to it rather than showing 0%.
+        let branch_rate = if agg.branches_total > 0 {
+            agg.branches_covered as f64 / agg.branches_total as f64
+        } else if agg.has_positive_branch_rate && agg.file_count > 0 {
+            agg.fallback_branch_rate_sum / agg.file_count as f64
+        } else {
+            0.0
+        };
+
+        let line_delta = if agg.line_delta_weight > 0.0 {
+            Some(agg.line_delta_weighted / agg.line_delta_weight)
+        } else if agg.lines_total == 0 && agg.fallback_line_delta_count > 0 {
+            Some(agg.fallback_line_delta_sum / agg.fallback_line_delta_count as f64)
+        } else {
+            None
+        }
+        .filter(|d| d.is_finite());
+
+        let branch_delta = if agg.branch_delta_weight > 0.0 {
+            Some(agg.branch_delta_weighted / agg.branch_delta_weight)
+        } else if agg.branches_total == 0 && agg.fallback_branch_delta_count > 0 {
+            Some(agg.fallback_branch_delta_sum / agg.fallback_branch_delta_count as f64)
+        } else {
+            None
+        }
+        .filter(|d| d.is_finite());
+
+        let node = FileTreeNode {
+            name: frame.dir_name,
+            full_path: frame.full_dir,
+            is_dir: true,
+            children: frame.children,
+            line_rate: sanitize_rate(line_rate),
+            branch_rate: sanitize_rate(branch_rate),
+            file_count: agg.file_count,
+            line_delta,
+            branch_delta,
+        };
+
+        if let Some(parent) = stack.last_mut() {
+            parent.agg.merge(agg);
+            parent.children.push(node);
+        } else {
+            return (node, agg);
+        }
     }
-
-    let line_rate = if agg.lines_total > 0 {
-        agg.lines_covered as f64 / agg.lines_total as f64
-    } else {
-        0.0
-    };
-
-    // Weight branch coverage by the number of branches, not by the number of
-    // files. Reports produced before per-file branch counts existed carry no
-    // totals; there the unweighted mean is the only thing available, so fall
-    // back to it rather than showing 0%.
-    let branch_rate = if agg.branches_total > 0 {
-        agg.branches_covered as f64 / agg.branches_total as f64
-    } else if agg.has_positive_branch_rate && agg.file_count > 0 {
-        agg.fallback_branch_rate_sum / agg.file_count as f64
-    } else {
-        0.0
-    };
-
-    let line_delta = if agg.line_delta_weight > 0.0 {
-        Some(agg.line_delta_weighted / agg.line_delta_weight)
-    } else if agg.lines_total == 0 && agg.fallback_line_delta_count > 0 {
-        Some(agg.fallback_line_delta_sum / agg.fallback_line_delta_count as f64)
-    } else {
-        None
-    }
-    .filter(|d| d.is_finite());
-
-    let branch_delta = if agg.branch_delta_weight > 0.0 {
-        Some(agg.branch_delta_weighted / agg.branch_delta_weight)
-    } else if agg.branches_total == 0 && agg.fallback_branch_delta_count > 0 {
-        Some(agg.fallback_branch_delta_sum / agg.fallback_branch_delta_count as f64)
-    } else {
-        None
-    }
-    .filter(|d| d.is_finite());
-
-    let node = FileTreeNode {
-        name: dir_name,
-        full_path: full_dir,
-        is_dir: true,
-        children,
-        line_rate: sanitize_rate(line_rate),
-        branch_rate: sanitize_rate(branch_rate),
-        file_count: agg.file_count,
-        line_delta,
-        branch_delta,
-    };
-
-    (node, agg)
 }
 
 #[cfg(test)]

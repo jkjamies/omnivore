@@ -447,14 +447,19 @@ pub fn format_payload(format: WebhookFormat, event: &CoverageAlertEvent) -> serd
     }
 }
 
+/// Maximum time spent resolving DNS for a webhook host before failing the
+/// delivery, preventing stalled resolvers from pinning concurrency permits.
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Resolve and verify every IP returned for a webhook host, returning the
 /// validated socket addresses so the HTTP client pins them directly (blocking
 /// DNS rebinding TOCTOU).
 async fn resolve_and_validate_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let lookup = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
-        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?
-        .collect();
+        .map_err(|_| format!("DNS resolution timed out for '{host}'"))?
+        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
+    let addrs: Vec<SocketAddr> = lookup.collect();
 
     if addrs.is_empty() {
         return Err(format!("DNS resolution returned no addresses for '{host}'"));
@@ -564,6 +569,39 @@ pub async fn send_webhook(
 /// Process-wide cap on concurrent outbound webhook deliveries across all ingests.
 static WEBHOOK_CONCURRENCY: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(16)));
+
+/// Process-wide cap on queued background webhook dispatch tasks so ingest
+/// bursts cannot accumulate unbounded detached tasks in memory.
+const MAX_PENDING_WEBHOOK_DISPATCHES: usize = 64;
+static WEBHOOK_DISPATCH_QUEUE: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_PENDING_WEBHOOK_DISPATCHES)));
+
+/// Spawn a background webhook dispatch bounded by [`MAX_PENDING_WEBHOOK_DISPATCHES`].
+///
+/// Returns `true` if accepted or `false` if the queue is saturated (in which
+/// case the dispatch is dropped with a warning to protect server memory).
+pub fn spawn_bounded_dispatch(
+    db: Database,
+    project_id: String,
+    events: Vec<CoverageAlertEvent>,
+) -> bool {
+    if events.is_empty() {
+        return true;
+    }
+    let Ok(permit) = WEBHOOK_DISPATCH_QUEUE.clone().try_acquire_owned() else {
+        tracing::warn!(
+            %project_id,
+            max_pending = MAX_PENDING_WEBHOOK_DISPATCHES,
+            "Dropping webhook dispatch because background queue is saturated"
+        );
+        return false;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        dispatch_for_events(&db, &project_id, &events).await;
+    });
+    true
+}
 
 /// Find matching global + project-scoped webhooks and deliver all matching
 /// events concurrently under the process-wide concurrency cap.

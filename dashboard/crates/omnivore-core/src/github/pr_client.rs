@@ -108,13 +108,12 @@ impl GitHubClient {
 
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_error_snippet(resp).await;
                 return Err(format!("GitHub API returned {status}: {body}"));
             }
 
-            let comments: Vec<CommentListItem> = resp
-                .json()
-                .await
+            let bytes = read_body_capped(resp, MAX_PR_API_BYTES).await?;
+            let comments: Vec<CommentListItem> = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("Failed to parse comments: {e}"))?;
 
             if let Some(found) = comments
@@ -150,7 +149,7 @@ impl GitHubClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_snippet(resp).await;
             return Err(format!("GitHub API returned {status}: {body}"));
         }
 
@@ -174,7 +173,7 @@ impl GitHubClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_snippet(resp).await;
             return Err(format!("GitHub API returned {status}: {body}"));
         }
 
@@ -208,13 +207,12 @@ impl GitHubClient {
 
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_error_snippet(resp).await;
                 return Err(format!("GitHub API returned {status}: {body}"));
             }
 
-            let files: Vec<PrFileItem> = resp
-                .json()
-                .await
+            let bytes = read_body_capped(resp, MAX_PR_API_BYTES).await?;
+            let files: Vec<PrFileItem> = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("Failed to parse PR files: {e}"))?;
 
             let count = files.len();
@@ -281,12 +279,57 @@ impl GitHubClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_snippet(resp).await;
             return Err(format!("GitHub API returned {status}: {body}"));
         }
 
         Ok(())
     }
+}
+
+const MAX_PR_API_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+async fn read_body_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(format!(
+            "GitHub API response exceeded {max_bytes}-byte limit"
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read GitHub API response: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "GitHub API response exceeded {max_bytes}-byte limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_error_snippet(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[derive(Deserialize)]

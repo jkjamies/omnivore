@@ -262,11 +262,19 @@ pub fn generate_comment_full(
         }
     }
 
-    // Dashboard link
-    if let Some(url) = dashboard_url {
+    // Dashboard link — only emit safe http(s) URLs with parens/whitespace encoded
+    // so direct callers cannot inject non-HTTP schemes or break Markdown links.
+    if let Some(url) = dashboard_url.map(str::trim)
+        && (url.starts_with("https://") || url.starts_with("http://"))
+    {
+        let safe_base = url
+            .trim_end_matches('/')
+            .replace('(', "%28")
+            .replace(')', "%29")
+            .replace([' ', '\t', '\r', '\n'], "");
         let project_url = format!(
             "{}/projects/{}",
-            url.trim_end_matches('/'),
+            safe_base,
             percent_encode_path_segment(&current.project_id)
         );
         md.push_str(&format!(

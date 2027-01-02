@@ -44,6 +44,35 @@ pub struct ProjectDetailPage {
     line_warn_threshold: f64,
     branch_warn_threshold: f64,
     activity: Vec<ActivityEntry>,
+    hotspots: Vec<HotspotFile>,
+}
+
+fn compute_hotspots(targets: &[TargetSnapshot]) -> Vec<HotspotFile> {
+    let mut all: Vec<HotspotFile> = Vec::new();
+    for t in targets {
+        for f in &t.files {
+            let total = f.lines.len() as i64;
+            let covered = f.lines.iter().filter(|l| l.hit_count > 0).count() as i64;
+            let uncovered = total - covered;
+            if uncovered > 0 {
+                all.push(HotspotFile {
+                    path: f.path.clone(),
+                    target: t.target.clone(),
+                    source: t.source.clone(),
+                    line_rate: f.line_rate,
+                    uncovered_lines: uncovered,
+                    total_lines: total,
+                });
+            }
+        }
+    }
+    all.sort_by(|a, b| {
+        b.uncovered_lines
+            .cmp(&a.uncovered_lines)
+            .then_with(|| a.line_rate.total_cmp(&b.line_rate))
+    });
+    all.truncate(15);
+    all
 }
 
 fn truncate_sha(sha: &str) -> &str {
@@ -94,32 +123,8 @@ impl ProjectDetailPage {
             .collect();
         super::json_for_script(&datasets, "[]")
     }
-    fn hotspots(&self) -> Vec<HotspotFile> {
-        let mut all: Vec<HotspotFile> = Vec::new();
-        for t in &self.targets {
-            for f in &t.files {
-                let total = f.lines.len() as i64;
-                let covered = f.lines.iter().filter(|l| l.hit_count > 0).count() as i64;
-                let uncovered = total - covered;
-                if uncovered > 0 {
-                    all.push(HotspotFile {
-                        path: f.path.clone(),
-                        target: t.target.clone(),
-                        source: t.source.clone(),
-                        line_rate: f.line_rate,
-                        uncovered_lines: uncovered,
-                        total_lines: total,
-                    });
-                }
-            }
-        }
-        all.sort_by(|a, b| {
-            b.uncovered_lines
-                .cmp(&a.uncovered_lines)
-                .then_with(|| a.line_rate.total_cmp(&b.line_rate))
-        });
-        all.truncate(15);
-        all
+    fn hotspots(&self) -> &[HotspotFile] {
+        &self.hotspots
     }
     fn series_query(&self, target: &str, source: &str) -> String {
         format!(
@@ -149,12 +154,7 @@ impl ProjectDetailPage {
             .unwrap_or_else(|| "—".to_string())
     }
     fn has_hotspots(&self) -> bool {
-        self.targets.iter().any(|t| {
-            t.files.iter().any(|f| {
-                let covered = f.lines.iter().filter(|l| l.hit_count > 0).count();
-                covered < f.lines.len()
-            })
-        })
+        !self.hotspots.is_empty()
     }
 
     fn render_file_tree(
@@ -170,15 +170,27 @@ impl ProjectDetailPage {
         html
     }
 
+    /// Render the file tree table rows iteratively using an explicit heap stack
+    /// so deeply nested trees can never overflow the worker thread's call stack.
     fn render_file_tree_inner(
         &self,
         nodes: &[FileTreeNode],
-        depth: usize,
-        parent_id: &str,
+        initial_depth: usize,
+        initial_parent_id: &str,
         series_query: &str,
         html: &mut String,
     ) {
-        for node in nodes {
+        let encoded_project_id = html_escape(
+            &omnivore_core::validation::percent_encode_path_segment(&self.project.id),
+        );
+        let escaped_series_query = html_escape(series_query);
+
+        let mut stack: Vec<(&FileTreeNode, usize, String)> = Vec::with_capacity(nodes.len());
+        for node in nodes.iter().rev() {
+            stack.push((node, initial_depth, initial_parent_id.to_string()));
+        }
+
+        while let Some((node, depth, parent_id)) = stack.pop() {
             let line_color = rate_color_with_threshold(
                 node.line_rate,
                 self.line_threshold,
@@ -189,7 +201,7 @@ impl ProjectDetailPage {
                 self.branch_threshold,
                 self.branch_warn_threshold,
             );
-            let indent_px = depth * 20 + 12;
+            let indent_px = depth.saturating_mul(20).saturating_add(12);
             let delta_html = fmt_delta_html(node.line_delta);
             let branch_delta_html = fmt_delta_html(node.branch_delta);
 
@@ -226,7 +238,10 @@ impl ProjectDetailPage {
                     fmt_pct_val(node.line_rate), node.line_rate,
                 ));
                 html.push_str("</tr>");
-                self.render_file_tree_inner(&node.children, depth + 1, &dir_id, series_query, html);
+
+                for child in node.children.iter().rev() {
+                    stack.push((child, depth + 1, dir_id.clone()));
+                }
             } else {
                 let hidden = if depth == 0 {
                     ""
@@ -242,13 +257,11 @@ impl ProjectDetailPage {
                 html.push_str(&format!(
                     r#"<td style="padding-left:{}px;"><a href="/projects/{}/files/{}{}" class="file-path">{}</a></td>"#,
                     indent_px,
-                    html_escape(&omnivore_core::validation::percent_encode_path_segment(
-                        &self.project.id
-                    )),
+                    encoded_project_id,
                     html_escape(&omnivore_core::validation::percent_encode_path(
                         &node.full_path
                     )),
-                    html_escape(series_query),
+                    escaped_series_query,
                     html_escape(&node.name),
                 ));
                 html.push_str(&format!(
@@ -329,63 +342,80 @@ pub async fn project_detail_page(
             .unwrap_or_default(),
     };
 
-    let mut targets = Vec::with_capacity(series.len());
-    for (tname, sname) in &series {
-        // Fetch the newest 2 full snapshots (current tree + file deltas) and
-        // the 30-point summary trend concurrently per series.
-        let recent_fut = async {
-            match selected_branch.as_deref() {
-                Some(branch) => db
-                    .get_snapshots_for_project_by_series_and_branch(
-                        &project_id,
-                        tname,
-                        sname,
-                        branch,
-                        2,
-                    )
-                    .await
-                    .unwrap_or_default(),
-                None => db
-                    .get_snapshots_for_project_by_series(&project_id, tname, sname, 2)
-                    .await
-                    .unwrap_or_default(),
-            }
-        };
-        let trend_fut = async {
-            match selected_branch.as_deref() {
-                Some(branch) => db
-                    .get_snapshot_summaries_by_series_and_branch(
-                        &project_id,
-                        tname,
-                        sname,
-                        branch,
-                        30,
-                    )
-                    .await
-                    .unwrap_or_default(),
-                None => db
-                    .get_snapshot_summaries_by_series(&project_id, tname, sname, 30)
-                    .await
-                    .unwrap_or_default(),
-            }
-        };
-        let (recent_full, trend_snaps) = tokio::join!(recent_fut, trend_fut);
-        if let Some(snap) = recent_full.first() {
-            let prev = recent_full.get(1);
-            let mut trend: Vec<TrendEntry> = trend_snaps
-                .iter()
-                .map(|s| TrendEntry {
-                    line_rate: s.line_rate,
-                    branch_rate: s.branch_rate,
-                    created_at: s.created_at.to_rfc3339(),
-                })
-                .collect();
-            trend.reverse();
-            targets.push(TargetSnapshot::from_snapshot(snap, prev, trend));
+    // Fetch all series' newest 2 full snapshots and 30-point trends concurrently
+    // via JoinSet while preserving the deterministic `series` display order.
+    let mut series_tasks = tokio::task::JoinSet::new();
+    for (idx, (tname, sname)) in series.iter().enumerate() {
+        let db = db.clone();
+        let project_id = project_id.clone();
+        let tname = tname.clone();
+        let sname = sname.clone();
+        let branch = selected_branch.clone();
+        series_tasks.spawn(async move {
+            let recent_fut = async {
+                match branch.as_deref() {
+                    Some(b) => db
+                        .get_snapshots_for_project_by_series_and_branch(
+                            &project_id,
+                            &tname,
+                            &sname,
+                            b,
+                            2,
+                        )
+                        .await
+                        .unwrap_or_default(),
+                    None => db
+                        .get_snapshots_for_project_by_series(&project_id, &tname, &sname, 2)
+                        .await
+                        .unwrap_or_default(),
+                }
+            };
+            let trend_fut = async {
+                match branch.as_deref() {
+                    Some(b) => db
+                        .get_snapshot_summaries_by_series_and_branch(
+                            &project_id,
+                            &tname,
+                            &sname,
+                            b,
+                            30,
+                        )
+                        .await
+                        .unwrap_or_default(),
+                    None => db
+                        .get_snapshot_summaries_by_series(&project_id, &tname, &sname, 30)
+                        .await
+                        .unwrap_or_default(),
+                }
+            };
+            let (recent_full, trend_snaps) = tokio::join!(recent_fut, trend_fut);
+            let target_snap = recent_full.first().map(|snap| {
+                let prev = recent_full.get(1);
+                let mut trend: Vec<TrendEntry> = trend_snaps
+                    .iter()
+                    .map(|s| TrendEntry {
+                        line_rate: s.line_rate,
+                        branch_rate: s.branch_rate,
+                        created_at: s.created_at.to_rfc3339(),
+                    })
+                    .collect();
+                trend.reverse();
+                TargetSnapshot::from_snapshot(snap, prev, trend)
+            });
+            (idx, target_snap)
+        });
+    }
+    let mut ordered_targets: Vec<Option<TargetSnapshot>> =
+        (0..series.len()).map(|_| None).collect();
+    while let Some(res) = series_tasks.join_next().await {
+        if let Ok((idx, Some(ts))) = res {
+            ordered_targets[idx] = Some(ts);
         }
     }
+    let targets: Vec<TargetSnapshot> = ordered_targets.into_iter().flatten().collect();
 
     let composite = compute_composite(&targets);
+    let hotspots = compute_hotspots(&targets);
 
     // Build deduplicated snapshot list for export modal without reading files_json
     let all_snaps = db
@@ -526,6 +556,7 @@ pub async fn project_detail_page(
         line_warn_threshold,
         branch_warn_threshold,
         activity,
+        hotspots,
     };
     let html = page
         .render()

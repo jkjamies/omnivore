@@ -126,13 +126,17 @@ impl CoverageFormat {
             Some(Self::Lcov)
         } else if trimmed.starts_with("mode:") {
             Some(Self::GoCoverprofile)
-        } else if is_jacoco_xml(trimmed) {
-            // JaCoCo and Kover XML are structurally identical, so detection can't
-            // tell them apart — default provenance to plain JaCoCo. Callers who
-            // want the report attributed to Kover pass `?format=kover` explicitly.
-            Some(Self::Jacoco)
-        } else if is_cobertura_xml(trimmed) {
-            Some(Self::Cobertura)
+        } else if let Some(root) = xml_root_element(trimmed) {
+            if starts_with_xml_tag(root, "report") {
+                // JaCoCo and Kover XML are structurally identical, so detection can't
+                // tell them apart — default provenance to plain JaCoCo. Callers who
+                // want the report attributed to Kover pass `?format=kover` explicitly.
+                Some(Self::Jacoco)
+            } else if starts_with_xml_tag(root, "coverage") {
+                Some(Self::Cobertura)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -167,24 +171,23 @@ fn suffix_window(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
-fn xml_head(trimmed: &str) -> Option<&str> {
+fn starts_with_xml_tag(s: &str, tag: &str) -> bool {
+    let Some(rest) = s.strip_prefix('<').and_then(|r| r.strip_prefix(tag)) else {
+        return false;
+    };
+    rest.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+}
+
+/// Strip leading UTF-8 BOM, XML declarations, comments, and DOCTYPE prologs and
+/// return the root element slice if the input starts with XML markup.
+fn xml_root_element(trimmed: &str) -> Option<&str> {
     let trimmed = trimmed.trim_start_matches('\u{feff}').trim_start();
     if !trimmed.starts_with('<') {
         return None;
     }
-    Some(prefix_window(trimmed, 512))
-}
-
-/// Recognize a JaCoCo-compatible XML report (as emitted by JaCoCo and Kover's
-/// `koverXmlReport`). Matches the JaCoCo DTD public identifier or a `<report>`
-/// root element, tolerating a leading XML declaration and/or DOCTYPE.
-fn is_jacoco_xml(trimmed: &str) -> bool {
-    xml_head(trimmed).is_some_and(|head| head.contains("//JACOCO//DTD") || head.contains("<report"))
-}
-
-/// Recognize a Cobertura XML report (`<coverage ...>` root or Cobertura DTD).
-fn is_cobertura_xml(trimmed: &str) -> bool {
-    xml_head(trimmed).is_some_and(|head| head.contains("cobertura") || head.contains("<coverage"))
+    Some(strip_xml_prolog(trimmed))
 }
 
 /// Compute a safe coverage ratio in `0.0..=1.0`, returning `0.0` when `total <= 0`.

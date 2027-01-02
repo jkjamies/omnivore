@@ -13,20 +13,28 @@ async fn test_db() -> Database {
 
 /// Helper: make a request and return (status, body bytes).
 async fn send(db: Database, mut req: Request<Body>) -> (hyper::StatusCode, Vec<u8>) {
-    // Ingest is rate-limited per client, and a request with no peer address and
-    // no `X-Forwarded-For` is keyed as "unknown" — so every test in this file
-    // would share a single bucket. The suite already makes tens of ingest calls
-    // inside one window; a few more and it would start collecting 429s, which
-    // read as a coverage defect rather than as a limiter artifact.
-    //
-    // Give each request its own identity unless a test set one deliberately.
-    if !req.headers().contains_key("x-forwarded-for") {
-        static NEXT_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Ingest is rate-limited per client peer IP (`ConnectInfo<SocketAddr>`),
+    // and `oneshot` requests do not carry socket info by default — so every
+    // test in this file would share the `"unknown"` bucket and trip the 60/min
+    // ceiling. Give each request a unique loopback peer IP via ConnectInfo
+    // unless a test already attached one.
+    if req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .is_none()
+    {
+        static NEXT_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let n = NEXT_CLIENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        req.headers_mut().insert(
-            "x-forwarded-for",
-            format!("test-client-{n}").parse().unwrap(),
+        let ip = std::net::Ipv4Addr::new(
+            127,
+            ((n >> 16) & 0xff) as u8,
+            ((n >> 8) & 0xff) as u8,
+            (n & 0xff) as u8,
         );
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                ip, 12345,
+            ))));
     }
 
     let app = build_router(db);

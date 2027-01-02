@@ -110,11 +110,16 @@ fn collect_packages(packages: &[Package], by_file: &mut BTreeMap<String, FileAcc
             if sf.lines.is_empty() || sf.name.is_empty() {
                 continue;
             }
-            let path = if package.name.is_empty() {
-                sf.name.clone()
-            } else {
-                format!("{}/{}", package.name, sf.name)
-            };
+            let segs: Vec<&str> = package
+                .name
+                .split(['/', '\\'])
+                .chain(sf.name.split(['/', '\\']))
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .collect();
+            if segs.is_empty() {
+                continue;
+            }
+            let path = segs.join("/");
 
             let accum = by_file.entry(path).or_insert_with(|| FileAccum {
                 lines: BTreeMap::new(),

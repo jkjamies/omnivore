@@ -59,11 +59,11 @@ fn build_line_rows(file: &FileCoverage) -> Vec<LineRow> {
     let source_lines: Vec<&str> = file
         .source_content
         .as_deref()
-        .map(|s| s.lines().collect())
+        .map(|s| s.lines().take(MAX_RENDERED_LINES as usize).collect())
         .unwrap_or_default();
 
     let max_line = if !source_lines.is_empty() {
-        source_lines.len() as i32
+        source_lines.len().min(MAX_RENDERED_LINES as usize) as i32
     } else if file.lines.is_empty() {
         return vec![];
     } else {
@@ -238,66 +238,85 @@ pub async fn file_source_fragment(
     };
 
     if let Some(repo) = &project.github_repo {
-        // When OAuth is enabled, source_cache and TREE_CACHE are shared across
-        // all sessions — verify the caller actually has read access to this
-        // repository before serving cached source or probing its tree.
+        // When OAuth is enabled, verify the caller actually has read access to
+        // this repository BEFORE serving either embedded `source_content`,
+        // shared `source_cache`, or probing `TREE_CACHE`.
         if let Some(ref user) = viewer
             && !auth::can_read_repo_with_policy(&db, &policy, user, repo).await
         {
             return Err(StatusCode::FORBIDDEN);
         }
 
-        // Pin source lookups to the snapshot's commit SHA when available so
-        // coverage line numbers always align with the exact source revision.
-        let pinned_sha = commit_sha
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let commit_ref = pinned_sha.unwrap_or("");
-        if let Ok(Some(cached)) = db.get_cached_source(repo, &file_path, commit_ref).await {
-            file.source_content = Some(cached);
-        } else {
-            // Prefer the logged-in user's token so the fetch carries that
-            // user's own repository access. Fall back to the server token only
-            // when OAuth is off — i.e. when the operator has already declared
-            // the whole instance open.
-            let user_token = viewer.as_ref().map(|u| u.github_token.clone());
-            let env_token = if viewer.is_some() {
-                None
-            } else {
-                std::env::var("GITHUB_TOKEN").ok()
+        if file.source_content.is_none() {
+            // Pin source lookups to the snapshot's commit SHA when available so
+            // coverage line numbers always align with the exact source revision.
+            let pinned_sha = commit_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let commit_ref = pinned_sha.unwrap_or("");
+            // Scope the cache key unambiguously by `source_root` + NUL so
+            // monorepo projects sharing `github_repo` can never collide in
+            // `source_cache` even across boundary splits (`a`+`b/c` vs `a/b`+`c`).
+            let cache_key_path = match project
+                .source_root
+                .as_deref()
+                .map(|s| s.trim().trim_matches('/'))
+                .filter(|s| !s.is_empty())
+            {
+                Some(root) => format!("{root}\0{file_path}"),
+                None => file_path.clone(),
             };
-            let effective_token = user_token.as_deref().or(env_token.as_deref());
-
-            if let Some(ref u) = viewer {
-                tracing::info!(username = %u.username, "Source fetch using logged-in user's token");
-            } else if env_token.is_some() {
-                tracing::info!("Source fetch using server GITHUB_TOKEN (open instance)");
+            if let Ok(Some(cached)) = db
+                .get_cached_source(repo, &cache_key_path, commit_ref)
+                .await
+            {
+                file.source_content = Some(cached);
             } else {
-                tracing::info!("Source fetch with no token (public repos only)");
-            }
+                // Prefer the logged-in user's token so the fetch carries that
+                // user's own repository access. Fall back to the server token only
+                // when OAuth is off — i.e. when the operator has already declared
+                // the whole instance open.
+                let user_token = viewer.as_ref().map(|u| u.github_token.clone());
+                let env_token = if viewer.is_some() {
+                    None
+                } else {
+                    std::env::var("GITHUB_TOKEN").ok()
+                };
+                let effective_token = user_token.as_deref().or(env_token.as_deref());
 
-            // Resolve the coverage path to the actual repo path via Git Trees API,
-            // preferring candidates under project.source_root when configured.
-            let resolved = omnivore_core::github::source::resolve_file_path(
-                repo,
-                &file_path,
-                project.source_root.as_deref(),
-                effective_token,
-            )
-            .await;
+                if let Some(ref u) = viewer {
+                    tracing::info!(username = %u.username, "Source fetch using logged-in user's token");
+                } else if env_token.is_some() {
+                    tracing::info!("Source fetch using server GITHUB_TOKEN (open instance)");
+                } else {
+                    tracing::info!("Source fetch with no token (public repos only)");
+                }
 
-            if let Some(repo_path) = resolved {
-                let content = omnivore_core::github::source::fetch_source(
+                // Resolve the coverage path to the actual repo path via Git Trees API,
+                // preferring candidates under project.source_root when configured.
+                let resolved = omnivore_core::github::source::resolve_file_path(
                     repo,
-                    &repo_path,
-                    pinned_sha,
+                    &file_path,
+                    project.source_root.as_deref(),
                     effective_token,
                 )
                 .await;
-                if let Some(src) = content {
-                    let _ = db.cache_source(repo, &file_path, commit_ref, &src).await;
-                    file.source_content = Some(src);
+
+                if let Some(repo_path) = resolved {
+                    let content = omnivore_core::github::source::fetch_source(
+                        repo,
+                        &repo_path,
+                        pinned_sha,
+                        effective_token,
+                    )
+                    .await;
+                    if let Some(src) = content {
+                        let _ = db
+                            .cache_source(repo, &cache_key_path, commit_ref, &src)
+                            .await;
+                        file.source_content = Some(src);
+                    }
                 }
             }
         }
@@ -409,7 +428,7 @@ async fn find_file_with_delta(
                 .unwrap_or_default();
             if let Some(f) = files.into_iter().find(|f| f.path == file_path) {
                 let (line_delta, branch_delta) = if let Some(prev) = snaps.get(1) {
-                    let prev_files: Vec<FileCoverage> = prev
+                    let prev_files: Vec<omnivore_core::model::coverage::FileRateSummary> = prev
                         .files_json
                         .as_ref()
                         .and_then(|json| serde_json::from_str(json).ok())

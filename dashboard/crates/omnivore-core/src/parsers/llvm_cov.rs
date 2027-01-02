@@ -362,13 +362,10 @@ fn segments_to_line_map(
         if let Some((prev_line, prev_count)) = active
             && line > prev_line
         {
-            // If this closing/transition segment starts past column 1 on
-            // `line`, the previous region still spans the prefix of `line`.
-            let end_line = if !has_count && col == 1 {
-                line - 1
-            } else {
-                line
-            };
+            // Any segment starting at column 1 begins on `line` itself, so the
+            // previous active region ended on `line - 1`; only segments past
+            // column 1 leave the prefix of `line` covered by `prev_count`.
+            let end_line = if col <= 1 { line - 1 } else { line };
             if end_line > prev_line {
                 let span = (end_line - prev_line) as usize;
                 *total_expanded = total_expanded.saturating_add(span);

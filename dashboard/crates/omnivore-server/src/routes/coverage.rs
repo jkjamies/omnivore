@@ -107,7 +107,7 @@ pub async fn ingest_coverage(
             (
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "Invalid target '{t}'. Targets must be 1-64 characters of ASCII letters, digits, '.', '_', or '-'."
+                    "Invalid target '{t}'. Targets must be 1-64 characters of ASCII letters, digits, '_', or '-'."
                 ),
             )
         })?),
@@ -124,7 +124,7 @@ pub async fn ingest_coverage(
         target: target_override.clone(),
     };
 
-    let (report, snapshot) = match format {
+    let (report, mut snapshot) = match format {
         CoverageFormat::Omnivore => {
             omnivore_json::parse_with_target(&body, target_override.as_deref()).map_err(|e| {
                 (
@@ -175,12 +175,63 @@ pub async fn ingest_coverage(
         })?,
     };
 
-    // Validate project_id and project_name before scope checks or autocreate so
-    // malformed IDs (path traversal, slashes, control chars) can never enter SQLite.
+    // Validate & normalize metadata across ALL formats (including embedded
+    // fields in Omnivore JSON) before scope checks or autocreate so malformed
+    // IDs, legacy target aliases, or control chars can never enter SQLite.
     omnivore_core::validation::validate_project_id(&snapshot.project_id)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     omnivore_core::validation::validate_project_name(&report.project.name)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    snapshot.target = coverage_target::normalize(&snapshot.target).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Invalid target '{}'. Targets must be 1-64 characters of ASCII letters, digits, '_', or '-'.",
+                snapshot.target
+            ),
+        )
+    })?;
+    let source_trimmed = snapshot.source.trim();
+    let valid_source = (1..=64).contains(&source_trimmed.len())
+        && source_trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !valid_source {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Invalid source '{}'. Sources must be 1-64 characters of ASCII letters, digits, '_', or '-'.",
+                snapshot.source
+            ),
+        ));
+    }
+    snapshot.source = source_trimmed.to_ascii_lowercase();
+    if let Some(ref mut branch) = snapshot.branch {
+        let trimmed = branch.trim().to_string();
+        if trimmed.is_empty() {
+            snapshot.branch = None;
+        } else if trimmed.len() > 256 || trimmed.chars().any(|c| c.is_control()) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid branch name (max 256 bytes, no control characters)".into(),
+            ));
+        } else {
+            *branch = trimmed;
+        }
+    }
+    if let Some(ref mut sha) = snapshot.commit_sha {
+        let trimmed = sha.trim().to_string();
+        if trimmed.is_empty() {
+            snapshot.commit_sha = None;
+        } else if trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control()) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid commit_sha (max 128 bytes, no control characters)".into(),
+            ));
+        } else {
+            *sha = trimmed;
+        }
+    }
 
     // Project-scoped key: verify it matches the project being uploaded to
     crate::routes::api_auth::enforce_project_scope(validated_key.as_ref(), &snapshot.project_id)?;
@@ -305,7 +356,8 @@ pub async fn ingest_coverage(
         let caller_token = headers
             .get("X-GitHub-Token")
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let project_record = match preloaded_project {
             Some(p) => Some(p),
@@ -528,16 +580,11 @@ pub async fn ingest_coverage(
         // Still allow webhooks subscribed to `all` to receive routine ingest updates.
         alert_events.push(make_event("ingest"));
     }
-    let db_for_hooks = db.clone();
-    let project_id_for_hooks = snapshot.project_id.clone();
-    tokio::spawn(async move {
-        omnivore_core::webhooks::dispatch_for_events(
-            &db_for_hooks,
-            &project_id_for_hooks,
-            &alert_events,
-        )
-        .await;
-    });
+    omnivore_core::webhooks::spawn_bounded_dispatch(
+        db.clone(),
+        snapshot.project_id.clone(),
+        alert_events,
+    );
 
     Ok((
         StatusCode::CREATED,

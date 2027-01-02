@@ -459,14 +459,27 @@ pub async fn save_project_repository(
             .into_response());
     }
 
-    let source_root = form
-        .source_root
-        .as_deref()
-        .map(str::trim)
-        .map(|s| s.trim_matches('/'))
-        .filter(|s| !s.is_empty());
+    let source_root = match form.source_root.as_deref() {
+        Some(raw) => {
+            let normalized = raw.trim().replace('\\', "/");
+            let trimmed = normalized.trim_matches('/');
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 512 || !omnivore_core::validation::is_safe_repo_path(trimmed)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Invalid source root: must be a relative repository path without '..', '//', or control characters.",
+                )
+                    .into_response());
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
 
-    db.set_project_repository(&project_id, github_repo, source_root)
+    db.set_project_repository(&project_id, github_repo, source_root.as_deref())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
