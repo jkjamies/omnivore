@@ -6,7 +6,7 @@
 <div class="breadcrumb">
   {% match key.project_id %}
     {% when Some with (pid) %}
-      <a href="/">Projects</a> / <a href="/projects/{{ pid }}/settings">Settings</a> / API Key Created
+      <a href="/">Projects</a> / <a href="/projects/{{ self.encode_seg(pid) }}/settings">Settings</a> / API Key Created
     {% when None %}
       <a href="/">Dashboard</a> / <a href="/settings">Settings</a> / API Key Created
   {% endmatch %}
@@ -42,7 +42,7 @@
   <div style="margin-top:16px;">
     {% match key.project_id %}
       {% when Some with (pid) %}
-        <a href="/projects/{{ pid }}/settings" class="btn">Back to Project Settings</a>
+        <a href="/projects/{{ self.encode_seg(pid) }}/settings" class="btn">Back to Project Settings</a>
       {% when None %}
         <a href="/settings" class="btn">Back to Settings</a>
     {% endmatch %}

@@ -221,4 +221,29 @@ mod tests {
             "identical plaintexts must not produce identical ciphertexts"
         );
     }
+
+    #[test]
+    fn handles_empty_unicode_and_malformed_payloads() {
+        let k = key("unicode-key-🔑");
+        let enc_empty = encrypt_with(k.as_ref(), "");
+        assert_eq!(decrypt_with(k.as_ref(), &enc_empty).unwrap(), "");
+
+        let unicode = "tok_🚀_日本語_éàü";
+        let enc_uni = encrypt_with(k.as_ref(), unicode);
+        assert_eq!(decrypt_with(k.as_ref(), &enc_uni).unwrap(), unicode);
+
+        assert!(matches!(
+            decrypt_with(k.as_ref(), "omnivore:v1:!!!not-base64!!!"),
+            Err(CryptoError::Malformed)
+        ));
+        // 12-byte payload (nonce only, zero ciphertext bytes) must be rejected.
+        let short = format!(
+            "{PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode([0u8; 12])
+        );
+        assert!(matches!(
+            decrypt_with(k.as_ref(), &short),
+            Err(CryptoError::Malformed)
+        ));
+    }
 }

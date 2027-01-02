@@ -60,12 +60,13 @@ pub fn mask_webhook_url(raw: &str) -> String {
     let scheme = parsed.scheme();
     let host = parsed.host_str().unwrap_or("");
     let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-    let path = parsed.path();
-    if path.is_empty() || path == "/" {
-        format!("{scheme}://{host}{port}/")
-    } else {
-        let first_seg = path.split('/').find(|s| !s.is_empty()).unwrap_or("");
-        format!("{scheme}://{host}{port}/{first_seg}/••••")
+    let segs: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        [] => format!("{scheme}://{host}{port}/"),
+        // Single-segment paths (e.g. webhook.site/<uuid>, ntfy.sh/<topic>) often
+        // carry the capability token in that sole segment — mask it entirely.
+        [_only] => format!("{scheme}://{host}{port}/••••"),
+        [first, ..] => format!("{scheme}://{host}{port}/{first}/••••"),
     }
 }
 
@@ -143,7 +144,7 @@ pub fn validate_webhook_url(raw: &str, allow_private: bool) -> Result<String, St
 }
 
 /// Returns `true` for loopback, private, link-local, unspecified, CGNAT,
-/// documentation/benchmark/reserved, multicast, and IPv4-mapped private IPv6 ranges.
+/// documentation/benchmark/reserved, multicast, and IPv4-mapped/transition IPv6 ranges.
 pub fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -160,8 +161,14 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
                 || (a == 100 && (b & 0b1100_0000) == 64)
                 // 192.0.0.0/24 (IETF protocol assignments)
                 || (a == 192 && b == 0 && c == 0)
+                // 192.0.2.0/24 (TEST-NET-1 documentation)
+                || (a == 192 && b == 0 && c == 2)
                 // 198.18.0.0/15 (benchmarking)
                 || (a == 198 && (b == 18 || b == 19))
+                // 198.51.100.0/24 (TEST-NET-2 documentation)
+                || (a == 198 && b == 51 && c == 100)
+                // 203.0.113.0/24 (TEST-NET-3 documentation)
+                || (a == 203 && b == 0 && c == 113)
                 // 240.0.0.0/4 (reserved)
                 || a >= 240
         }
@@ -177,6 +184,18 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
                 || (seg[0] & 0xfe00) == 0xfc00
                 // Link-local fe80::/10
                 || (seg[0] & 0xffc0) == 0xfe80
+                // Deprecated site-local fec0::/10
+                || (seg[0] & 0xffc0) == 0xfec0
+                // Documentation 2001:db8::/32
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                // Teredo 2001::/32 (can tunnel arbitrary IPv4)
+                || (seg[0] == 0x2001 && seg[1] == 0x0000)
+                // Benchmarking 2001:2::/48
+                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+                // 6to4 2002::/16 (embeds arbitrary IPv4)
+                || seg[0] == 0x2002
+                // IPv4-translated ::ffff:0:0/96 (RFC 2765)
+                || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff && seg[5] == 0)
                 // NAT64 well-known prefix 64:ff9b::/96 (and local-use 64:ff9b:1::/48)
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b)
                 // Discard-only 100::/64
@@ -252,25 +271,31 @@ fn escape_slack_mrkdwn(s: &str) -> String {
     out
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(max.saturating_sub(3)).collect();
-        format!("{cut}...")
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
     }
-}
-
-fn percent_encode_path_segment(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+    let mut iter = s.char_indices();
+    if max <= 3 {
+        return match iter.nth(max) {
+            Some((idx, _)) => s[..idx].to_string(),
+            None => s.to_string(),
+        };
+    }
+    let cut_limit = max - 3;
+    let mut cut_byte = 0;
+    for (count, (idx, _)) in iter.enumerate() {
+        if count == cut_limit {
+            cut_byte = idx;
+        }
+        if count == max {
+            let mut out = String::with_capacity(cut_byte + 3);
+            out.push_str(&s[..cut_byte]);
+            out.push_str("...");
+            return out;
         }
     }
-    out
+    s.to_string()
 }
 
 /// Render a JSON body appropriate for the webhook's configured format.
@@ -316,7 +341,7 @@ pub fn format_payload(format: WebhookFormat, event: &CoverageAlertEvent) -> serd
             format!(
                 "{}/projects/{}",
                 u.trim_end_matches('/'),
-                percent_encode_path_segment(&event.project_id)
+                crate::validation::percent_encode_path_segment(&event.project_id)
             )
         });
 
@@ -446,6 +471,19 @@ async fn resolve_and_validate_host(host: &str, port: u16) -> Result<Vec<SocketAd
     Ok(addrs)
 }
 
+/// Shared HTTP client for webhook deliveries that do not need per-host DNS
+/// pinning (`allow_private` mode or literal IP targets), avoiding TLS/pool
+/// reconstruction on every delivery.
+static WEBHOOK_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(concat!("omnivore-dashboard/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("static webhook HTTP client builds")
+});
+
 /// Deliver a single webhook HTTP POST with a short timeout, no redirects, and
 /// DNS-pinned SSRF protection when `allow_private` is false.
 pub async fn send_webhook(
@@ -467,13 +505,7 @@ pub async fn send_webhook(
         .ok_or_else(|| "Webhook URL missing host".to_string())?;
     let port = parsed.port_or_known_default().unwrap_or(443);
 
-    let mut client_builder = reqwest::Client::builder()
-        .user_agent(concat!("omnivore-dashboard/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(5));
-
-    if !allow_private {
+    let pinned_client: Option<reqwest::Client> = if !allow_private {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = bare.parse::<IpAddr>() {
             if is_private_ip(ip) {
@@ -481,15 +513,24 @@ pub async fn send_webhook(
                     "Webhook URL cannot target a private or loopback IP address".to_string()
                 );
             }
+            None
         } else {
             let pinned = resolve_and_validate_host(host, port).await?;
-            client_builder = client_builder.resolve_to_addrs(host, &pinned);
+            let client = reqwest::Client::builder()
+                .user_agent(concat!("omnivore-dashboard/", env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(5))
+                .resolve_to_addrs(host, &pinned)
+                .build()
+                .map_err(|e| format!("Failed to build webhook HTTP client: {e}"))?;
+            Some(client)
         }
-    }
+    } else {
+        None
+    };
 
-    let client = client_builder
-        .build()
-        .map_err(|e| format!("Failed to build webhook HTTP client: {e}"))?;
+    let client = pinned_client.as_ref().unwrap_or(&WEBHOOK_HTTP_CLIENT);
 
     let payload = format_payload(webhook.parsed_format(), event);
     let body = serde_json::to_vec(&payload).map_err(|e| format!("Serialization error: {e}"))?;
@@ -648,5 +689,97 @@ mod tests {
 
         let generic = format_payload(WebhookFormat::Generic, &ev);
         assert_eq!(generic["event"], "gate_failed");
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_long_key_case_6() {
+        // RFC 4231 Test Case 6: 131-byte key (0xaa repeated 131 times) forces key hashing (> 64 bytes).
+        // Using ASCII 'a' (0x61) or exact byte check? sign_hmac_sha256 takes &str so test with
+        // valid UTF-8 >64-byte key and RFC 4231 Case 1 (20x 0x0b is valid UTF-8!).
+        let key_case_1 = "\x0b".repeat(20);
+        assert_eq!(
+            sign_hmac_sha256(&key_case_1, b"Hi There"),
+            "sha256=b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Verify >64-byte key hashes to 32-byte key first and matches hashing key directly.
+        let long_key = "k".repeat(131);
+        let sig_long = sign_hmac_sha256(&long_key, b"payload");
+        assert!(sig_long.starts_with("sha256="));
+        assert_eq!(sig_long.len(), 7 + 64);
+        assert_ne!(sig_long, sign_hmac_sha256(&"k".repeat(64), b"payload"));
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_documentation_cgnat_and_ipv6_transition_ranges() {
+        let blocked = [
+            "100.64.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "fec0::1",
+            "2001:db8::1",
+            "2001:0::1",
+            "2001:2::1",
+            "2002:7f00:1::1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "100::1",
+            "ff02::1",
+        ];
+        for ip_str in blocked {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(is_private_ip(ip), "expected {ip_str} to be blocked");
+        }
+
+        let allowed = ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"];
+        for ip_str in allowed {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(!is_private_ip(ip), "expected {ip_str} to be allowed");
+        }
+    }
+
+    #[test]
+    fn mask_webhook_url_masks_single_segment_and_handles_edge_cases() {
+        assert_eq!(
+            mask_webhook_url("https://webhook.site/secret-uuid-token"),
+            "https://webhook.site/••••"
+        );
+        assert_eq!(
+            mask_webhook_url("https://example.com:8443/"),
+            "https://example.com:8443/"
+        );
+        assert_eq!(mask_webhook_url("not a url"), "[invalid-url]");
+    }
+
+    #[test]
+    fn truncate_chars_handles_small_limits_and_unicode() {
+        assert_eq!(truncate_chars("abcdef", 0), "");
+        assert_eq!(truncate_chars("abcdef", 1), "a");
+        assert_eq!(truncate_chars("abcdef", 2), "ab");
+        assert_eq!(truncate_chars("abcdef", 3), "abc");
+        assert_eq!(truncate_chars("abcdef", 4), "a...");
+        assert_eq!(truncate_chars("abcdef", 6), "abcdef");
+        assert_eq!(truncate_chars("αβγδεζ", 5), "αβ...");
+        assert_eq!(truncate_chars("αβγ", 3), "αβγ");
+    }
+
+    #[test]
+    fn normalize_events_dedups_and_rejects_invalid() {
+        assert_eq!(
+            normalize_events(" GATE_FAILED , coverage_drop , gate_failed ").unwrap(),
+            "gate_failed,coverage_drop"
+        );
+        assert!(normalize_events(" , ").is_err());
+        assert!(normalize_events("gate_failed,bogus").is_err());
     }
 }

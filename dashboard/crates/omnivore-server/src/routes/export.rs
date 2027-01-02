@@ -83,10 +83,21 @@ pub async fn export_report(
         baseline_snapshots = current_snapshots.iter().map(|_| None).collect();
     }
 
-    let report = omnivore_core::report::build_export_report(
+    let global = db.get_global_settings().await.unwrap_or_default();
+    let thresholds = omnivore_core::report::ReportThresholds {
+        line_good: project
+            .line_threshold
+            .unwrap_or(global.default_line_threshold),
+        line_warn: project
+            .line_warn_threshold
+            .unwrap_or(global.default_line_warn_threshold),
+    };
+
+    let report = omnivore_core::report::build_export_report_with_thresholds(
         &project,
         &current_snapshots,
         &baseline_snapshots,
+        thresholds,
     );
 
     // project_id is interpolated into a Content-Disposition filename. A quote

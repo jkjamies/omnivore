@@ -52,7 +52,7 @@ pub fn parse(
     };
 
     for (line_num, raw_line) in input.lines().enumerate() {
-        let line = raw_line.trim();
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with("TN:") {
             continue;
         }
@@ -66,6 +66,10 @@ pub fn parse(
                     &mut block_brf,
                     &mut block_brh,
                 );
+            }
+            let path = path.trim();
+            if path.is_empty() {
+                continue;
             }
             let path_str = path.to_string();
             by_path
@@ -81,17 +85,17 @@ pub fn parse(
         }
 
         if let Some(rest) = line.strip_prefix("DA:") {
-            let parts: Vec<&str> = rest.splitn(3, ',').collect();
-            if parts.len() < 2 {
+            let mut parts = rest.splitn(3, ',');
+            let (Some(ln_str), Some(hit_str)) = (parts.next(), parts.next()) else {
                 return Err(ParseError::Lcov(format!(
                     "Invalid DA record at line {}",
                     line_num + 1
                 )));
-            }
-            let line_number: i32 = parts[0].parse().map_err(|_| {
+            };
+            let line_number: i32 = ln_str.parse().map_err(|_| {
                 ParseError::Lcov(format!("Bad line number in DA at line {}", line_num + 1))
             })?;
-            let hit_count: i64 = parts[1].parse().map_err(|_| {
+            let hit_count: i64 = hit_str.parse().map_err(|_| {
                 ParseError::Lcov(format!("Bad hit count in DA at line {}", line_num + 1))
             })?;
             if let Some(ref path) = current_path
@@ -104,20 +108,21 @@ pub fn parse(
         }
 
         if let Some(rest) = line.strip_prefix("BRDA:") {
-            let parts: Vec<&str> = rest.splitn(4, ',').collect();
-            if parts.len() == 4
-                && let Ok(br_line) = parts[0].parse::<i32>()
+            let mut parts = rest.splitn(4, ',');
+            if let (Some(ln_s), Some(block_s), Some(branch_s), Some(taken_s)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && let Ok(br_line) = ln_s.parse::<i32>()
             {
                 block_has_brda = true;
-                let taken = if parts[3] == "-" {
+                let taken = if taken_s == "-" {
                     0
                 } else {
-                    parts[3].parse::<i64>().unwrap_or(0).max(0)
+                    taken_s.parse::<i64>().unwrap_or(0).max(0)
                 };
                 if let Some(ref path) = current_path
                     && let Some(acc) = by_path.get_mut(path)
                 {
-                    let key = (br_line, parts[1].to_string(), parts[2].to_string());
+                    let key = (br_line, block_s.to_string(), branch_s.to_string());
                     let entry = acc.brda.entry(key).or_insert(0);
                     *entry = entry.saturating_add(taken);
                 }
@@ -184,29 +189,21 @@ pub fn parse(
             .collect();
         let file_lines_total = lines.len() as i64;
         let file_lines_hit = lines.iter().filter(|l| l.hit_count > 0).count() as i64;
-        let line_rate = if file_lines_total > 0 {
-            file_lines_hit as f64 / file_lines_total as f64
-        } else {
-            0.0
-        };
+        let line_rate = crate::parsers::safe_ratio(file_lines_hit, file_lines_total);
 
         let (file_brf, file_brh) = if !acc.brda.is_empty() {
             let total = acc.brda.len() as i64;
             let hit = acc.brda.values().filter(|&&v| v > 0).count() as i64;
             (total, hit)
         } else {
-            (acc.summary_brf, acc.summary_brh)
+            (acc.summary_brf, acc.summary_brh.min(acc.summary_brf))
         };
-        let branch_rate = if file_brf > 0 {
-            file_brh as f64 / file_brf as f64
-        } else {
-            0.0
-        };
+        let branch_rate = crate::parsers::safe_ratio(file_brh, file_brf);
 
-        lines_total += file_lines_total;
-        lines_covered += file_lines_hit;
-        total_branches_found += file_brf;
-        total_branches_hit += file_brh;
+        lines_total = lines_total.saturating_add(file_lines_total);
+        lines_covered = lines_covered.saturating_add(file_lines_hit);
+        total_branches_found = total_branches_found.saturating_add(file_brf);
+        total_branches_hit = total_branches_hit.saturating_add(file_brh);
 
         files.push(FileCoverage {
             path,
@@ -219,16 +216,8 @@ pub fn parse(
         });
     }
 
-    let line_rate = if lines_total > 0 {
-        lines_covered as f64 / lines_total as f64
-    } else {
-        0.0
-    };
-    let branch_rate = if total_branches_found > 0 {
-        total_branches_hit as f64 / total_branches_found as f64
-    } else {
-        0.0
-    };
+    let line_rate = crate::parsers::safe_ratio(lines_covered, lines_total);
+    let branch_rate = crate::parsers::safe_ratio(total_branches_hit, total_branches_found);
 
     let project_id = meta
         .project_id

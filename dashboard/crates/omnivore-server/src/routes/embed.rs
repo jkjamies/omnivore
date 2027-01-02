@@ -206,6 +206,16 @@ fn render_trend_svg(
     let y_min = 0.0_f64;
     let y_max = 1.0_f64;
 
+    let sanitize_rate = |v: f64| -> f64 {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let threshold = sanitize_rate(threshold);
+    let warn_threshold = sanitize_rate(warn_threshold);
+
     let to_x = |i: usize| -> f64 {
         if rates.len() == 1 {
             padding_left + chart_w / 2.0
@@ -213,7 +223,10 @@ fn render_trend_svg(
             padding_left + (i as f64 / (rates.len() - 1) as f64) * chart_w
         }
     };
-    let to_y = |v: f64| -> f64 { padding_top + (1.0 - (v - y_min) / (y_max - y_min)) * chart_h };
+    let to_y = |v: f64| -> f64 {
+        let clamped = sanitize_rate(v);
+        padding_top + (1.0 - (clamped - y_min) / (y_max - y_min)) * chart_h
+    };
 
     // Build polyline points
     let line_points: String = rates
@@ -233,7 +246,7 @@ fn render_trend_svg(
     );
 
     // Current value
-    let current = rates.last().copied().unwrap_or(0.0);
+    let current = rates.last().copied().map(sanitize_rate).unwrap_or(0.0);
     let current_pct = format!("{:.1}%", current * 100.0);
     let current_color = if current >= threshold {
         green

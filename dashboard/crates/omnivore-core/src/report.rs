@@ -75,10 +75,26 @@ fn target_label(target: &str) -> &str {
     }
 }
 
-fn status_label(rate: f64) -> &'static str {
-    if rate >= 0.8 {
+/// Thresholds used to classify pass/warn/fail status in export reports.
+#[derive(Debug, Clone, Copy)]
+pub struct ReportThresholds {
+    pub line_good: f64,
+    pub line_warn: f64,
+}
+
+impl Default for ReportThresholds {
+    fn default() -> Self {
+        Self {
+            line_good: 0.8,
+            line_warn: 0.5,
+        }
+    }
+}
+
+fn status_label(rate: f64, thresholds: ReportThresholds) -> &'static str {
+    if rate >= thresholds.line_good {
         "Passing"
-    } else if rate >= 0.5 {
+    } else if rate >= thresholds.line_warn {
         "Warning"
     } else {
         "Failing"
@@ -92,11 +108,28 @@ fn parse_files(snap: &CoverageSnapshot) -> Vec<FileCoverage> {
         .unwrap_or_default()
 }
 
-/// Build a report comparing current snapshots against baseline snapshots.
+/// Build a report comparing current snapshots against baseline snapshots using
+/// default thresholds (80% good / 50% warn).
 pub fn build_export_report(
     project: &Project,
     current_snapshots: &[CoverageSnapshot],
     baseline_snapshots: &[Option<CoverageSnapshot>],
+) -> ExportReport {
+    build_export_report_with_thresholds(
+        project,
+        current_snapshots,
+        baseline_snapshots,
+        ReportThresholds::default(),
+    )
+}
+
+/// Build a report comparing current snapshots against baseline snapshots using
+/// explicit pass/warn thresholds.
+pub fn build_export_report_with_thresholds(
+    project: &Project,
+    current_snapshots: &[CoverageSnapshot],
+    baseline_snapshots: &[Option<CoverageSnapshot>],
+    thresholds: ReportThresholds,
 ) -> ExportReport {
     let first = current_snapshots.first();
 
@@ -118,7 +151,7 @@ pub fn build_export_report(
             branch: s.branch.clone(),
         });
 
-    let mut targets = Vec::new();
+    let mut targets = Vec::with_capacity(current_snapshots.len());
     let mut total_lines: i64 = 0;
     let mut total_lines_covered: i64 = 0;
     let mut total_branches: i64 = 0;
@@ -144,14 +177,14 @@ pub fn build_export_report(
             file_count: snap.file_count,
             line_delta,
             branch_delta,
-            status: status_label(snap.line_rate).to_string(),
+            status: status_label(snap.line_rate, thresholds).to_string(),
         });
 
-        total_lines += snap.lines_total;
-        total_lines_covered += snap.lines_covered;
-        total_branches += snap.branches_total;
-        total_branches_covered += snap.branches_covered;
-        total_files += snap.file_count;
+        total_lines = total_lines.saturating_add(snap.lines_total);
+        total_lines_covered = total_lines_covered.saturating_add(snap.lines_covered);
+        total_branches = total_branches.saturating_add(snap.branches_total);
+        total_branches_covered = total_branches_covered.saturating_add(snap.branches_covered);
+        total_files = total_files.saturating_add(snap.file_count);
 
         all_files.extend(parse_files(snap));
     }
@@ -175,10 +208,10 @@ pub fn build_export_report(
             let mut bl_branches: i64 = 0;
             let mut bl_br_covered: i64 = 0;
             for b in baseline_snapshots.iter().flatten() {
-                bl_lines += b.lines_total;
-                bl_covered += b.lines_covered;
-                bl_branches += b.branches_total;
-                bl_br_covered += b.branches_covered;
+                bl_lines = bl_lines.saturating_add(b.lines_total);
+                bl_covered = bl_covered.saturating_add(b.lines_covered);
+                bl_branches = bl_branches.saturating_add(b.branches_total);
+                bl_br_covered = bl_br_covered.saturating_add(b.branches_covered);
             }
             let bl_line_rate = if bl_lines > 0 {
                 bl_covered as f64 / bl_lines as f64
@@ -222,7 +255,7 @@ pub fn build_export_report(
             files_with_zero_coverage,
             files_below_50_pct,
             files_above_80_pct,
-            status: status_label(overall_line_rate).to_string(),
+            status: status_label(overall_line_rate, thresholds).to_string(),
         },
     }
 }
@@ -247,32 +280,41 @@ fn fmt_delta(delta: Option<f64>) -> String {
     }
 }
 
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
 /// Render the report as Markdown.
 pub fn render_markdown(report: &ExportReport) -> String {
-    let mut md = String::new();
+    use crate::validation::{sanitize_markdown_cell, sanitize_markdown_text};
 
-    md.push_str(&format!("# Coverage Report — {}\n\n", report.project_name));
+    let mut md = String::with_capacity(1024);
+
+    md.push_str(&format!(
+        "# Coverage Report — {}\n\n",
+        sanitize_markdown_text(&report.project_name)
+    ));
 
     // Snapshot info
     md.push_str(&format!("**Date:** {}\n", report.current.date));
     if let Some(sha) = &report.current.commit_sha {
         md.push_str(&format!(
             "**Commit:** `{}`\n",
-            if sha.len() > 7 { &sha[..7] } else { sha }
+            sanitize_markdown_cell(&short_sha(sha))
         ));
     }
     if let Some(branch) = &report.current.branch {
-        md.push_str(&format!("**Branch:** {}\n", branch));
+        md.push_str(&format!(
+            "**Branch:** `{}`\n",
+            sanitize_markdown_cell(branch)
+        ));
     }
     md.push_str(&format!("**Status:** {}\n", report.overview.status));
 
     if let Some(baseline) = &report.baseline {
         md.push_str(&format!("\n**Compared against:** {}", baseline.date));
         if let Some(sha) = &baseline.commit_sha {
-            md.push_str(&format!(
-                " (`{}`)",
-                if sha.len() > 7 { &sha[..7] } else { sha }
-            ));
+            md.push_str(&format!(" (`{}`)", sanitize_markdown_cell(&short_sha(sha))));
         }
         md.push('\n');
     }
@@ -320,7 +362,7 @@ pub fn render_markdown(report: &ExportReport) -> String {
     for t in &report.targets {
         md.push_str(&format!(
             "| {} | {}{} | {}{} | {} / {} | {} |\n",
-            t.label,
+            sanitize_markdown_text(&t.label),
             fmt_pct(t.line_rate),
             fmt_delta(t.line_delta),
             fmt_pct(t.branch_rate),

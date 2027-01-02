@@ -23,8 +23,9 @@
 use crate::model::coverage::{
     CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, OmnivoreReport, ProjectInfo,
 };
-use crate::parsers::{IngestMeta, ParseError};
+use crate::parsers::{IngestMeta, ParseError, safe_ratio, strip_xml_prolog};
 use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
 
 // --- JaCoCo XML schema (subset we care about) ---
 
@@ -32,10 +33,22 @@ use serde::Deserialize;
 struct Report {
     #[serde(rename = "@name", default)]
     name: String,
+    #[serde(rename = "group", default)]
+    groups: Vec<Group>,
     #[serde(rename = "package", default)]
     packages: Vec<Package>,
     #[serde(rename = "counter", default)]
     counters: Vec<Counter>,
+}
+
+/// Multi-module aggregated JaCoCo/Kover XML reports wrap `<package>` elements
+/// inside one or more `<group name="...">` elements.
+#[derive(Debug, Deserialize)]
+struct Group {
+    #[serde(rename = "group", default)]
+    groups: Vec<Group>,
+    #[serde(rename = "package", default)]
+    packages: Vec<Package>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +97,61 @@ struct Counter {
     covered: i64,
 }
 
+struct FileAccum {
+    lines: BTreeMap<i32, i64>,
+    /// Per-line `(covered, total)` branches keyed by line number so duplicate
+    /// `<sourcefile>` or `<line>` entries across merged groups don't double-count.
+    branches: HashMap<i32, (i64, i64)>,
+}
+
+fn collect_packages(packages: &[Package], by_file: &mut BTreeMap<String, FileAccum>) {
+    for package in packages {
+        for sf in &package.sourcefiles {
+            if sf.lines.is_empty() || sf.name.is_empty() {
+                continue;
+            }
+            let path = if package.name.is_empty() {
+                sf.name.clone()
+            } else {
+                format!("{}/{}", package.name, sf.name)
+            };
+
+            let accum = by_file.entry(path).or_insert_with(|| FileAccum {
+                lines: BTreeMap::new(),
+                branches: HashMap::new(),
+            });
+
+            for line in &sf.lines {
+                let ci = line.ci.max(0);
+                let cb = line.cb.max(0);
+                let mb = line.mb.max(0);
+
+                let slot = accum.lines.entry(line.nr).or_insert(0);
+                if ci > *slot {
+                    *slot = ci;
+                }
+
+                let total_b = cb.saturating_add(mb);
+                if total_b > 0 {
+                    let b_entry = accum.branches.entry(line.nr).or_insert((0, 0));
+                    b_entry.0 = b_entry.0.max(cb);
+                    b_entry.1 = b_entry.1.max(total_b);
+                    if b_entry.0 > b_entry.1 {
+                        b_entry.1 = b_entry.0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_groups(groups: &[Group], by_file: &mut BTreeMap<String, FileAccum>) {
+    for group in groups {
+        collect_packages(&group.packages, by_file);
+        collect_groups(&group.groups, by_file);
+    }
+}
+
 /// Parse a JaCoCo/Kover XML report.
 ///
 /// `target` and `source` are supplied by the caller: JaCoCo XML doesn't encode
@@ -96,71 +164,62 @@ pub fn parse(
     target: &str,
     source: &str,
 ) -> Result<(OmnivoreReport, CoverageSnapshot), ParseError> {
-    let document = strip_prolog(xml);
+    let document = strip_xml_prolog(xml);
     let report: Report = quick_xml::de::from_str(document)
         .map_err(|e| ParseError::Jacoco(format!("Malformed XML: {e}")))?;
 
-    let mut files: Vec<FileCoverage> = Vec::new();
+    let mut by_file: BTreeMap<String, FileAccum> = BTreeMap::new();
+    collect_packages(&report.packages, &mut by_file);
+    collect_groups(&report.groups, &mut by_file);
+
+    let mut files: Vec<FileCoverage> = Vec::with_capacity(by_file.len());
     // Running per-line branch totals, used as a fallback when the report omits
     // its top-level BRANCH counter (JaCoCo/Kover may do so even when lines carry
     // cb/mb), so real branch coverage isn't dropped.
     let mut agg_branches_covered: i64 = 0;
     let mut agg_branches_total: i64 = 0;
 
-    for package in &report.packages {
-        for sf in &package.sourcefiles {
-            let path = if package.name.is_empty() {
-                sf.name.clone()
-            } else {
-                format!("{}/{}", package.name, sf.name)
-            };
-
-            let mut lines: Vec<LineCoverage> = Vec::with_capacity(sf.lines.len());
-            let mut file_lines_covered: i64 = 0;
-            let mut file_branches_covered: i64 = 0;
-            let mut file_branches_total: i64 = 0;
-
-            for line in &sf.lines {
-                // ci = covered instructions; > 0 means the line executed.
-                lines.push(LineCoverage {
-                    line_number: line.nr,
-                    hit_count: line.ci,
-                });
-                if line.ci > 0 {
-                    file_lines_covered += 1;
-                }
-                file_branches_covered += line.cb;
-                file_branches_total += line.cb + line.mb;
-            }
-
-            if lines.is_empty() {
-                continue;
-            }
-
-            // Keep lines ordered by number — packages usually already are, but a
-            // sorted list keeps the file view and gutter marks stable.
-            lines.sort_by_key(|l| l.line_number);
-
-            let lines_total = lines.len() as i64;
-            let line_rate = ratio(file_lines_covered, lines_total);
-            let branch_rate = ratio(file_branches_covered, file_branches_total);
-
-            agg_branches_covered += file_branches_covered;
-            agg_branches_total += file_branches_total;
-
-            files.push(FileCoverage {
-                path,
-                line_rate,
-                branch_rate,
-                lines,
-                // Already computed above from each line's cb/mb; it used to be
-                // collapsed into branch_rate and thrown away, which left the
-                // dashboard unable to weight directory rollups by branch count.
-                branches_covered: file_branches_covered,
-                branches_total: file_branches_total,
-                source_content: None,
-            });
+    for (path, accum) in by_file {
+        if accum.lines.is_empty() {
+            continue;
         }
+        let lines: Vec<LineCoverage> = accum
+            .lines
+            .into_iter()
+            .map(|(line_number, hit_count)| LineCoverage {
+                line_number,
+                hit_count,
+            })
+            .collect();
+
+        let lines_total = lines.len() as i64;
+        let file_lines_covered = lines.iter().filter(|l| l.hit_count > 0).count() as i64;
+        let file_branches_covered: i64 = accum
+            .branches
+            .values()
+            .map(|(c, _)| *c)
+            .fold(0i64, i64::saturating_add);
+        let file_branches_total: i64 = accum
+            .branches
+            .values()
+            .map(|(_, t)| *t)
+            .fold(0i64, i64::saturating_add);
+
+        agg_branches_covered = agg_branches_covered.saturating_add(file_branches_covered);
+        agg_branches_total = agg_branches_total.saturating_add(file_branches_total);
+
+        files.push(FileCoverage {
+            path,
+            line_rate: safe_ratio(file_lines_covered, lines_total),
+            branch_rate: safe_ratio(file_branches_covered, file_branches_total),
+            lines,
+            // Already computed above from each line's cb/mb; it used to be
+            // collapsed into branch_rate and thrown away, which left the
+            // dashboard unable to weight directory rollups by branch count.
+            branches_covered: file_branches_covered,
+            branches_total: file_branches_total,
+            source_content: None,
+        });
     }
 
     if files.is_empty() {
@@ -172,7 +231,11 @@ pub fn parse(
     // Prefer the report-level counters (authoritative) and fall back to summing
     // the per-file data when a counter is absent.
     let (lines_covered, lines_total) = match report.counter("LINE") {
-        Some(c) => (c.covered, c.covered + c.missed),
+        Some(c) => {
+            let covered = c.covered.max(0);
+            let missed = c.missed.max(0);
+            (covered, covered.saturating_add(missed))
+        }
         None => {
             let total: i64 = files.iter().map(|f| f.lines.len() as i64).sum();
             let covered: i64 = files
@@ -184,7 +247,11 @@ pub fn parse(
     };
 
     let (branches_covered, branches_total) = match report.counter("BRANCH") {
-        Some(c) => (c.covered, c.covered + c.missed),
+        Some(c) => {
+            let covered = c.covered.max(0);
+            let missed = c.missed.max(0);
+            (covered, covered.saturating_add(missed))
+        }
         None => (agg_branches_covered, agg_branches_total),
     };
 
@@ -212,8 +279,8 @@ pub fn parse(
             source: Some(source.to_string()),
         },
         coverage: CoverageSummary {
-            line_rate: ratio(lines_covered, lines_total),
-            branch_rate: ratio(branches_covered, branches_total),
+            line_rate: safe_ratio(lines_covered, lines_total),
+            branch_rate: safe_ratio(branches_covered, branches_total),
             lines_covered,
             lines_total,
             branches_covered,
@@ -230,33 +297,6 @@ impl Report {
     fn counter(&self, ty: &str) -> Option<&Counter> {
         self.counters.iter().find(|c| c.counter_type == ty)
     }
-}
-
-fn ratio(covered: i64, total: i64) -> f64 {
-    if total > 0 {
-        covered as f64 / total as f64
-    } else {
-        0.0
-    }
-}
-
-/// Strip a leading `<?xml … ?>` declaration and `<!DOCTYPE … >` so the document
-/// handed to the deserializer starts at the root `<report>` element. This keeps
-/// any DTD out of the parser entirely (JaCoCo's DOCTYPE has no internal subset,
-/// so the first `>` terminates it).
-fn strip_prolog(xml: &str) -> &str {
-    let mut s = xml.trim_start();
-    if s.starts_with("<?xml")
-        && let Some(end) = s.find("?>")
-    {
-        s = s[end + 2..].trim_start();
-    }
-    if s.starts_with("<!DOCTYPE")
-        && let Some(end) = s.find('>')
-    {
-        s = s[end + 1..].trim_start();
-    }
-    s
 }
 
 #[cfg(test)]

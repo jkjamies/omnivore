@@ -356,13 +356,20 @@ pub async fn test_global_webhook(
     Ok(Redirect::to("/settings"))
 }
 
+fn project_settings_url(project_id: &str) -> String {
+    format!(
+        "/projects/{}/settings",
+        omnivore_core::validation::percent_encode_path_segment(project_id)
+    )
+}
+
 pub async fn create_project_webhook(
     State(db): State<Database>,
     Path(project_id): Path<String>,
     jar: CookieJar,
     Form(form): Form<CreateWebhookForm>,
 ) -> Result<Redirect, Response> {
-    let dest = format!("/projects/{project_id}/settings");
+    let dest = project_settings_url(&project_id);
     handle_create_webhook_form(&db, &jar, Some(&project_id), form, &dest).await
 }
 
@@ -376,7 +383,7 @@ pub async fn delete_project_webhook(
     db.delete_webhook(&webhook_id, Some(&project_id))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-    Ok(Redirect::to(&format!("/projects/{project_id}/settings")))
+    Ok(Redirect::to(&project_settings_url(&project_id)))
 }
 
 pub async fn test_project_webhook(
@@ -424,7 +431,7 @@ pub async fn test_project_webhook(
             .into_response());
     }
 
-    Ok(Redirect::to(&format!("/projects/{project_id}/settings")))
+    Ok(Redirect::to(&project_settings_url(&project_id)))
 }
 
 fn sample_test_event(project_id: &str, project_name: &str) -> CoverageAlertEvent {

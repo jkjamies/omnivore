@@ -60,7 +60,7 @@
   </div>
   <div id="project-list">
   {% for item in projects %}
-  <a href="/projects/{{ item.project.id }}" class="card-link project-entry" data-name="{{ item.project.name|lower }}" data-id="{{ item.project.id|lower }}" data-tags="{{ item.project.tags.as_deref().unwrap_or_default()|lower }}">
+  <a href="/projects/{{ self.encode_seg(item.project.id) }}" class="card-link project-entry" data-name="{{ item.project.name|lower }}" data-id="{{ item.project.id|lower }}" data-tags="{{ item.project.tags.as_deref().unwrap_or_default()|lower }}">
     <div class="card project-card">
       <div class="project-row">
         <button class="pin-btn" data-project="{{ item.project.id }}" onclick="togglePin(event, this)" aria-label="Pin project"></button>
@@ -135,7 +135,7 @@
         {% for a in activity %}
         <tr>
           <td class="activity-time">{{ self.fmt_activity_time(a.created_at) }}</td>
-          <td><a href="/projects/{{ a.project_id }}">{{ a.project_name }}</a></td>
+          <td><a href="/projects/{{ self.encode_seg(a.project_id) }}">{{ a.project_name }}</a></td>
           <td>{{ a.target }}</td>
           <td class="mono">{{ self.short_sha(a.commit_sha) }}</td>
           <td><span style="font-weight:600;">{{ self.fmt_pct(a.line_rate) }}%</span></td>
@@ -252,7 +252,7 @@ function applyFilters() {
   clearBtn.style.display = query ? 'block' : 'none';
   entries.forEach(function(el) {
     var textMatch = !query || el.dataset.name.indexOf(query) !== -1 || el.dataset.id.indexOf(query) !== -1;
-    var tagMatch = !activeTag || (el.dataset.tags && el.dataset.tags.indexOf(activeTag) !== -1);
+    var tagMatch = !activeTag || (el.dataset.tags && el.dataset.tags.split(',').some(function(t) { return t.trim() === activeTag; }));
     var show = textMatch && tagMatch;
     el.style.display = show ? '' : 'none';
     if (show) visible++;

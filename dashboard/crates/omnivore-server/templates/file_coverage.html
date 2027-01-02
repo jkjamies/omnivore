@@ -4,7 +4,7 @@
 
 {% block content %}
 <div class="breadcrumb">
-  <a href="/">Projects</a> / <a href="/projects/{{ project.id }}">{{ project.name }}</a> / File
+  <a href="/">Projects</a> / <a href="/projects/{{ self.encoded_project_id() }}">{{ project.name }}</a> / File
 </div>
 
 <div class="page-header">
@@ -17,7 +17,7 @@
     </span>
     <span class="meta-item">
       Branch Coverage:
-      <strong style="color:{{ self.rate_color(file.branch_rate) }}">{{ self.fmt_pct(file.branch_rate) }}%</strong>
+      <strong style="color:{{ self.branch_rate_color(file.branch_rate) }}">{{ self.fmt_pct(file.branch_rate) }}%</strong>
       {{ self.fmt_delta(branch_delta)|safe }}
     </span>
     <span class="meta-item">
@@ -43,7 +43,7 @@
   <div class="source-view">
     <table class="source-table">
       <tbody
-        hx-get="/api/v1/source/{{ project.id }}/files/{{ file_path }}?target={{ self.encoded_target() }}&amp;source={{ self.encoded_source() }}"
+        hx-get="/api/v1/source/{{ self.encoded_project_id() }}/files/{{ self.encoded_file_path() }}?target={{ self.encoded_target() }}&amp;source={{ self.encoded_source() }}"
         hx-trigger="load"
         hx-swap="innerHTML"
       >

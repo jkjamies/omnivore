@@ -1,7 +1,11 @@
 use crate::validation::{is_safe_repo_path, is_valid_repo_slug};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Maximum size of a fetched source file (2 MiB). Prevents multi-hundred-megabyte
+/// generated or binary blobs from exhausting memory or bloating SQLite `source_cache`.
+const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Fetch a file's content from GitHub using raw.githubusercontent.com.
 ///
@@ -39,12 +43,27 @@ pub async fn fetch_source(
         req = req.header("Authorization", format!("Bearer {}", token));
     }
 
-    let resp = req.send().await.ok()?;
-    if resp.status().is_success() {
-        resp.text().await.ok()
-    } else {
-        None
+    let mut resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
     }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_SOURCE_BYTES as u64)
+    {
+        tracing::warn!(repo = %github_repo, path = %file_path, "Skipped oversized source file");
+        return None;
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_SOURCE_BYTES {
+            tracing::warn!(repo = %github_repo, path = %file_path, "Aborted oversized source file download");
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// A git ref safe to interpolate into a URL path: a commit SHA, tag, or branch
@@ -73,19 +92,19 @@ struct TreeEntry {
     entry_type: String,
 }
 
-/// In-memory cache: repo → (fetched_at, { filename → full_paths }).
+type TreeIndex = HashMap<String, Vec<String>>;
+
+/// In-memory cache: repo → (fetched_at, Arc<{ filename → full_paths }>).
 ///
-/// This used to be keyed by repo with no expiry and no bound: every repo ever
-/// viewed kept its entire file list resident for the life of the process, and a
-/// file added or renamed upstream never appeared until a restart
-/// (`invalidate_tree_cache` existed but nothing called it). Entries now expire,
-/// and the map is capped.
+/// Entries expire after `TREE_TTL`, the map is capped at `TREE_CACHE_MAX_REPOS`,
+/// and the index is wrapped in an `Arc` so cache hits clone a reference count
+/// instead of deep-copying tens of thousands of file path strings.
 static TREE_CACHE: std::sync::LazyLock<Mutex<HashMap<String, CachedTree>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct CachedTree {
     fetched_at: std::time::Instant,
-    index: HashMap<String, Vec<String>>,
+    index: Arc<TreeIndex>,
 }
 
 /// How long a repo's file listing stays usable.
@@ -99,37 +118,40 @@ const TREE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// would otherwise accumulate every one of their file listings.
 const TREE_CACHE_MAX_REPOS: usize = 32;
 
-/// Fetch the repo's file tree (single API call, cached) and find the best match
-/// for a coverage file path like `com/example/Foo.kt`.
-///
-/// When `source_root` is provided (e.g., `app/src/main/kotlin` in a monorepo),
-/// candidates under that subdirectory are preferred before falling back to the
-/// full tree.
-pub async fn resolve_file_path(
-    github_repo: &str,
+/// Resolve a coverage file path against a prebuilt `filename -> [full_paths]` tree index.
+pub fn resolve_file_path_in_tree(
+    tree: &TreeIndex,
     coverage_path: &str,
     source_root: Option<&str>,
-    github_token: Option<&str>,
 ) -> Option<String> {
-    let tree = get_or_fetch_tree(github_repo, github_token).await?;
+    let norm_cov = coverage_path.trim().replace('\\', "/");
+    let norm_cov = norm_cov.trim_matches('/');
+    if norm_cov.is_empty() {
+        return None;
+    }
+
+    let filename = norm_cov.rsplit('/').next()?;
+    let paths = tree.get(filename)?;
 
     let root_prefix = source_root
-        .map(|s| s.trim().trim_matches('/'))
+        .map(|s| s.trim().replace('\\', "/"))
+        .map(|s| s.trim_matches('/').to_string())
         .filter(|s| !s.is_empty());
+    let root_slash = root_prefix.as_deref().map(|p| format!("{p}/"));
 
     let in_root = |p: &str| -> bool {
-        match root_prefix {
-            Some(prefix) => p == prefix || p.starts_with(&format!("{prefix}/")),
-            None => true,
+        match (root_prefix.as_deref(), root_slash.as_deref()) {
+            (Some(prefix), Some(slash)) => p == prefix || p.starts_with(slash),
+            _ => true,
         }
     };
 
-    // Exact suffix match: find entries ending with the coverage path
-    let suffix = format!("/{}", coverage_path);
-    let mut matches: Vec<&String> = tree
-        .values()
-        .flatten()
-        .filter(|full_path| full_path.ends_with(&suffix) || *full_path == coverage_path)
+    // Exact or path-boundary suffix match within the filename bucket (O(k) where k is
+    // the tiny number of files sharing that filename, instead of scanning the entire repo).
+    let suffix = format!("/{norm_cov}");
+    let mut matches: Vec<&String> = paths
+        .iter()
+        .filter(|full_path| full_path.as_str() == norm_cov || full_path.ends_with(&suffix))
         .collect();
 
     if root_prefix.is_some() {
@@ -152,53 +174,70 @@ pub async fn resolve_file_path(
         if src_main.len() == 1 {
             return Some((**src_main[0]).clone());
         }
-        // If still ambiguous, return the shortest path
-        matches.sort_by_key(|p| p.len());
+        // If still ambiguous, return the shortest path (deterministic tie-break)
+        matches.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
         return Some(matches[0].clone());
     }
 
-    // No suffix match — try matching just the filename
-    let filename = coverage_path.rsplit('/').next()?;
-    if let Some(paths) = tree.get(filename) {
-        let candidates: Vec<&String> = if root_prefix.is_some() {
-            let scoped: Vec<&String> = paths.iter().filter(|p| in_root(p)).collect();
-            if scoped.is_empty() {
-                paths.iter().collect()
-            } else {
-                scoped
-            }
-        } else {
+    // No suffix match — fall back to best overlapping path within the filename bucket
+    let candidates: Vec<&String> = if root_prefix.is_some() {
+        let scoped: Vec<&String> = paths.iter().filter(|p| in_root(p)).collect();
+        if scoped.is_empty() {
             paths.iter().collect()
-        };
+        } else {
+            scoped
+        }
+    } else {
+        paths.iter().collect()
+    };
 
-        if candidates.len() == 1 {
-            return Some(candidates[0].clone());
-        }
-        // Multiple files with same name — try to match partial path
-        let parts: Vec<&str> = coverage_path.split('/').collect();
-        let mut best: Option<(&String, usize)> = None;
-        for path in candidates {
-            let path_parts: Vec<&str> = path.split('/').collect();
-            let overlap = parts
-                .iter()
-                .rev()
-                .zip(path_parts.iter().rev())
-                .take_while(|(a, b)| a == b)
-                .count();
-            if best.is_none() || overlap > best.unwrap().1 {
-                best = Some((path, overlap));
-            }
-        }
-        return best.map(|(p, _)| p.clone());
+    if candidates.len() == 1 {
+        return Some(candidates[0].clone());
     }
 
-    None
+    let parts: Vec<&str> = norm_cov.split('/').collect();
+    let mut best: Option<(&String, usize)> = None;
+    for path in candidates {
+        let overlap = parts
+            .iter()
+            .rev()
+            .zip(path.rsplit('/'))
+            .take_while(|(a, b)| *a == b)
+            .count();
+        let better = match best {
+            None => true,
+            Some((best_path, best_overlap)) => {
+                overlap > best_overlap
+                    || (overlap == best_overlap && path.as_str() < best_path.as_str())
+            }
+        };
+        if better {
+            best = Some((path, overlap));
+        }
+    }
+    best.map(|(p, _)| p.clone())
+}
+
+/// Fetch the repo's file tree (single API call, cached) and find the best match
+/// for a coverage file path like `com/example/Foo.kt`.
+///
+/// When `source_root` is provided (e.g., `app/src/main/kotlin` in a monorepo),
+/// candidates under that subdirectory are preferred before falling back to the
+/// full tree.
+pub async fn resolve_file_path(
+    github_repo: &str,
+    coverage_path: &str,
+    source_root: Option<&str>,
+    github_token: Option<&str>,
+) -> Option<String> {
+    let tree = get_or_fetch_tree(github_repo, github_token).await?;
+    resolve_file_path_in_tree(&tree, coverage_path, source_root)
 }
 
 async fn get_or_fetch_tree(
     github_repo: &str,
     github_token: Option<&str>,
-) -> Option<HashMap<String, Vec<String>>> {
+) -> Option<Arc<TreeIndex>> {
     if !is_valid_repo_slug(github_repo) {
         tracing::warn!(repo = %github_repo, "Rejected tree fetch for invalid repo slug");
         return None;
@@ -211,7 +250,7 @@ async fn get_or_fetch_tree(
         // keeps the map from growing with repos nobody looks at any more.
         cache.retain(|_, entry| entry.fetched_at.elapsed() < TREE_TTL);
         if let Some(entry) = cache.get(github_repo) {
-            return Some(entry.index.clone());
+            return Some(Arc::clone(&entry.index));
         }
     }
 
@@ -240,7 +279,7 @@ async fn get_or_fetch_tree(
     let tree_resp: TreeResponse = resp.json().await.ok()?;
 
     // Build filename → [full_paths] index (only blobs, not directories)
-    let mut index: HashMap<String, Vec<String>> = HashMap::new();
+    let mut index: TreeIndex = HashMap::new();
     for entry in &tree_resp.tree {
         if entry.entry_type == "blob" {
             let filename = entry.path.rsplit('/').next().unwrap_or(&entry.path);
@@ -252,6 +291,7 @@ async fn get_or_fetch_tree(
     }
 
     tracing::info!(repo = %github_repo, files = index.values().map(|v| v.len()).sum::<usize>(), "Cached repo file tree");
+    let shared = Arc::new(index);
 
     // Cache it
     {
@@ -271,13 +311,13 @@ async fn get_or_fetch_tree(
                 github_repo.to_string(),
                 CachedTree {
                     fetched_at: std::time::Instant::now(),
-                    index: index.clone(),
+                    index: Arc::clone(&shared),
                 },
             );
         }
     }
 
-    Some(index)
+    Some(shared)
 }
 
 /// Clear the cached tree for a repo (e.g., after a new ingest with a different commit).

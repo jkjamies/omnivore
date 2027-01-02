@@ -27,7 +27,6 @@
 
 use axum::http::StatusCode;
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
-use sha2::{Digest, Sha256};
 
 pub const COOKIE_NAME: &str = "omnivore_csrf";
 pub const FIELD_NAME: &str = "csrf_token";
@@ -99,18 +98,19 @@ fn verify_signature(token: &str) -> bool {
     constant_time_eq(&sign(random), signature)
 }
 
-/// HMAC-style tag over the random half.
+/// RFC 2104 HMAC-SHA256 tag (truncated to 128 bits / 32 hex chars) over the
+/// random half with domain separation.
 ///
 /// Keyed by `OMNIVORE_SECRET_KEY` when set, so tokens survive a restart. With
 /// no key configured we fall back to a per-process key: tokens are then
 /// invalidated by a restart, which costs a page reload and is preferable to a
 /// predictable constant.
 fn sign(value: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"omnivore-csrf-v1");
-    hasher.update(signing_key().as_bytes());
-    hasher.update(value.as_bytes());
-    hex::encode(&hasher.finalize()[..16])
+    let key = signing_key();
+    let msg = format!("omnivore-csrf-v2:{value}");
+    let mac = omnivore_core::webhooks::sign_hmac_sha256(&key, msg.as_bytes());
+    let hex_digest = mac.strip_prefix("sha256=").unwrap_or(&mac);
+    hex_digest[..32.min(hex_digest.len())].to_string()
 }
 
 fn signing_key() -> String {

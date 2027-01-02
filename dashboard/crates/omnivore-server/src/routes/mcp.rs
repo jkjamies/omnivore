@@ -111,19 +111,34 @@ fn validate_mcp_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> 
     // are loopback (blocking DNS rebinding where attacker.example resolves to
     // 127.0.0.1 and sends Host: attacker.example + Origin: http://attacker.example).
     let is_loopback_host = |h: &str| {
-        let lower = h.trim().to_ascii_lowercase();
-        matches!(lower.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+        let lower = h.trim().trim_end_matches('.').to_ascii_lowercase();
+        if lower == "localhost" {
+            return true;
+        }
+        let bare = lower.trim_start_matches('[').trim_end_matches(']');
+        bare.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
     };
     if origin_url.host_str().is_some_and(is_loopback_host) {
-        let host_ok = match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let host_ok = match headers.get(header::HOST) {
             None => true,
-            Some(host_hdr) => {
-                // Parse via synthetic URL so IPv6 brackets and optional ports are handled safely.
-                reqwest::Url::parse(&format!("http://{host_hdr}"))
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_string))
-                    .is_some_and(|h| is_loopback_host(&h))
-            }
+            Some(raw_host) => raw_host
+                .to_str()
+                .ok()
+                .and_then(|host_hdr| {
+                    // Parse via synthetic URL so IPv6 brackets and optional ports are handled safely,
+                    // while rejecting userinfo/paths/queries/fragments smuggled in Host.
+                    reqwest::Url::parse(&format!("http://{host_hdr}")).ok()
+                })
+                .filter(|u| {
+                    u.username().is_empty()
+                        && u.password().is_none()
+                        && u.path() == "/"
+                        && u.query().is_none()
+                        && u.fragment().is_none()
+                })
+                .and_then(|u| u.host_str().map(str::to_string))
+                .is_some_and(|h| is_loopback_host(&h)),
         };
         if host_ok {
             return Ok(());
@@ -850,43 +865,62 @@ struct HotspotEntry {
 }
 
 fn compute_hotspots(files: &[FileCoverage], limit: usize) -> Vec<HotspotEntry> {
-    let mut entries: Vec<HotspotEntry> = files
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    // First pass: rank candidates by uncovered line count without allocating
+    // uncovered line vectors or compacting ranges for files outside the top `limit`.
+    let mut ranked: Vec<(usize, usize, usize)> = files
         .iter()
-        .filter_map(|f| {
+        .enumerate()
+        .filter_map(|(idx, f)| {
             let total = f.lines.len();
             if total == 0 {
                 return None;
             }
+            let uncovered = f.lines.iter().filter(|l| l.hit_count == 0).count();
+            if uncovered == 0 {
+                return None;
+            }
+            Some((uncovered, total, idx))
+        })
+        .collect();
+
+    let cmp = |a: &(usize, usize, usize), b: &(usize, usize, usize)| {
+        b.0.cmp(&a.0)
+            .then_with(|| files[a.2].path.cmp(&files[b.2].path))
+    };
+
+    if ranked.len() > limit {
+        ranked.select_nth_unstable_by(limit - 1, cmp);
+        ranked.truncate(limit);
+    }
+    ranked.sort_unstable_by(cmp);
+
+    ranked
+        .into_iter()
+        .map(|(uncovered_count, total, idx)| {
+            let f = &files[idx];
             let uncovered: Vec<i32> = f
                 .lines
                 .iter()
                 .filter(|l| l.hit_count == 0)
                 .map(|l| l.line_number)
                 .collect();
-            if uncovered.is_empty() {
-                return None;
-            }
-            let covered = total - uncovered.len();
+            let covered = total.saturating_sub(uncovered_count);
             let mut ranges = compact_line_ranges(&uncovered);
             ranges.truncate(MAX_UNCOVERED_RANGES_RETURNED);
-            Some(HotspotEntry {
+            HotspotEntry {
                 path: f.path.clone(),
                 line_rate: f.line_rate,
                 lines_covered: covered,
                 lines_total: total,
-                lines_uncovered: uncovered.len(),
+                lines_uncovered: uncovered_count,
                 uncovered_ranges: ranges,
-            })
+            }
         })
-        .collect();
-
-    entries.sort_by(|a, b| {
-        b.lines_uncovered
-            .cmp(&a.lines_uncovered)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    entries.truncate(limit);
-    entries
+        .collect()
 }
 
 fn normalize_path(path: &str) -> String {
@@ -916,17 +950,19 @@ fn find_file<'a>(files: &'a [FileCoverage], query: &str) -> FileMatch<'a> {
         return FileMatch::NotFound;
     }
 
-    if let Some(exact) = files.iter().find(|f| normalize_path(&f.path) == want) {
-        return FileMatch::Found(exact);
+    let suffix = format!("/{want}");
+    let mut suffix_matches: Vec<&FileCoverage> = Vec::new();
+    for f in files {
+        let norm = normalize_path(&f.path);
+        if norm == want {
+            return FileMatch::Found(f);
+        }
+        if norm.ends_with(&suffix) {
+            suffix_matches.push(f);
+        }
     }
 
-    let suffix = format!("/{want}");
-    let matches: Vec<&FileCoverage> = files
-        .iter()
-        .filter(|f| normalize_path(&f.path).ends_with(&suffix))
-        .collect();
-
-    match matches.as_slice() {
+    match suffix_matches.as_slice() {
         [] => FileMatch::NotFound,
         [only] => FileMatch::Found(only),
         many => {
@@ -1140,20 +1176,6 @@ pub struct HotspotsQuery {
     pub source: Option<String>,
 }
 
-fn sanitize_md_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '|' => out.push_str("\\|"),
-            '`' => out.push('\''),
-            '\r' | '\n' => out.push(' '),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// `GET /api/v1/projects/{project_id}/hotspots.md` — Markdown hotspot summary
 /// for scripts and non-MCP agents.
 ///
@@ -1208,18 +1230,18 @@ pub async fn hotspots_markdown(
     };
 
     let hotspots = compute_hotspots(&files, limit);
-    let safe_project = sanitize_md_cell(&project_id);
-    let safe_target = sanitize_md_cell(&target);
-    let safe_source = sanitize_md_cell(&source);
+    let safe_project = omnivore_core::validation::sanitize_markdown_cell(&project_id);
+    let safe_target = omnivore_core::validation::sanitize_markdown_cell(&target);
+    let safe_source = omnivore_core::validation::sanitize_markdown_cell(&source);
     let mut out =
-        format!("# Uncovered Hotspots — `{safe_project}` ({safe_target}/{safe_source})\n\n");
+        format!("# Uncovered Hotspots — `{safe_project}` (`{safe_target}` / `{safe_source}`)\n\n");
     if hotspots.is_empty() {
         out.push_str("All executable lines are covered.\n");
     } else {
         out.push_str("| File | Line Coverage | Uncovered Lines | Ranges |\n");
         out.push_str("|---|---:|---:|---|\n");
         for h in hotspots {
-            let safe_path = sanitize_md_cell(&h.path);
+            let safe_path = omnivore_core::validation::sanitize_markdown_cell(&h.path);
             let ranges = if h.uncovered_ranges.len() > 8 {
                 format!("{}, ...", h.uncovered_ranges[..8].join(", "))
             } else {

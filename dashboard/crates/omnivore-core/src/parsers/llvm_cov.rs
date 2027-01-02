@@ -2,9 +2,18 @@ use crate::model::coverage::{
     CoverageSnapshot, CoverageSummary, FileCoverage, LineCoverage, MAX_LINE_NUMBER, OmnivoreReport,
     ProjectInfo, source, target,
 };
-use crate::parsers::{IngestMeta, ParseError};
+use crate::parsers::{IngestMeta, ParseError, safe_ratio};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use std::collections::BTreeMap;
+use std::fmt;
+
+/// Ceiling on the total number of expanded lines across one llvm-cov export.
+///
+/// Just like Go coverprofile, llvm-cov segments mark region transitions and
+/// expand across interior lines — a tiny JSON payload with 100 files each
+/// spanning `1..=2_000_000` would otherwise allocate 200M map entries.
+const MAX_TOTAL_LINES: usize = 2_000_000;
 
 /// Metadata not present in llvm-cov export — must be supplied externally.
 pub type LlvmCovMeta = IngestMeta;
@@ -29,7 +38,7 @@ struct LlvmCovData {
 #[derive(Deserialize)]
 struct LlvmCovFile {
     filename: String,
-    segments: Vec<Vec<serde_json::Value>>,
+    segments: Vec<LlvmSegment>,
     summary: Option<LlvmCovTotals>,
 }
 
@@ -43,6 +52,105 @@ struct LlvmCovTotals {
 struct LlvmCovMetric {
     count: i64,
     covered: i64,
+}
+
+/// Zero-allocation deserialized representation of an llvm-cov segment tuple
+/// `[line, column, count, has_count, is_region_entry, is_gap_region?]`.
+#[derive(Debug, Clone, Copy)]
+struct LlvmSegment {
+    line: i64,
+    col: i64,
+    count: i64,
+    has_count: bool,
+    is_gap: bool,
+    valid: bool,
+}
+
+/// Helper accepting either JSON boolean or integer (`0`/`1`) for llvm-cov flags.
+struct BoolOrInt(bool);
+
+impl<'de> Deserialize<'de> for BoolOrInt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoolOrIntVisitor;
+        impl<'de> Visitor<'de> for BoolOrIntVisitor {
+            type Value = BoolOrInt;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a boolean or integer")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(BoolOrInt(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(BoolOrInt(v != 0))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(BoolOrInt(v != 0))
+            }
+        }
+        deserializer.deserialize_any(BoolOrIntVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for LlvmSegment {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SegVisitor;
+
+        impl<'de> Visitor<'de> for SegVisitor {
+            type Value = LlvmSegment;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an llvm-cov segment array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let Some(line) = seq.next_element::<i64>()? else {
+                    return Ok(LlvmSegment::invalid());
+                };
+                let Some(col) = seq.next_element::<i64>()? else {
+                    return Ok(LlvmSegment::invalid());
+                };
+                let Some(count) = seq.next_element::<i64>()? else {
+                    return Ok(LlvmSegment::invalid());
+                };
+                let Some(has_count) = seq.next_element::<BoolOrInt>()? else {
+                    return Ok(LlvmSegment::invalid());
+                };
+                // Element 4: is_region_entry (ignored)
+                let _ = seq.next_element::<de::IgnoredAny>()?;
+                // Element 5 (optional): is_gap_region
+                let is_gap = seq
+                    .next_element::<BoolOrInt>()?
+                    .map(|b| b.0)
+                    .unwrap_or(false);
+                // Drain any trailing elements from future llvm-cov schema versions.
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+
+                Ok(LlvmSegment {
+                    line,
+                    col,
+                    count: count.max(0),
+                    has_count: has_count.0,
+                    is_gap,
+                    valid: true,
+                })
+            }
+        }
+
+        deserializer.deserialize_seq(SegVisitor)
+    }
+}
+
+impl LlvmSegment {
+    const fn invalid() -> Self {
+        Self {
+            line: 0,
+            col: 1,
+            count: 0,
+            has_count: false,
+            is_gap: false,
+            valid: false,
+        }
+    }
 }
 
 /// Parse an llvm-cov export JSON report.
@@ -76,22 +184,28 @@ pub fn parse(
     let mut totals_lines_total: i64 = 0;
     let mut totals_branches_covered: i64 = 0;
     let mut totals_branches_total: i64 = 0;
+    let mut total_expanded: usize = 0;
 
     for data in &export.data {
-        if let Some(totals) = &data.totals {
+        if export.data.len() == 1
+            && let Some(totals) = &data.totals
+        {
             has_totals = true;
             if let Some(l) = &totals.lines {
-                totals_lines_covered += l.covered;
-                totals_lines_total += l.count;
+                let lt = l.count.max(0);
+                totals_lines_total = totals_lines_total.saturating_add(lt);
+                totals_lines_covered = totals_lines_covered.saturating_add(l.covered.clamp(0, lt));
             }
             if let Some(b) = &totals.branches {
-                totals_branches_covered += b.covered;
-                totals_branches_total += b.count;
+                let bt = b.count.max(0);
+                totals_branches_total = totals_branches_total.saturating_add(bt);
+                totals_branches_covered =
+                    totals_branches_covered.saturating_add(b.covered.clamp(0, bt));
             }
         }
 
         for file in &data.files {
-            let line_map = segments_to_line_map(&file.segments);
+            let line_map = segments_to_line_map(&file.segments, &mut total_expanded)?;
             if line_map.is_empty() {
                 continue;
             }
@@ -108,8 +222,10 @@ pub fn parse(
                 *slot = (*slot).max(count);
             }
             if let Some(b) = file_branches {
-                entry.branches_covered = entry.branches_covered.max(b.covered);
-                entry.branches_total = entry.branches_total.max(b.count);
+                let bt = b.count.max(0);
+                let bc = b.covered.clamp(0, bt);
+                entry.branches_covered = entry.branches_covered.max(bc);
+                entry.branches_total = entry.branches_total.max(bt);
             }
         }
     }
@@ -124,14 +240,10 @@ pub fn parse(
                 hit_count,
             })
             .collect();
-        let total = lines.len() as f64;
-        let covered = lines.iter().filter(|l| l.hit_count > 0).count() as f64;
-        let line_rate = if total > 0.0 { covered / total } else { 0.0 };
-        let branch_rate = if acc.branches_total > 0 {
-            acc.branches_covered as f64 / acc.branches_total as f64
-        } else {
-            0.0
-        };
+        let total = lines.len() as i64;
+        let covered = lines.iter().filter(|l| l.hit_count > 0).count() as i64;
+        let line_rate = safe_ratio(covered, total);
+        let branch_rate = safe_ratio(acc.branches_covered, acc.branches_total);
         files.push(FileCoverage {
             path,
             line_rate,
@@ -162,23 +274,24 @@ pub fn parse(
             let lc: i64 = files
                 .iter()
                 .map(|f| f.lines.iter().filter(|l| l.hit_count > 0).count() as i64)
-                .sum();
-            let lt: i64 = files.iter().map(|f| f.lines.len() as i64).sum();
-            let bc: i64 = files.iter().map(|f| f.branches_covered).sum();
-            let bt: i64 = files.iter().map(|f| f.branches_total).sum();
+                .fold(0i64, i64::saturating_add);
+            let lt: i64 = files
+                .iter()
+                .map(|f| f.lines.len() as i64)
+                .fold(0i64, i64::saturating_add);
+            let bc: i64 = files
+                .iter()
+                .map(|f| f.branches_covered)
+                .fold(0i64, i64::saturating_add);
+            let bt: i64 = files
+                .iter()
+                .map(|f| f.branches_total)
+                .fold(0i64, i64::saturating_add);
             (lc, lt, bc, bt)
         };
 
-    let line_rate = if lines_total > 0 {
-        lines_covered as f64 / lines_total as f64
-    } else {
-        0.0
-    };
-    let branch_rate = if branches_total > 0 {
-        branches_covered as f64 / branches_total as f64
-    } else {
-        0.0
-    };
+    let line_rate = safe_ratio(lines_covered, lines_total);
+    let branch_rate = safe_ratio(branches_covered, branches_total);
 
     let project_id = meta
         .project_id
@@ -224,34 +337,26 @@ pub fn parse(
 /// Segments are `[line, column, count, has_count, is_region_entry, is_gap_region?]`.
 /// Each segment marks where execution count *changes*; lines strictly between
 /// two segments inherit the active segment's count when `has_count && !is_gap`.
-fn segments_to_line_map(segments: &[Vec<serde_json::Value>]) -> BTreeMap<i32, i64> {
+fn segments_to_line_map(
+    segments: &[LlvmSegment],
+    total_expanded: &mut usize,
+) -> Result<BTreeMap<i32, i64>, ParseError> {
     let mut line_counts: BTreeMap<i32, i64> = BTreeMap::new();
     let mut active: Option<(i32, i64)> = None; // (last_line, count)
 
     for seg in segments {
-        if seg.len() < 4 {
+        if !seg.valid {
             continue;
         }
-        let Some(line_i64) = seg[0].as_i64() else {
-            continue;
-        };
-        if !(1..=MAX_LINE_NUMBER as i64).contains(&line_i64) {
+        if !(1..=MAX_LINE_NUMBER as i64).contains(&seg.line) {
             active = None;
             continue;
         }
-        let line = line_i64 as i32;
-        let col = seg[1].as_i64().unwrap_or(1);
-        let Some(count) = seg[2].as_i64() else {
-            continue;
-        };
-        let has_count = seg[3]
-            .as_bool()
-            .or_else(|| seg[3].as_i64().map(|n| n != 0))
-            .unwrap_or(false);
-        let is_gap = seg
-            .get(5)
-            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
-            .unwrap_or(false);
+        let line = seg.line as i32;
+        let col = seg.col;
+        let count = seg.count;
+        let has_count = seg.has_count;
+        let is_gap = seg.is_gap;
 
         // Carry the previous active region across interior lines up to `line`.
         if let Some((prev_line, prev_count)) = active
@@ -264,13 +369,30 @@ fn segments_to_line_map(segments: &[Vec<serde_json::Value>]) -> BTreeMap<i32, i6
             } else {
                 line
             };
-            for ln in (prev_line + 1)..=end_line {
-                let entry = line_counts.entry(ln).or_insert(0);
-                *entry = (*entry).max(prev_count);
+            if end_line > prev_line {
+                let span = (end_line - prev_line) as usize;
+                *total_expanded = total_expanded.saturating_add(span);
+                if *total_expanded > MAX_TOTAL_LINES {
+                    return Err(ParseError::LlvmCov(format!(
+                        "Export expands to more than {MAX_TOTAL_LINES} covered lines"
+                    )));
+                }
+                for ln in (prev_line + 1)..=end_line {
+                    let entry = line_counts.entry(ln).or_insert(0);
+                    *entry = (*entry).max(prev_count);
+                }
             }
         }
 
         if has_count && !is_gap {
+            if !line_counts.contains_key(&line) {
+                *total_expanded = total_expanded.saturating_add(1);
+                if *total_expanded > MAX_TOTAL_LINES {
+                    return Err(ParseError::LlvmCov(format!(
+                        "Export expands to more than {MAX_TOTAL_LINES} covered lines"
+                    )));
+                }
+            }
             let entry = line_counts.entry(line).or_insert(0);
             *entry = (*entry).max(count);
             active = Some((line, count));
@@ -279,7 +401,7 @@ fn segments_to_line_map(segments: &[Vec<serde_json::Value>]) -> BTreeMap<i32, i6
         }
     }
 
-    line_counts
+    Ok(line_counts)
 }
 
 #[cfg(test)]

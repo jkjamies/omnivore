@@ -249,8 +249,14 @@ pub fn validate_upload_transport(server: &str, has_credentials: bool) -> Result<
     match parsed.scheme() {
         "https" => Ok(()),
         "http" => {
-            let is_loopback =
-                matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            let is_loopback = parsed.host_str().is_some_and(|h| {
+                let lower = h.trim().trim_end_matches('.').to_ascii_lowercase();
+                if lower == "localhost" {
+                    return true;
+                }
+                let bare = lower.trim_start_matches('[').trim_end_matches(']');
+                bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            });
             if has_credentials && !is_loopback {
                 bail!(
                     "Refusing to send API key or GitHub token over plaintext HTTP to {server}. Use https://."
