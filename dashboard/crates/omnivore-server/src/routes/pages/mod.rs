@@ -184,10 +184,14 @@ pub fn url_encode_query(s: &str) -> String {
 // -- Pure functions --
 
 pub fn fmt_pct_val(rate: f64) -> String {
-    format!("{:.1}", rate * 100.0)
+    if !rate.is_finite() {
+        return "0.0".to_string();
+    }
+    format!("{:.1}", rate.clamp(0.0, 1.0) * 100.0)
 }
 
 pub fn rate_color_with_threshold(rate: f64, threshold: f64, warn_threshold: f64) -> &'static str {
+    let rate = if rate.is_finite() { rate } else { 0.0 };
     if rate >= threshold {
         "var(--green)"
     } else if rate >= warn_threshold {
@@ -204,6 +208,7 @@ pub fn rate_color_val(rate: f64) -> &'static str {
 pub fn fmt_delta_html(delta: Option<f64>) -> String {
     match delta {
         None => String::new(),
+        Some(d) if !d.is_finite() => String::new(),
         Some(d) => {
             let pct = d * 100.0;
             if pct.abs() < 0.05 {
@@ -219,11 +224,9 @@ pub fn fmt_delta_html(delta: Option<f64>) -> String {
 
 /// Escape a string for interpolation into HTML text or a quoted attribute.
 ///
-/// The single quote matters as much as the double: file paths from uploaded
-/// coverage reports are interpolated into `onclick="toggleDir(this, '…')"`, so
-/// leaving `'` unescaped let a crafted path close the JS string literal and run
-/// script. Escape it as `&#39;` (rather than `&apos;`, which is not defined in
-/// HTML 4).
+/// Escaping `'` alongside `"` ensures values interpolated into either single-
+/// or double-quoted HTML attributes cannot break out of the attribute context.
+/// Uses `&#39;` rather than `&apos;` for broad HTML compatibility.
 pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

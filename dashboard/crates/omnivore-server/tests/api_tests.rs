@@ -1533,12 +1533,12 @@ async fn file_tree_never_interpolates_paths_into_onclick() {
     let (status, html) = get_text(&db, "/projects/onclick-xss").await;
     assert_eq!(status, 200);
     assert!(
-        html.contains(r#"onclick="toggleDir(this)""#),
-        "expected onclick to read data-dir instead of taking an interpolated string"
+        !html.contains("onclick="),
+        "strict CSP pages must never emit inline onclick attributes"
     );
     assert!(
-        !html.contains("toggleDir(this, '"),
-        "directory path must not be interpolated into onclick JS"
+        html.contains(r#"class="tree-dir-btn""#) && html.contains("data-dir="),
+        "expected accessible tree-dir-btn reading data-dir via external JS"
     );
 }
 
@@ -1766,6 +1766,26 @@ async fn file_coverage_selects_requested_series() {
     );
     assert_eq!(ingest(&db, report_for("JVM_UNIT", 1, 1.0)).await, 201);
 
+    // Without a linked repository or embedded source, no HTMX source fetch or
+    // infinite loading shimmer is emitted.
+    let (status, html_no_repo) = get_text(
+        &db,
+        "/projects/series-file/files/src/Shared.kt?target=JVM_UNIT&source=omnivore-agent",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        html_no_repo.contains("100.0%"),
+        "expected 100.0% for JVM_UNIT"
+    );
+    assert!(!html_no_repo.contains("hx-get="));
+    assert!(!html_no_repo.contains("source-placeholder"));
+
+    // Once a GitHub repository is linked, HTMX source fetch is enabled and preserves series query.
+    db.set_project_repository("series-file", Some("acme/series-file"), None)
+        .await
+        .unwrap();
+
     let (status, html_unit) = get_text(
         &db,
         "/projects/series-file/files/src/Shared.kt?target=JVM_UNIT&source=omnivore-agent",
@@ -1911,16 +1931,39 @@ async fn pages_use_self_hosted_vendor_assets_without_external_cdns() {
 
     let (status, home_html) = get_text(&db, "/").await;
     assert_eq!(status, 200);
-    assert!(home_html.contains("/static/vendor/htmx.min.js"));
+    assert!(home_html.contains("/static/theme-init.js"));
+    assert!(home_html.contains("/static/app.js"));
+    assert!(home_html.contains("/static/projects.js"));
+    assert!(!home_html.contains("/static/vendor/htmx.min.js"));
     assert!(!home_html.contains("unpkg.com"));
     assert!(!home_html.contains("cdn.jsdelivr.net"));
 
+    // Single snapshot has no trend chart yet -> skips 205 KB chart.umd.min.js.
+    let (status, single_detail_html) = get_text(&db, "/projects/offline-app").await;
+    assert_eq!(status, 200);
+    assert!(single_detail_html.contains("/static/project_detail.js"));
+    assert!(!single_detail_html.contains("/static/vendor/chart.umd.min.js"));
+
+    // Once a second snapshot exists, the trend chart renders with vendored chart.umd.min.js.
+    assert_eq!(
+        ingest(&db, report_with("offline-app", "Offline", "A.kt")).await,
+        201
+    );
     let (status, detail_html) = get_text(&db, "/projects/offline-app").await;
     assert_eq!(status, 200);
     assert!(detail_html.contains("/static/vendor/chart.umd.min.js"));
+    assert!(detail_html.contains("/static/project_detail.js"));
     assert!(!detail_html.contains("cdn.jsdelivr.net"));
 
-    // Verify vendored JS assets are served by the router.
+    db.set_project_repository("offline-app", Some("acme/offline-app"), None)
+        .await
+        .unwrap();
+    let (status, file_html) = get_text(&db, "/projects/offline-app/files/A.kt").await;
+    assert_eq!(status, 200);
+    assert!(file_html.contains("/static/vendor/htmx.min.js"));
+    assert!(file_html.contains("/static/file_coverage.js"));
+
+    // Verify vendored JS assets are served by the router with strict `script-src 'self'`.
     let app = omnivore_server::build_router(db.clone());
     let resp = app
         .oneshot(
@@ -1937,6 +1980,14 @@ async fn pages_use_self_hosted_vendor_assets_without_external_cdns() {
         .get("content-security-policy")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    assert!(
+        csp.contains("script-src 'self';"),
+        "CSP must enforce strict script-src 'self': {csp}"
+    );
+    assert!(
+        !csp.contains("script-src 'self' 'unsafe-inline'"),
+        "CSP must not allow unsafe-inline scripts: {csp}"
+    );
     assert!(
         !csp.contains("unpkg.com"),
         "CSP should not allow external CDNs: {csp}"

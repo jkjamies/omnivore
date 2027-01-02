@@ -111,33 +111,35 @@
     <p class="settings-hint" style="font-style:italic;">No API keys yet. While no keys exist (and neither OAuth nor <code>OMNIVORE_REQUIRE_API_KEY</code> is enabled), the ingest endpoint is open.</p>
     {% endif %}
   {% else %}
-    <table class="api-keys-table">
-      <thead>
-        <tr>
-          <th scope="col">Name</th>
-          <th scope="col">Prefix</th>
-          <th scope="col">Created</th>
-          <th scope="col">Last Used</th>
-          <th scope="col"><span class="sr-only">Actions</span></th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for key in &api_keys %}
-        <tr>
-          <td>{{ key.name }}</td>
-          <td class="mono">{{ key.key_prefix }}...</td>
-          <td>{{ self.fmt_key_date(key) }}</td>
-          <td>{{ self.fmt_key_last_used(key) }}</td>
-          <td>
-            <form method="post" action="/settings/api-keys/{{ key.id }}/delete" style="display:inline;" data-confirm="Delete API key &quot;{{ key.name }}&quot;?">
+    <div class="table-wrap">
+      <table class="api-keys-table">
+        <thead>
+          <tr>
+            <th scope="col">Name</th>
+            <th scope="col">Prefix</th>
+            <th scope="col">Created</th>
+            <th scope="col">Last Used</th>
+            <th scope="col"><span class="sr-only">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for key in &api_keys %}
+          <tr>
+            <td>{{ key.name }}</td>
+            <td class="mono">{{ key.key_prefix }}...</td>
+            <td>{{ self.fmt_key_date(key) }}</td>
+            <td>{{ self.fmt_key_last_used(key) }}</td>
+            <td>
+              <form method="post" action="/settings/api-keys/{{ key.id }}/delete" style="display:inline;" data-confirm="Delete API key &quot;{{ key.name }}&quot;?">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" class="btn btn-danger btn-sm">Delete</button>
-            </form>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+                <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
   {% endif %}
 
   <form method="post" action="/settings/api-keys" class="api-key-create-form">
@@ -157,37 +159,39 @@
   {% if webhooks.is_empty() %}
     <p class="settings-hint" style="font-style:italic;">No global webhooks configured.</p>
   {% else %}
-    <table class="api-keys-table">
-      <thead>
-        <tr>
-          <th scope="col">Name</th>
-          <th scope="col">Format</th>
-          <th scope="col">Events</th>
-          <th scope="col">Signing</th>
-          <th scope="col"><span class="sr-only">Actions</span></th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for hook in &webhooks %}
-        <tr>
-          <td>{{ hook.name }}<br><span class="mono" style="font-size:0.8em;opacity:0.75;">{{ self.masked_webhook_url(hook) }}</span></td>
-          <td>{{ hook.format }}</td>
-          <td class="mono">{{ hook.events }}</td>
-          <td>{% if hook.has_secret %}HMAC-SHA256{% else %}None{% endif %}</td>
-          <td style="white-space:nowrap;">
-            <form method="post" action="/settings/webhooks/{{ hook.id }}/test" style="display:inline;">
+    <div class="table-wrap">
+      <table class="api-keys-table">
+        <thead>
+          <tr>
+            <th scope="col">Name</th>
+            <th scope="col">Format</th>
+            <th scope="col">Events</th>
+            <th scope="col">Signing</th>
+            <th scope="col"><span class="sr-only">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for hook in &webhooks %}
+          <tr>
+            <td>{{ hook.name }}<br><span class="mono" style="font-size:0.8em;opacity:0.75;">{{ self.masked_webhook_url(hook) }}</span></td>
+            <td>{{ hook.format }}</td>
+            <td class="mono">{{ hook.events }}</td>
+            <td>{% if hook.has_secret %}HMAC-SHA256{% else %}None{% endif %}</td>
+            <td style="white-space:nowrap;">
+              <form method="post" action="/settings/webhooks/{{ hook.id }}/test" style="display:inline;">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" class="btn btn-secondary btn-sm">Test</button>
-            </form>
-            <form method="post" action="/settings/webhooks/{{ hook.id }}/delete" style="display:inline;" data-confirm="Delete webhook &quot;{{ hook.name }}&quot;?">
+                <button type="submit" class="btn btn-secondary btn-sm">Test</button>
+              </form>
+              <form method="post" action="/settings/webhooks/{{ hook.id }}/delete" style="display:inline;" data-confirm="Delete webhook &quot;{{ hook.name }}&quot;?">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" class="btn btn-danger btn-sm">Delete</button>
-            </form>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+                <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
   {% endif %}
 
   <form method="post" action="/settings/webhooks" class="settings-form" style="margin-top:16px;">

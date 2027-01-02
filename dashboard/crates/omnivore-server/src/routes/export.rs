@@ -27,26 +27,33 @@ pub async fn export_report(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Get "current" snapshots — either from the user-picked snapshot or latest per series
+    // Get "current" snapshots — either from the user-picked snapshot or latest per series.
+    // When `?current=<id>` is explicitly provided, return 404 if it does not exist
+    // or belongs to another project instead of silently falling back to Latest.
     let mut current_snapshots = Vec::new();
-    if let Some(current_id) = &params.current
-        && !current_id.is_empty()
-        && let Ok(Some(picked)) = db.get_snapshot_by_id(current_id).await
-        && picked.project_id == project_id
-    {
+    if let Some(current_id) = params.current.as_deref().filter(|s| !s.is_empty()) {
+        let picked = db
+            .get_snapshot_by_id(current_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .filter(|s| s.project_id == project_id)
+            .ok_or(StatusCode::NOT_FOUND)?;
         let picked_date = picked.created_at.to_rfc3339();
+        let picked_target = picked.target.clone();
+        let picked_source = picked.source.clone();
+        current_snapshots.push(picked);
         for (tname, sname) in &series {
-            if tname == &picked.target && sname == &picked.source {
-                current_snapshots.push(picked.clone());
-            } else if let Ok(Some(snap)) = db
+            if tname == &picked_target && sname == &picked_source {
+                continue;
+            }
+            if let Ok(Some(snap)) = db
                 .get_snapshot_closest_to_date_by_series(&project_id, tname, sname, &picked_date)
                 .await
             {
                 current_snapshots.push(snap);
             }
         }
-    }
-    if current_snapshots.is_empty() {
+    } else {
         for (tname, sname) in &series {
             if let Ok(Some(snap)) = db
                 .get_latest_snapshot_by_series(&project_id, tname, sname)
@@ -64,51 +71,51 @@ pub async fn export_report(
     // Get baseline snapshots aligned 1:1 with `current_snapshots` by `(target, source)`.
     // Baselines only contribute summary deltas (never per-file breakdowns), so
     // query `SnapshotSummary` rows without loading multi-MB `files_json` blobs.
+    let summary_to_snapshot = |s: omnivore_core::model::coverage::SnapshotSummary| {
+        omnivore_core::model::coverage::CoverageSnapshot {
+            id: s.id,
+            project_id: s.project_id,
+            commit_sha: s.commit_sha,
+            branch: s.branch,
+            target: s.target,
+            source: s.source,
+            line_rate: s.line_rate,
+            branch_rate: s.branch_rate,
+            lines_covered: s.lines_covered,
+            lines_total: s.lines_total,
+            branches_covered: s.branches_covered,
+            branches_total: s.branches_total,
+            file_count: s.file_count,
+            created_at: s.created_at,
+            files_json: None,
+        }
+    };
+
     let mut baseline_snapshots: Vec<Option<omnivore_core::model::coverage::CoverageSnapshot>> =
         Vec::with_capacity(current_snapshots.len());
     let baseline_id = params.baseline.as_deref().filter(|s| !s.is_empty());
 
     if let Some(baseline_id) = baseline_id
-        && let Ok(Some(baseline_snap)) = db.get_snapshot_by_id(baseline_id).await
-        && baseline_snap.project_id == project_id
+        && let Ok(Some(baseline_summary)) = db.get_snapshot_summary_by_id(baseline_id).await
+        && baseline_summary.project_id == project_id
     {
-        let baseline_date = baseline_snap.created_at.to_rfc3339();
+        let baseline_date = baseline_summary.created_at.to_rfc3339();
         for cur in &current_snapshots {
-            let summary = if cur.target == baseline_snap.target
-                && cur.source == baseline_snap.source
-            {
-                Some(omnivore_core::model::coverage::CoverageSnapshot {
-                    files_json: None,
-                    ..baseline_snap.clone()
-                })
-            } else {
-                db.get_snapshot_summary_closest_to_date_by_series(
-                    &project_id,
-                    &cur.target,
-                    &cur.source,
-                    &baseline_date,
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|s| omnivore_core::model::coverage::CoverageSnapshot {
-                    id: s.id,
-                    project_id: s.project_id,
-                    commit_sha: s.commit_sha,
-                    branch: s.branch,
-                    target: s.target,
-                    source: s.source,
-                    line_rate: s.line_rate,
-                    branch_rate: s.branch_rate,
-                    lines_covered: s.lines_covered,
-                    lines_total: s.lines_total,
-                    branches_covered: s.branches_covered,
-                    branches_total: s.branches_total,
-                    file_count: s.file_count,
-                    created_at: s.created_at,
-                    files_json: None,
-                })
-            };
+            let summary =
+                if cur.target == baseline_summary.target && cur.source == baseline_summary.source {
+                    Some(summary_to_snapshot(baseline_summary.clone()))
+                } else {
+                    db.get_snapshot_summary_closest_to_date_by_series(
+                        &project_id,
+                        &cur.target,
+                        &cur.source,
+                        &baseline_date,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(summary_to_snapshot)
+                };
             let snap = summary.filter(|s| s.id != cur.id);
             baseline_snapshots.push(snap);
         }

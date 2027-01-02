@@ -50,20 +50,43 @@ struct FileCoveragePage {
     branch_warn_threshold: f64,
 }
 
-fn build_line_rows(file: &FileCoverage) -> Vec<LineRow> {
+fn build_line_rows(file: &FileCoverage, include_source: bool) -> Vec<LineRow> {
     let mut hit_map = std::collections::HashMap::with_capacity(file.lines.len());
     for line in &file.lines {
         hit_map.insert(line.line_number, line.hit_count);
     }
 
-    let source_lines: Vec<&str> = file
-        .source_content
-        .as_deref()
-        .map(|s| s.lines().take(MAX_RENDERED_LINES as usize).collect())
-        .unwrap_or_default();
+    let source_lines: Vec<&str> = if include_source {
+        file.source_content
+            .as_deref()
+            .map(|s| s.lines().take(MAX_RENDERED_LINES as usize).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let max_line = if !source_lines.is_empty() {
         source_lines.len().min(MAX_RENDERED_LINES as usize) as i32
+    } else if !include_source && file.source_content.is_some() {
+        // Initial page render with embedded source: compute line count without
+        // cloning every source line string into `LineRow::code`.
+        let src_count = file
+            .source_content
+            .as_deref()
+            .map(|s| s.lines().take(MAX_RENDERED_LINES as usize).count())
+            .unwrap_or(0);
+        if src_count > 0 {
+            src_count as i32
+        } else if file.lines.is_empty() {
+            return vec![];
+        } else {
+            file.lines
+                .iter()
+                .map(|l| l.line_number)
+                .max()
+                .unwrap_or(1)
+                .min(MAX_RENDERED_LINES)
+        }
     } else if file.lines.is_empty() {
         return vec![];
     } else {
@@ -81,10 +104,14 @@ fn build_line_rows(file: &FileCoverage) -> Vec<LineRow> {
 
     (1..=max_line)
         .map(|n| {
-            let code = source_lines
-                .get((n - 1) as usize)
-                .unwrap_or(&"")
-                .to_string();
+            let code = if include_source {
+                source_lines
+                    .get((n - 1) as usize)
+                    .unwrap_or(&"")
+                    .to_string()
+            } else {
+                String::new()
+            };
 
             if let Some(&hits) = hit_map.get(&n) {
                 if hits > 0 {
@@ -143,7 +170,13 @@ impl FileCoveragePage {
         omnivore_core::validation::percent_encode_path(&self.file_path)
     }
     fn can_fetch_source(&self) -> bool {
-        !omnivore_core::validation::has_url_dot_segments(&self.file_path)
+        let has_source_origin = self
+            .project
+            .github_repo
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+            || self.file.source_content.is_some();
+        has_source_origin && !omnivore_core::validation::has_url_dot_segments(&self.file_path)
     }
     fn encoded_target(&self) -> String {
         url_encode_query(&self.target)
@@ -152,7 +185,7 @@ impl FileCoveragePage {
         url_encode_query(&self.source)
     }
     fn line_rows(&self) -> Vec<LineRow> {
-        build_line_rows(&self.file)
+        build_line_rows(&self.file, false)
     }
 }
 
@@ -325,7 +358,7 @@ pub async fn file_source_fragment(
         }
     }
 
-    let rows = build_line_rows(&file);
+    let rows = build_line_rows(&file, true);
     let mut html = String::with_capacity(rows.len() * 128);
     for line in &rows {
         html.push_str(&format!(

@@ -3,23 +3,21 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <script>
-  (function(){try{var t=localStorage.getItem('omnivore-theme');if(t==='dark'||t==='light')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();
-  </script>
+  <script src="/static/theme-init.js"></script>
   <title>{% block title %}Omnivore{% endblock %}</title>
   <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/vendor/htmx.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
   {% block head %}{% endblock %}
 </head>
 <body>
   <header>
     <div class="container">
       <a href="/" class="logo"><span>Omnivore</span> Dashboard</a>
-      <nav>
+      <nav aria-label="Primary">
         <a href="/">Projects</a>
         <a href="/settings">Settings</a>
         <span id="user-menu"></span>
-        <button class="theme-toggle" id="theme-toggle" aria-label="Toggle theme"></button>
+        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Toggle theme"></button>
       </nav>
     </div>
   </header>
@@ -28,130 +26,5 @@
       {% block content %}{% endblock %}
     </div>
   </main>
-<script>
-// Global keyboard shortcuts
-document.addEventListener('keydown', function(e) {
-  // Skip if user is typing in an input/textarea/editable element
-  var active = document.activeElement;
-  var tag = active ? active.tagName : '';
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (active && active.isContentEditable)) {
-    if (e.key === 'Escape' && active && active.blur) { active.blur(); }
-    return;
-  }
-  // "/" focuses any search/filter input on the page (ignore modified combos)
-  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    var search = document.querySelector('.project-search') || document.querySelector('.file-search');
-    if (search) { e.preventDefault(); search.focus(); }
-  }
-});
-
-// Delegated confirmation handler for destructive forms (avoids interpolating
-// untrusted names into inline onsubmit JavaScript strings).
-document.addEventListener('submit', function(e) {
-  var form = e.target;
-  if (form && form.hasAttribute && form.hasAttribute('data-confirm')) {
-    if (!window.confirm(form.getAttribute('data-confirm'))) {
-      e.preventDefault();
-    }
-  }
-});
-
-// Safe clipboard copy with fallback for non-HTTPS LAN origins
-window.omnivoreCopyText = function(text, btn) {
-  function markCopied() {
-    if (!btn) return;
-    var orig = btn.innerHTML;
-    btn.innerHTML = '&#x2713;';
-    setTimeout(function() { btn.innerHTML = orig; }, 1500);
-  }
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(markCopied).catch(fallbackCopy);
-  } else {
-    fallbackCopy();
-  }
-  function fallbackCopy() {
-    var ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    try { if (document.execCommand('copy')) markCopied(); } catch (e) {}
-    document.body.removeChild(ta);
-  }
-};
-
-// Auth: user menu (built via DOM APIs rather than innerHTML)
-(function(){
-  var menu = document.getElementById('user-menu');
-  fetch('/auth/me').then(function(r){
-    if (!r.ok) throw new Error('status ' + r.status);
-    return r.json();
-  }).then(function(s){
-    if (!s || !s.oauth_enabled) return;
-    menu.textContent = '';
-    if (s.logged_in) {
-      if (typeof s.avatar_url === 'string' && s.avatar_url.indexOf('https://') === 0) {
-        var img = document.createElement('img');
-        img.src = s.avatar_url + (s.avatar_url.indexOf('?') === -1 ? '?s=28' : '&s=28');
-        img.referrerPolicy = 'no-referrer';
-        img.className = 'avatar';
-        img.width = 28;
-        img.height = 28;
-        img.alt = '';
-        menu.appendChild(img);
-      }
-      var nameSpan = document.createElement('span');
-      nameSpan.className = 'username';
-      nameSpan.textContent = s.username || '';
-      menu.appendChild(nameSpan);
-
-      var form = document.createElement('form');
-      form.method = 'post';
-      form.action = '/auth/logout';
-      form.style.display = 'inline';
-      if (s.csrf_token) {
-        var csrfInput = document.createElement('input');
-        csrfInput.type = 'hidden';
-        csrfInput.name = 'csrf_token';
-        csrfInput.value = s.csrf_token;
-        form.appendChild(csrfInput);
-      }
-      var btn = document.createElement('button');
-      btn.type = 'submit';
-      btn.className = 'btn-link';
-      btn.textContent = 'Logout';
-      form.appendChild(btn);
-      menu.appendChild(form);
-    } else {
-      var a = document.createElement('a');
-      a.href = '/auth/login';
-      a.className = 'login-link';
-      a.textContent = 'Login';
-      menu.appendChild(a);
-    }
-  }).catch(function(){});
-})();
-
-(function(){
-  var btn = document.getElementById('theme-toggle');
-  function isDark() {
-    var t = document.documentElement.getAttribute('data-theme');
-    if (t === 'dark') return true;
-    if (t === 'light') return false;
-    return window.matchMedia('(prefers-color-scheme: dark)').matches;
-  }
-  function update() { btn.textContent = isDark() ? '\u2600\uFE0F' : '\uD83C\uDF19'; }
-  btn.addEventListener('click', function() {
-    var next = isDark() ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', next);
-    try { localStorage.setItem('omnivore-theme', next); } catch (e) {}
-    update();
-    document.dispatchEvent(new CustomEvent('omnivore-theme-change', { detail: { dark: next === 'dark' } }));
-  });
-  update();
-})();
-</script>
 </body>
 </html>

@@ -1217,6 +1217,28 @@ impl Database {
         .await
     }
 
+    /// Get a single snapshot's summary columns by ID without reading `files_json`.
+    pub async fn get_snapshot_summary_by_id(
+        &self,
+        id: &str,
+    ) -> Result<Option<SnapshotSummary>, sqlx::Error> {
+        sqlx::query_as!(
+            SnapshotSummary,
+            r#"SELECT id as "id!: String", project_id,
+                      commit_sha as "commit_sha: String",
+                      branch as "branch: String",
+                      target, source, line_rate, branch_rate,
+                      lines_covered, lines_total,
+                      branches_covered, branches_total, file_count,
+                      created_at as "created_at!: DateTime<Utc>"
+               FROM coverage_snapshots
+               WHERE id = ?"#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+    }
+
     /// Parse a date query parameter (RFC3339, `YYYY-MM-DD`, or `YYYY-MM-DD HH:MM:SS`)
     /// into a UTC timestamp. Returns `None` for invalid inputs.
     fn parse_date_param(date: &str) -> Option<DateTime<Utc>> {

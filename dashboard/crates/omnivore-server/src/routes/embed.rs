@@ -148,8 +148,8 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            // Drop control characters — they are not well-formed XML.
-            c if c.is_control() && c != '\t' => {}
+            // Drop control characters and XML 1.0 illegal non-characters.
+            c if (c.is_control() && c != '\t') || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {}
             c => out.push(c),
         }
     }
@@ -196,9 +196,18 @@ fn render_trend_svg(
     let yellow = "#f39c12";
     let red = "#e74c3c";
 
+    let metric_label = match metric {
+        "branch" => "Branch",
+        _ => "Line",
+    };
+
     if rates.is_empty() {
+        let empty_label = xml_escape(&format!(
+            "{project_name} — {metric_label} Coverage: No data"
+        ));
         return format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{empty_label}">
+  <title>{empty_label}</title>
   <rect width="{width}" height="{height}" fill="{bg}" rx="6"/>
   <text x="{cx}" y="{cy}" fill="{text_color}" font-family="system-ui,sans-serif" font-size="12" text-anchor="middle">No data</text>
 </svg>"#,
@@ -265,18 +274,21 @@ fn render_trend_svg(
     let thresh_y = to_y(threshold);
     let warn_y = to_y(warn_threshold);
 
-    // Y-axis labels
-    let y_labels = [0.0, 0.25, 0.5, 0.75, 1.0];
-
-    let metric_label = match metric {
-        "branch" => "Branch",
-        _ => "Line",
+    // Adaptive Y-axis ticks so short embeds do not crowd labels.
+    let y_labels: &[f64] = if chart_h < 24.0 {
+        &[0.0, 1.0]
+    } else if chart_h < 50.0 {
+        &[0.0, 0.5, 1.0]
+    } else {
+        &[0.0, 0.25, 0.5, 0.75, 1.0]
     };
-    // Truncate long project names proportionally to SVG width so the title
-    // cannot overlap `{current_pct}` on narrow embeds (at ~6.5px per char).
+
+    // Truncate long project names proportionally to SVG width AND clip them
+    // via `<clipPath>` so wide glyphs (CJK/emoji) can never collide with
+    // `{current_pct}` on narrow embeds.
     let raw_title = format!("{project_name} — {metric_label} Coverage");
-    let avail_px = (width - padding_left - padding_right - 56.0).max(24.0);
-    let max_chars = (avail_px / 6.5).floor().max(6.0) as usize;
+    let title_clip_w = (width - padding_left - padding_right - 52.0).max(16.0);
+    let max_chars = (title_clip_w / 6.5).floor().max(4.0) as usize;
     let display_title: String = if raw_title.chars().count() > max_chars {
         let mut s: String = raw_title
             .chars()
@@ -285,16 +297,19 @@ fn render_trend_svg(
         s.push('…');
         s
     } else {
-        raw_title
+        raw_title.clone()
     };
-    // The only free-form text in the document; everything else is a number or
-    // an internal constant.
     let safe_title = xml_escape(&display_title);
+    let full_aria_label = xml_escape(&format!("{raw_title}: {current_pct}"));
 
     let mut svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{full_aria_label}">
+  <title>{full_aria_label}</title>
+  <defs>
+    <clipPath id="hdr"><rect x="{title_x}" y="0" width="{title_clip_w:.1}" height="{padding_top}"/></clipPath>
+  </defs>
   <rect width="{width}" height="{height}" fill="{bg}" rx="6"/>
-  <text x="{title_x}" y="16" fill="{text_color}" font-family="system-ui,sans-serif" font-size="11" font-weight="600">{safe_title}</text>
+  <text x="{title_x}" y="16" fill="{text_color}" font-family="system-ui,sans-serif" font-size="11" font-weight="600" clip-path="url(#hdr)">{safe_title}</text>
   <text x="{value_x}" y="16" fill="{current_color}" font-family="system-ui,sans-serif" font-size="11" font-weight="700" text-anchor="end">{current_pct}</text>
 "#,
         title_x = padding_left,
@@ -302,7 +317,7 @@ fn render_trend_svg(
     );
 
     // Grid lines + Y labels
-    for &pct in &y_labels {
+    for &pct in y_labels {
         let y = to_y(pct);
         svg.push_str(&format!(
             r#"  <line x1="{pl}" y1="{y:.1}" x2="{pr:.1}" y2="{y:.1}" stroke="{grid_color}" stroke-width="0.5"/>
@@ -348,7 +363,11 @@ fn render_trend_svg(
     }
 
     // X-axis label
-    let points_label = format!("{} points", rates.len());
+    let points_label = if rates.len() == 1 {
+        "1 point".to_string()
+    } else {
+        format!("{} points", rates.len())
+    };
     svg.push_str(&format!(
         r#"  <text x="{cx:.1}" y="{by:.1}" fill="{text_color}" font-family="system-ui,sans-serif" font-size="9" text-anchor="middle" opacity="0.5">{points_label}</text>
 "#,
